@@ -49,6 +49,9 @@ const (
 	// second.
 	dadWait = 10 * time.Second
 	dadPoll = 100 * time.Millisecond
+	// dadDeleteWait bounds the wait, once the address is gone, for its
+	// RTM_DELADDR, which says who removed it.
+	dadDeleteWait = 500 * time.Millisecond
 	// A failed address is tried again after dadRetryMin, doubling up to
 	// dadRetryMax while it keeps failing; passing resets it. The first
 	// retry is soon because most failures are an election move: the new
@@ -106,18 +109,66 @@ func (a *announcer) inDADBackoff(ip net.IP) (bool, time.Duration) {
 	return left > 0, left
 }
 
+// addrDeletes follows ip's deletions from link until done. Each value
+// says whether the kernel's DAD removed it: only that deletion carries
+// IFA_F_DADFAILED (addrconf_dad_stop sets it before ipv6_del_addr). A
+// tentative address another program removes (netplan apply, a network
+// manager reconfiguring the link, ip addr del) carries no such flag. nil
+// when there is no link to follow or the subscription fails.
+func addrDeletes(link netlink.Link, ip net.IP, done <-chan struct{}) <-chan bool {
+	if link == nil {
+		return nil
+	}
+	index := link.Attrs().Index
+	updates := make(chan netlink.AddrUpdate, 64)
+	// Closing the socket doesn't wake a blocked read, so the read times
+	// out (ending the subscription) once the watch can't need it.
+	timeout := unix.NsecToTimeval((dadWait + dadDeleteWait + time.Second).Nanoseconds())
+	if err := netlink.AddrSubscribeWithOptions(updates, done, netlink.AddrSubscribeOptions{ReceiveTimeout: &timeout}); err != nil {
+		return nil
+	}
+	out := make(chan bool, 4)
+	go func() {
+		for u := range updates {
+			if u.NewAddr || u.LinkIndex != index || !u.LinkAddress.IP.Equal(ip) {
+				continue
+			}
+			select {
+			case out <- u.Flags&unix.IFA_F_DADFAILED != 0:
+			default:
+			}
+		}
+	}()
+	return out
+}
+
+// deletes is addrDeletes, or the test's replacement.
+func (a *announcer) deletes(link netlink.Link, ip net.IP, done <-chan struct{}) <-chan bool {
+	if a.dadDeletes != nil {
+		return a.dadDeletes(link, ip, done)
+	}
+	return addrDeletes(link, ip, done)
+}
+
 // watchDAD follows ip through DAD on a goroutine of its own, one per
 // address. Passed: the backoff is reset and announce, if any, runs.
-// Failed, or gone while key still announces it (the kernel deleted it):
+// Failed, or deleted by the kernel's DAD while key still announces it:
 // the failure is recorded and every Service is synced again, which
-// withdraws it (announceLocal sees the backoff). Still tentative after
-// dadWait: nothing is announced; the next sync looks again.
+// withdraws it (announceLocal sees the backoff). Removed while tentative
+// by another program: not a DAD failure; every Service is synced again,
+// which adds it back at once. Gone with no deletion seen (the
+// subscription failed, or the address went before it began): counted as
+// DAD's, as the safe reading. Still tentative after dadWait: nothing is
+// announced; the next sync looks again.
 func (a *announcer) watchDAD(link netlink.Link, ip net.IP, key string, announce func()) {
 	if _, busy := a.dadWatching.LoadOrStore(ip.String(), struct{}{}); busy {
 		return
 	}
+	done := make(chan struct{})
+	deletes := a.deletes(link, ip, done)
 	go func() {
 		defer a.dadWatching.Delete(ip.String())
+		defer close(done)
 		for deadline := time.Now().Add(dadWait); ; time.Sleep(dadPoll) {
 			switch a.lookDAD(link, ip) {
 			case dadPassed:
@@ -129,6 +180,12 @@ func (a *announcer) watchDAD(link netlink.Link, ip net.IP, key string, announce 
 			case dadGone:
 				if _, ours := a.announced.Load(key); !ours {
 					return // withdrawn here, not by DAD
+				}
+				if !a.removedByDAD(deletes, ip) {
+					logging.Info(a.logger, "op", "dad", "ip", ip,
+						"msg", "removed while tentative by something other than DAD; adding it again")
+					a.forceSync()
+					return
 				}
 				a.failDAD(ip)
 				return
@@ -142,6 +199,22 @@ func (a *announcer) watchDAD(link netlink.Link, ip net.IP, key string, announce 
 			}
 		}
 	}()
+}
+
+// removedByDAD reads, from deletes, whether the kernel's DAD removed ip,
+// which is already gone: true when the deletion says so, or when none is
+// seen within dadDeleteWait.
+func (a *announcer) removedByDAD(deletes <-chan bool, ip net.IP) bool {
+	if deletes == nil {
+		return true
+	}
+	select {
+	case byDAD := <-deletes:
+		return byDAD
+	case <-time.After(dadDeleteWait):
+		logging.Debug(a.logger, "op", "dad", "ip", ip, "msg", "gone with no deletion seen: counted as a DAD failure")
+		return true
+	}
 }
 
 // failDAD records that ip failed DAD and schedules the retry. The sync
