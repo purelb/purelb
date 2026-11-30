@@ -30,6 +30,8 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"purelb.io/internal/egresshook"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
@@ -202,4 +204,48 @@ func TestAnnounceAfterDAD(t *testing.T) {
 	state.Store(2) // DAD failed: the kernel deleted it
 	time.Sleep(300 * time.Millisecond)
 	assert.Equal(t, before, sent(), "never for an address that failed DAD")
+}
+
+// An external group announced remotely has no pool ranges: its Service's
+// address goes on the dummy interface as a host route, by the group the
+// allocator recorded. Another group's address is not touched.
+func TestNetnsExternalRemote(t *testing.T) {
+	a, _, dummy := placeSandbox(t)
+	a.client = nopServiceEvent{}
+	require.NoError(t, a.SetConfig(&purelbv2.Config{
+		Agents: []*purelbv2.LBNodeAgent{{Spec: purelbv2.LBNodeAgentSpec{Local: &purelbv2.LBNodeAgentLocalSpec{DummyInterface: "kube-lb0"}}}},
+		Groups: []*purelbv2.ServiceGroup{
+			{ObjectMeta: metav1.ObjectMeta{Name: "ipam"}, Spec: purelbv2.ServiceGroupSpec{
+				External: &purelbv2.ServiceGroupExternalSpec{Provider: "p", Announce: purelbv2.PoolTypeRemote}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "ipam-local"}, Spec: purelbv2.ServiceGroupSpec{
+				External: &purelbv2.ServiceGroupExternalSpec{Provider: "p", Announce: purelbv2.PoolTypeLocal}}},
+		},
+	}))
+	cfg := a.cfg.Load()
+	assert.Equal(t, map[string]bool{"ipam": true}, cfg.externalRemote)
+
+	svc := &v1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web",
+		Annotations: map[string]string{purelbv2.PoolAnnotation: "ipam"}}}
+	for ip, ones := range map[string]int{"198.51.100.5": 32, "2001:db8:99::5": 128} {
+		lbIP := net.ParseIP(ip)
+		assert.True(t, a.isRemote(cfg, svc, lbIP))
+		require.NoError(t, a.announceRemote(cfg, svc, nil, lbIP))
+		got := addrOn(t, dummy, ip)
+		require.NotNil(t, got, ip)
+		n, _ := got.Mask.Size()
+		assert.Equal(t, ones, n, ip)
+		_, announced := a.announced.Load(renewalKey("default/web", ip))
+		assert.True(t, announced, ip)
+	}
+	assert.NotZero(t, addrOn(t, dummy, "2001:db8:99::5").Flags&unix.IFA_F_DEPRECATED, "never a source")
+
+	local := svc.DeepCopy()
+	local.Annotations[purelbv2.PoolAnnotation] = "ipam-local"
+	assert.False(t, a.isRemote(cfg, local, net.ParseIP("198.51.100.6")), "announced locally")
+	require.Error(t, a.announceRemote(cfg, local, nil, net.ParseIP("198.51.100.6")), "no pool has it")
+	assert.Nil(t, addrOn(t, dummy, "198.51.100.6"))
+	for _, ip := range []string{"198.51.100.5", "2001:db8:99::5"} {
+		require.NoError(t, a.deleteAddress("default/web", "test", net.ParseIP(ip)))
+		assert.Nil(t, addrOn(t, dummy, ip), "withdrawn")
+	}
 }

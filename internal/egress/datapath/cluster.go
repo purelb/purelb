@@ -37,13 +37,15 @@ func ClusterRoutes(h *netlink.Handle, nodes map[netip.Addr]bool) ([]netip.Prefix
 	var routes []netlink.Route
 	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		// Table unspecified with the table filter: every table.
-		rs, err := h.RouteListFiltered(family, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+		rs, err := Dump(func() ([]netlink.Route, error) {
+			return h.RouteListFiltered(family, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+		})
 		if err != nil {
 			return nil, err
 		}
 		routes = append(routes, rs...)
 	}
-	links, err := h.LinkList()
+	links, err := Dump(h.LinkList)
 	if err != nil {
 		return nil, err
 	}
@@ -52,6 +54,26 @@ func ClusterRoutes(h *netlink.Handle, nodes map[netip.Addr]bool) ([]netip.Prefix
 		names[l.Attrs().Index] = l.Attrs().Name
 	}
 	return clusterRoutes(routes, names, nodes), nil
+}
+
+// Broadcasts are this node's IPv4 directed broadcasts: the destinations of
+// the local table's broadcast routes, which the kernel delivers here and
+// never forwards.
+func Broadcasts(h *netlink.Handle) ([]netip.Addr, error) {
+	rs, err := Dump(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_BROADCAST},
+			netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, r := range rs {
+		if p, ok := prefixOf(r.Dst); ok && p.Addr().Is4() {
+			out = append(out, p.Addr())
+		}
+	}
+	return out, nil
 }
 
 // clusterRoutes applies the rule of design 6.3 to routes. A route's prefix
@@ -106,7 +128,43 @@ func clusterRoutes(routes []netlink.Route, names map[int]string, nodes map[netip
 		}
 		return a.Bits() - b.Bits()
 	})
+	return withoutCovered(out)
+}
+
+// withoutCovered drops each prefix that lies inside another one of sorted
+// (by address, then shorter first), which adds nothing to the set: Calico
+// routes each pod (/32, /128) inside its node's block route, so without
+// this every pod started changed the cluster networks. The prefixes kept
+// don't overlap and stay sorted, so a prefix inside any kept one is inside
+// the last one kept.
+func withoutCovered(sorted []netip.Prefix) []netip.Prefix {
+	out := sorted[:0]
+	for _, p := range sorted {
+		if n := len(out); n > 0 && out[n-1].Bits() <= p.Bits() && out[n-1].Contains(p.Addr()) {
+			continue
+		}
+		out = append(out, p)
+	}
 	return out
+}
+
+// WithoutCoveredBy drops each of routes inside (or equal to) a prefix of
+// known: the cluster networks the API names (a Node's pod CIDR) already
+// hold it. Without this, a CNI routing each pod (/32, /128) with no route
+// covering them all (Canal) changed the cluster networks at every pod.
+func WithoutCoveredBy(routes, known []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range routes {
+		if !slices.ContainsFunc(known, func(k netip.Prefix) bool { return k.Bits() <= r.Bits() && k.Contains(r.Addr()) }) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// PrefixOf is n as a prefix (masked, IPv4 unmapped); false when it isn't one.
+func PrefixOf(n *net.IPNet) (netip.Prefix, bool) {
+	return prefixOf(n)
 }
 
 // ownTable reports whether a routing table is egress's own.

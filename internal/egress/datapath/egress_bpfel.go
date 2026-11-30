@@ -19,7 +19,7 @@ type egressAddrEntry struct {
 	Table      uint32
 	Base       uint16
 	Shift      uint8
-	Held       uint8
+	Flags      uint8
 }
 
 type egressAddrKey struct {
@@ -99,6 +99,12 @@ type egressInboundScratch struct {
 	Now     uint64
 	Ifindex uint32
 	Src     [4]uint32
+	Ck      uint32
+	L4off   uint32
+	Sport   uint16
+	Dport   uint16
+	Proto   uint8
+	Ipad    [3]uint8
 	_       [4]byte
 }
 
@@ -237,6 +243,7 @@ type egressUnderlayKey struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	egressMapAddrCfg        = "addr_cfg"
+	egressMapBcast4         = "bcast4"
 	egressMapCluster4       = "cluster4"
 	egressMapCluster6       = "cluster6"
 	egressMapEgressCfg      = "egress_cfg"
@@ -334,6 +341,7 @@ type egressProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type egressMapSpecs struct {
 	AddrCfg        *ebpf.MapSpec `ebpf:"addr_cfg"`
+	Bcast4         *ebpf.MapSpec `ebpf:"bcast4"`
 	Cluster4       *ebpf.MapSpec `ebpf:"cluster4"`
 	Cluster6       *ebpf.MapSpec `ebpf:"cluster6"`
 	EgressCfg      *ebpf.MapSpec `ebpf:"egress_cfg"`
@@ -393,6 +401,7 @@ func (o *egressObjects) Close() error {
 // It can be passed to loadEgressObjects or ebpf.CollectionSpec.LoadAndAssign.
 type egressMaps struct {
 	AddrCfg        *ebpf.Map `ebpf:"addr_cfg"`
+	Bcast4         *ebpf.Map `ebpf:"bcast4"`
 	Cluster4       *ebpf.Map `ebpf:"cluster4"`
 	Cluster6       *ebpf.Map `ebpf:"cluster6"`
 	EgressCfg      *ebpf.Map `ebpf:"egress_cfg"`
@@ -428,6 +437,7 @@ type egressMaps struct {
 func (m *egressMaps) Close() error {
 	return _EgressClose(
 		m.AddrCfg,
+		m.Bcast4,
 		m.Cluster4,
 		m.Cluster6,
 		m.EgressCfg,

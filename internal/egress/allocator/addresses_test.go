@@ -16,6 +16,7 @@ package allocator
 
 import (
 	"context"
+	"net"
 	"sort"
 	"testing"
 
@@ -176,6 +177,38 @@ func TestReplayAfterRebuild(t *testing.T) {
 	f.reconcile(t, "egress/voice/second")
 	assert.Equal(t, []string{"192.168.10.10", "192.168.10.11"}, addressesOf(f.endpoints(t)))
 	assert.Equal(t, 2, f.inUse(t, "default"))
+}
+
+// A pool rebuild replays each EgressEndpoints as the allocator last left
+// it: one the informer hasn't shown yet, still being created or written but
+// not yet seen, is recorded too, so its address isn't given again.
+func TestReplayRecordsWritesTheInformerHasntShown(t *testing.T) {
+	f := newFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil))
+	ep := func(name, addr string) *purelbv2.EgressEndpoints {
+		return &purelbv2.EgressEndpoints{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.r.namespace, Labels: map[string]string{
+				egress.LabelKind: "Egress", egress.LabelNamespace: "voice", egress.LabelName: name}},
+			Spec: purelbv2.EgressEndpointsSpec{State: stateActive, Address: addr, ServiceGroup: "default"},
+		}
+	}
+	f.r.creating["creating"] = ep("creating", "192.168.10.10")
+	f.r.written.Store("written", ep("written", "192.168.10.11"))
+	var got []string
+	f.r.Replay(func(pool, key string, ips []net.IP, reference bool) error {
+		for _, ip := range ips {
+			got = append(got, pool+" "+ip.String())
+		}
+		return nil
+	})
+	sort.Strings(got)
+	assert.Equal(t, []string{"default 192.168.10.10", "default 192.168.10.11"}, got)
+
+	// A create is in flight until its write finishes.
+	g := newFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil), egressObj("voice", "sip", nil))
+	require.NoError(t, g.r.Sync("egress/voice/sip"))
+	assert.Len(t, g.r.creating, 1, "submitted")
+	g.settle(t)
+	assert.Empty(t, g.r.creating, "written")
 }
 
 // A remote group's addresses are routed: MultiAnnouncer.

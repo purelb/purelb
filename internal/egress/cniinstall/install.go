@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,6 +52,14 @@ const (
 	revertWithin = time.Second
 	warWindow    = 10 * time.Second
 	warReverts   = 5
+)
+
+// tempPrefix starts the name of a plugin binary still being copied, so the
+// runtime never finds it. copyChunk is how much of it a copy leaves in the
+// page cache at a time.
+const (
+	tempPrefix = ".purelb-egress-"
+	copyChunk  = 4 << 20
 )
 
 // Installer keeps the plugin and its chain entry in the CNI directories.
@@ -118,6 +127,12 @@ func Main(args []string) {
 
 // RemovePlugin takes the plugin out of the chain and removes its binary, as a
 // teardown does, with no installer running (D26's break-glass).
+// ErrCNIOwned is RemovePlugin's error when the CNI's own configuration
+// chains the plugin, putting the entry back each time it is removed (Cilium's
+// cni.configMap): everything else is removed, the entry and binary stay
+// until the operator removes the entry there.
+var ErrCNIOwned = errors.New("the CNI's own configuration chains the plugin")
+
 func RemovePlugin(logger log.Logger, confDir, binDir string) error {
 	// The removal installs the binary first if a chain names one that's gone,
 	// so no chain ever names a missing plugin: it needs its own binary.
@@ -126,15 +141,34 @@ func RemovePlugin(logger log.Logger, confDir, binDir string) error {
 		return err
 	}
 	in := &Installer{Logger: logger, ConfDir: confDir, BinDir: binDir, Self: self, now: time.Now, removing: true}
-	// The binary waits for the entry to stay out past revertWithin.
-	for deadline := time.Now().Add(5 * revertWithin); ; time.Sleep(100 * time.Millisecond) {
+	return in.remove()
+}
+
+// removeSettle bounds how long after its last removal the entry must stay
+// out, and removeMax the whole removal (an entry put back slower than a
+// write war, each time).
+const (
+	removeSettle = 5 * revertWithin
+	removeMax    = time.Minute
+)
+
+// remove is RemovePlugin's loop: the binary waits for the entry to stay out
+// past revertWithin. The wait is timed from the last removal, not from the
+// start: the first pass can take seconds before it removes anything (it
+// hashes both plugin binaries, about 1.2 s each on a test cluster's nodes).
+func (in *Installer) remove() error {
+	start := in.now()
+	for ; ; time.Sleep(100 * time.Millisecond) {
 		st := in.teardown()
 		switch {
 		case st.Chain == cnisock.ChainOff:
 			return nil
+		case st.Reason == cnisock.ReasonCNIOwned:
+			return fmt.Errorf("%w: %s", ErrCNIOwned, st.Message)
 		case st.Reason != "":
 			return errors.New(st.Message)
-		case time.Now().After(deadline):
+		}
+		if now := in.now(); now.Sub(in.lastWrite) > removeSettle || now.Sub(start) > removeMax {
 			return errors.New("the chain entry kept coming back")
 		}
 	}
@@ -152,6 +186,7 @@ func (in *Installer) Run(stop <-chan struct{}) error {
 	}
 	logging.Info(in.Logger, "op", "cniInstall", "confDir", in.ConfDir, "binDir", in.BinDir, "desired", in.DesiredPath,
 		"msg", "installer started")
+	in.removeTemps()
 	in.reconcile()
 	t := time.NewTicker(cnisock.StatusRefresh)
 	defer t.Stop()
@@ -200,6 +235,28 @@ func watch(stop <-chan struct{}, dirs ...string) (<-chan struct{}, error) {
 		}
 	}()
 	return events, nil
+}
+
+// removeTemps removes the partial copies an installer killed mid-copy left
+// behind. Only the installer makes them, and the rename that finishes a
+// copy retries at the next look if a stopping installer's copy goes too.
+func (in *Installer) removeTemps() {
+	entries, err := os.ReadDir(in.BinDir)
+	if err != nil {
+		logging.Info(in.Logger, "op", "cniInstall", "binDir", in.BinDir, "error", err, "msg", "can't look for partial copies")
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), tempPrefix) {
+			continue
+		}
+		path := filepath.Join(in.BinDir, e.Name())
+		if err := os.Remove(path); err != nil {
+			logging.Info(in.Logger, "op", "cniInstall", "file", path, "error", err, "msg", "can't remove a partial copy")
+			continue
+		}
+		logging.Info(in.Logger, "op", "cniInstall", "file", path, "msg", "removed a partial copy left by a killed installer")
+	}
 }
 
 // reconcile brings the CNI directories in line with the desired state
@@ -321,8 +378,8 @@ func (in *Installer) undone(path string, now time.Time) bool {
 // (Cilium's cni.configMap, §10.4): the installer stops editing and keeps
 // the binary that entry needs (user decision 2026-11-03). A chain naming
 // the plugin always has its binary: one the CNI writes again long after
-// the binary went (Cilium starting after a reboot, found on t2-cilium
-// 2026-11-03) gets it back, or every pod ADD on the node fails. Anything
+// the binary went (Cilium starting after a reboot, found on a Cilium
+// cluster) gets it back, or every pod ADD on the node fails. Anything
 // left reports the chain Present.
 func (in *Installer) teardown() cnisock.InstallerStatus {
 	st := cnisock.InstallerStatus{Chain: cnisock.ChainPresent}
@@ -346,6 +403,10 @@ func (in *Installer) teardown() cnisock.InstallerStatus {
 					st.Reason, st.Message = cnisock.ReasonFailed, "installing the plugin binary the chain names: "+err.Error()
 					return st
 				}
+				// ensureBinary may have hashed both binaries (seconds): the
+				// revert check, the write's time and the binary's wait are
+				// all from now on.
+				now = in.now()
 				if in.stopped || in.undone(path, now) {
 					if in.reported.Reason != cnisock.ReasonCNIOwned {
 						logging.Info(in.Logger, "op", "cniInstall", "conflist", path,
@@ -407,13 +468,13 @@ func (in *Installer) ensureBinary() error {
 		return err
 	}
 	defer r.Close()
-	f, err := os.CreateTemp(in.BinDir, ".purelb-egress-*")
+	f, err := os.CreateTemp(in.BinDir, tempPrefix+"*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp) // after the rename, there is nothing to remove
-	_, err = io.Copy(f, r)
+	err = copyUncached(f, r)
 	if err == nil {
 		err = f.Chmod(0o755)
 	}
@@ -430,6 +491,37 @@ func (in *Installer) ensureBinary() error {
 		logging.Info(in.Logger, "op", "cniInstall", "binary", dst, "msg", "plugin binary installed")
 	}
 	return err
+}
+
+// copyUncached copies src to dst, flushing each chunk to disk and dropping it
+// and its source from the page cache. The cache counts against the
+// container's memory limit and the binary is bigger than that limit: copied
+// in one go, dirty pages the kernel can't yet reclaim get the installer
+// OOM-killed.
+func copyUncached(dst, src *os.File) error {
+	buf := make([]byte, copyChunk)
+	var off int64
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return err
+			}
+			if err := unix.Fdatasync(int(dst.Fd())); err != nil {
+				return err
+			}
+			// Only advice: a page it leaves behind is clean, so reclaimable.
+			_ = unix.Fadvise(int(dst.Fd()), off, int64(n), unix.FADV_DONTNEED)
+			_ = unix.Fadvise(int(src.Fd()), off, int64(n), unix.FADV_DONTNEED)
+			off += int64(n)
+		}
+		if errors.Is(rerr, io.EOF) {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
 }
 
 // digest is the SHA-256 of the file at path.

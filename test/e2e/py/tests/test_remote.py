@@ -1185,7 +1185,7 @@ def test_a_remote_ipv6_vip_serves_traffic_from_a_pod(
         cluster.core.delete_namespaced_pod(name, NAMESPACE, grace_period_seconds=0)
 
 
-@pytest.mark.requires("router")
+@pytest.mark.requires("router", "bgp")
 @pytest.mark.parametrize("host_routes", [False, True], ids=["default-aggregation", "host-routes"])
 def test_address_guard_on_remote_addresses(
     cluster: Cluster, topo: topology.Topology, remote_group, lb_service, address_guard,
@@ -1277,7 +1277,7 @@ def test_address_guard_on_remote_addresses(
                    description=f"UDP to {address} to be dropped by the guard")
 
 
-@pytest.mark.requires("router")
+@pytest.mark.requires("router", "bgp")
 def test_address_guard_failure_policy_without_the_bpf_capability(
     cluster: Cluster, topo: topology.Topology, default_servicegroup: str, remote_group,
     lb_service, address_guard, router, agent_metrics,

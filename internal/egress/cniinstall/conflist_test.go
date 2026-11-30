@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// flannelConf is prox-purelb2's conflist, byte for byte.
+// flannelConf is a flannel cluster's conflist, byte for byte.
 const flannelConf = `{
   "name": "cbr0",
   "cniVersion": "0.3.1",

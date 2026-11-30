@@ -38,6 +38,7 @@ import (
 // with an eligibility test, and the test.
 type steerElector struct {
 	live     []string
+	notReady map[string]bool // live nodes whose routed addresses aren't in place
 	winner   func(preferred []string) string
 	eligible map[string]bool
 	filters  map[string]func(string) bool
@@ -52,7 +53,18 @@ func (e *steerElector) SteeringWinner(_ string, eligible func(string) bool, pref
 	e.filters[strings.Join(preferred, ",")] = eligible
 	return e.winner(preferred)
 }
-func (e *steerElector) SteeringLive() []string       { return e.live }
+func (e *steerElector) SteeringLive() []string { return e.live }
+func (e *steerElector) SteeringReady() []string {
+	var out []string
+	for _, n := range e.live {
+		if !e.notReady[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+func (e *steerElector) SetEgressReady(bool)          {}
+func (e *steerElector) OnSteeringChange(func())      {}
 func (e *steerElector) LastRenewal() time.Time       { return time.Time{} }
 func (e *steerElector) LeaseDuration() time.Duration { return 10 * time.Second }
 
@@ -86,7 +98,8 @@ func steerAddress(name, addr, poolType string, shared bool, preferred ...string)
 }
 
 // Each slot steers to its address's holders in the steering view (§5.5):
-// a local address's election winner; a routed one's live advertisers;
+// a local address's election winner; a routed one's live advertisers
+// whose lease says their routed addresses are in place;
 // a shared one's nodes as its Service's LB path places it. Only
 // egress-capable nodes hold; d isn't.
 func TestSteering(t *testing.T) {
@@ -120,6 +133,16 @@ func TestSteering(t *testing.T) {
 		"the dedicated address's election has egress eligibility, the Service's none")
 	assert.Equal(t, []string{"b", "c"}, got[4].holders, "both Services' endpoint nodes, capable ones")
 	assert.Equal(t, dpSteer{addr: netip.MustParseAddr("192.0.2.9")}, got[5], "no EgressAddress: no holder")
+
+	// b's lease doesn't say its routed addresses are in place (a
+	// restarted advertiser still placing them): no routed traffic to it,
+	// dedicated or shared; its local election is unaffected.
+	e.notReady = map[string]bool{"b": true}
+	got = a.steering(s, stage)
+	assert.Equal(t, []string{"a"}, got[2].holders)
+	assert.Equal(t, []string{"c"}, got[4].holders)
+	assert.Equal(t, []string{"b"}, got[1].holders)
+	e.notReady = nil
 
 	// The Service's election moves; and the routed advertisers' leases.
 	a.ServicePlacement("app/web", sharedLocal.AsSlice(), &egresshook.ServicePlacement{})

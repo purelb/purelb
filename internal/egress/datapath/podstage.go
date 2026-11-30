@@ -47,6 +47,13 @@ type PodStage struct {
 	Cluster []netip.Prefix
 	// Pods maps each selected pod's addresses to its pod-set id (SourceIP).
 	Pods map[netip.Addr]uint8
+	// Backstop maps the addresses of the pods a FailClosed policy selects to
+	// their pod-set id, on a node classifying by mark: classified by source
+	// address as well, so a CNI that clears pl_pod_tag's mark (Calico's eBPF
+	// dataplane finishing its start after a boot, found on a test cluster)
+	// never lets one leave unclassified. Each of their new flows arriving
+	// without the mark is counted (Untagged).
+	Backstop map[netip.Addr]uint8
 	// PodSets are each pod-set id's policies, by name, in rank order.
 	PodSets map[uint8][]string
 	// Policies are the policies (a PerPod policy once per pod) by name.
@@ -226,24 +233,43 @@ func (b *builder) podStage(p PodStage) error {
 		b.rule(ch, goTo("noeg")...)
 		podsets = append(podsets, m.verdictElem(id, goTo(ch.Name)))
 	}
-	if p.SourceIP {
-		pods := map[string][]nftables.SetElement{}
-		for addr, id := range p.Pods {
-			if _, ok := p.PodSets[id]; ok {
-				f := familyOf(addr)
-				pods[f.n] = append(pods[f.n], nftables.SetElement{Key: addr.AsSlice(),
-					VerdictData: &expr.Verdict{Kind: expr.VerdictGoto, Chain: fmt.Sprintf("ps_%d", id)}})
-			}
+	// Pods by source address: every selected pod's (SourceIP), or the
+	// FailClosed ones' (Backstop), with a plain set of the latter to count by.
+	bySource := func(name string, addrs map[netip.Addr]uint8, plain string) error {
+		pods, keys := map[string][]nftables.SetElement{}, map[string][]nftables.SetElement{}
+		for addr, id := range sourceElems(addrs, p.PodSets) {
+			f := familyOf(addr)
+			pods[f.n] = append(pods[f.n], sourceElem(addr, id))
+			keys[f.n] = append(keys[f.n], nftables.SetElement{Key: addr.AsSlice()})
 		}
 		for _, f := range nftFamilies {
-			if err := b.set(&nftables.Set{Name: "pods" + f.n, IsMap: true, KeyType: addrType(f), DataType: nftables.TypeVerdict},
+			if err := b.set(&nftables.Set{Name: name + f.n, IsMap: true, KeyType: addrType(f), DataType: nftables.TypeVerdict},
 				pods[f.n]); err != nil {
 				return err
 			}
+			if plain != "" {
+				if err := b.set(&nftables.Set{Name: plain + f.n, KeyType: addrType(f)}, keys[f.n]); err != nil {
+					return err
+				}
+			}
 		}
-	} else if err := b.set(&nftables.Set{Name: "podset", IsMap: true, KeyType: nftables.TypeMark, KeyByteOrder: binaryutil.NativeEndian,
-		DataType: nftables.TypeVerdict}, podsets); err != nil {
-		return err
+		return nil
+	}
+	if p.SourceIP {
+		if err := bySource("pods", p.Pods, ""); err != nil {
+			return err
+		}
+	} else {
+		if err := b.set(&nftables.Set{Name: "podset", IsMap: true, KeyType: nftables.TypeMark, KeyByteOrder: binaryutil.NativeEndian,
+			DataType: nftables.TypeVerdict}, podsets); err != nil {
+			return err
+		}
+		if err := bySource("backstop", p.Backstop, "backstopped"); err != nil {
+			return err
+		}
+		for _, f := range nftFamilies {
+			b.obj(&nftables.NamedObj{Name: "untagged" + f.n, Type: nftables.ObjTypeCounter, Obj: &expr.Counter{}})
+		}
 	}
 
 	// The stage probe (design 6.1): counted just ahead of classify, with
@@ -265,6 +291,13 @@ func (b *builder) podStage(p PodStage) error {
 		b.rule(cl, cat(probeFlow(f), verdict(expr.VerdictReturn))...)
 	}
 	if !p.SourceIP {
+		// FailClosed pods' new flows by source address, whatever their mark,
+		// counting those without it.
+		for _, f := range nftFamilies {
+			b.rule(cl, cat(ctState(expr.CtStateBitNEW), f.match(), f.saddr(1), b.lookup("backstopped"+f.n, false),
+				m.load(), isZero(), objref("untagged"+f.n))...)
+			b.rule(cl, cat(ctState(expr.CtStateBitNEW), f.match(), f.saddr(1), b.vmap("backstop"+f.n))...)
+		}
 		// Unselected pods and host traffic: nothing to do.
 		b.rule(cl, cat(m.load(), isZero(), m.loadCt(), isZero(), verdict(expr.VerdictReturn))...)
 	}
@@ -737,6 +770,21 @@ func ProbeCounts(c *nftables.Conn) (map[string]ProbeCount, error) {
 	out := map[string]ProbeCount{}
 	for _, f := range nftFamilies {
 		out[f.n] = ProbeCount{Seen: counts["probe_pre"+f.n], Tagged: counts["probe_tag"+f.n], Forwarded: counts["probe_fwd"+f.n]}
+	}
+	return out, nil
+}
+
+// Untagged reads, by family ("4", "6"), the new flows of FailClosed pods
+// (Backstop) that reached classify without pl_pod_tag's mark since the
+// session's first write of the table.
+func Untagged(c *nftables.Conn) (map[string]uint64, error) {
+	counts, err := stageCounters(c)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]uint64{}
+	for _, f := range nftFamilies {
+		out[f.n] = counts["untagged"+f.n]
 	}
 	return out, nil
 }

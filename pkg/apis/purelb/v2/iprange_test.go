@@ -228,3 +228,8 @@ func TestAddrFamily(t *testing.T) {
 		})
 	}
 }
+
+func TestHostSubnet(t *testing.T) {
+	assert.Equal(t, "198.51.100.5/32", HostSubnet(net.ParseIP("198.51.100.5")))
+	assert.Equal(t, "2001:db8::5/128", HostSubnet(net.ParseIP("2001:db8::5")))
+}

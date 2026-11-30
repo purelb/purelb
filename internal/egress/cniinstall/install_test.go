@@ -15,6 +15,7 @@
 package cniinstall
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,6 +328,64 @@ func TestRemovePlugin(t *testing.T) {
 	assert.NoFileExists(t, bin)
 }
 
+// A slow first pass (both binaries hashed before anything is removed: about
+// 1.2 s each on a test cluster's nodes, longer under load) doesn't count
+// against the entry staying out: that is timed from the removal itself, not
+// from the pass's start (found on a test cluster, twice).
+func TestRemovePluginSlowFirstPass(t *testing.T) {
+	e := newEnv(t)
+	e.enable(t, entry)
+	e.in.reconcile()
+	require.Equal(t, chained, e.read(t, e.flist))
+	clock, calls := time.Unix(1700000000, 0), 0
+	in := &Installer{Logger: log.NewNopLogger(), ConfDir: e.conf, BinDir: e.bin, Self: e.self, removing: true,
+		now: func() time.Time {
+			calls++
+			// Call 1 is the removal's start, 2 the first pass's; the hashing
+			// runs after it, so the next read is past it.
+			if calls == 3 {
+				clock = clock.Add(5500 * time.Millisecond) // the first pass's hashing, over removeSettle
+			} else {
+				clock = clock.Add(200 * time.Millisecond)
+			}
+			return clock
+		}}
+	require.NoError(t, in.remove())
+	assert.Equal(t, flannelConf, e.read(t, e.flist))
+	assert.NoFileExists(t, filepath.Join(e.bin, "purelb-egress"))
+}
+
+// The break-glass removal against a CNI that puts the entry back each time
+// (Cilium's cni.configMap): ErrCNIOwned, the entry and binary kept, which
+// egress-cleanup reports as a warning (user decision 2026-11-20).
+func TestRemovePluginCNIOwned(t *testing.T) {
+	e := newEnv(t)
+	e.enable(t, entry)
+	e.in.reconcile()
+	require.Equal(t, chained, e.read(t, e.flist))
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // the CNI
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			if b, err := os.ReadFile(e.flist); err == nil && string(b) != chained {
+				_ = os.WriteFile(e.flist, []byte(chained), 0o640)
+			}
+		}
+	}()
+	err := RemovePlugin(log.NewNopLogger(), e.conf, e.bin)
+	close(stop)
+	<-done
+	require.ErrorIs(t, err, ErrCNIOwned)
+	assert.Contains(t, err.Error(), "remove it from the CNI's own configuration")
+	assert.FileExists(t, filepath.Join(e.bin, "purelb-egress"), "the entry still needs it")
+}
+
 func TestInstallerTeardownCNIOwned(t *testing.T) {
 	e := newEnv(t)
 	require.NoError(t, os.WriteFile(e.flist, []byte(chained), 0o640))
@@ -360,8 +419,8 @@ func TestInstallerTeardownCNIOwned(t *testing.T) {
 }
 
 // The CNI writes the entry again long after the binary went (Cilium's
-// agent starting after a reboot, from its cni.configMap; found on
-// t2-cilium): the binary comes back at once, so no chain names a missing
+// agent starting after a reboot, from its cni.configMap; found on a
+// Cilium cluster): the binary comes back at once, so no chain names a missing
 // plugin, and the put-backs that follow stop the installer with it kept.
 func TestInstallerTeardownLateRewrite(t *testing.T) {
 	e := newEnv(t)
@@ -408,14 +467,44 @@ func TestInstallerTeardownNoWar(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+// A plugin bigger than a copy chunk arrives whole, and the file is the
+// plugin's, not a leftover temporary.
+func TestInstallerCopiesInChunks(t *testing.T) {
+	e := newEnv(t)
+	big := bytes.Repeat([]byte("0123456789abcdef"), (2*copyChunk+copyChunk/2)/16)
+	require.NoError(t, os.WriteFile(e.self, big, 0o755))
+	e.enable(t, entry)
+	e.in.reconcile()
+	got, err := os.ReadFile(filepath.Join(e.bin, "purelb-egress"))
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(big, got), "the plugin differs from the binary")
+	fi, err := os.Stat(filepath.Join(e.bin, "purelb-egress"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm())
+	entries, err := os.ReadDir(e.bin)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "nothing but the plugin")
+}
+
 func TestInstallerRun(t *testing.T) {
 	e := newEnv(t)
 	e.in.now = time.Now
+	// What a killed installer leaves behind goes at the next start, with
+	// egress off too; other files stay.
+	partial := filepath.Join(e.bin, tempPrefix+"123")
+	other := filepath.Join(e.bin, "flannel")
+	hidden := filepath.Join(e.bin, ".purelb-other")
+	for _, f := range []string{partial, other, hidden} {
+		require.NoError(t, os.WriteFile(f, []byte("x"), 0o755))
+	}
 	stop := make(chan struct{})
 	done := make(chan error)
 	go func() { done <- e.in.Run(stop) }()
 	require.Eventually(t, func() bool { _, err := os.Stat(e.in.StatusPath); return err == nil }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, flannelConf, e.read(t, e.flist), "nothing until the agent asks")
+	assert.NoFileExists(t, partial)
+	assert.FileExists(t, other)
+	assert.FileExists(t, hidden)
 
 	e.enable(t, entry)
 	require.Eventually(t, func() bool { return e.read(t, e.flist) == chained }, 5*time.Second, 10*time.Millisecond)

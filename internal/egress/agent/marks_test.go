@@ -61,7 +61,7 @@ func TestChooseByte(t *testing.T) {
 }
 
 func TestStepForward(t *testing.T) {
-	t1, t2 := &datapath.Table{}, &datapath.Table{}
+	t1, t2 := uint64(1), uint64(2)
 	at := time.Unix(1000, 0)
 	tick := func(d time.Duration) time.Time { at = at.Add(d); return at }
 	flows := func(m, tr uint64) datapath.SlotFlows { return datapath.SlotFlows{Marked: m, Translated: tr} }

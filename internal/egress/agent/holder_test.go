@@ -89,7 +89,10 @@ func (f *fakeElector) SteeringWinner(key string, eligible func(string) bool, pre
 	return "steer"
 }
 
-func (f *fakeElector) SteeringLive() []string { return nil }
+func (f *fakeElector) SteeringLive() []string  { return nil }
+func (f *fakeElector) SteeringReady() []string { return nil }
+func (f *fakeElector) SetEgressReady(bool)     {}
+func (f *fakeElector) OnSteeringChange(func()) {}
 
 func (f *fakeElector) LastRenewal() time.Time { return time.Time{} }
 

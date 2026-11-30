@@ -45,6 +45,16 @@ spec:
             description: >-
               New {{ $labels.family }} flows from selected pods on {{ $labels.instance }} are dropped: their slice has no free port, or the NAT table is full.
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
+        - alert: PurelbEgressConntrackInsertFailed
+          expr: rate(purelb_egress_conntrack_insert_failed_total[5m]) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Conntrack refuses new connections on egress node {{ $labels.instance }}
+            description: >-
+              Conntrack on {{ $labels.instance }} refuses new connections, which is how a netfilter-stage slice with no free port fails. The counter is node-wide: check the agent's egressConntrack log lines.
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
         - alert: PurelbEgressSliceExhaustion
           expr: purelb_egress_slice_utilization_ratio >= 0.8
           for: 10m

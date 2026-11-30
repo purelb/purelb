@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -484,10 +485,18 @@ func settle(kicked func(time.Duration) bool) {
 func TestNetnsWatchRoutes(t *testing.T) {
 	sandbox(t)
 	pool0 := dummy(t, "pool0", "192.0.2.1/24", "2001:db8:1::1/64")
+	pod0 := dummy(t, "pod0") // stands in for a pod's host-side device
 	eth0, err := netlink.LinkByName("eth0")
 	require.NoError(t, err)
+	applied := []netip.Prefix{netip.MustParsePrefix("10.244.0.0/16"), netip.MustParsePrefix("fd04::/48")}
+	// A route there before the watcher subscribes: read then, so sending
+	// it again unchanged doesn't kick. IPv6: the kernel tells of an IPv6
+	// route replaced unchanged, not of an IPv4 one.
+	before := &netlink.Route{Dst: cidrNet("fd05::/64"), LinkIndex: pod0}
+	require.NoError(t, netlink.RouteAdd(before))
 	kicked := runWatcher(t, func(stop <-chan struct{}, kick func()) {
-		watchRoutes(log.NewNopLogger(), stop, func() map[int]bool { return map[int]bool{pool0: true} }, kick)
+		watchRoutes(log.NewNopLogger(), stop, func() map[int]bool { return map[int]bool{pool0: true} },
+			func() []netip.Prefix { return applied }, kick)
 	})
 
 	for _, r := range []*netlink.Route{
@@ -495,10 +504,28 @@ func TestNetnsWatchRoutes(t *testing.T) {
 		{Dst: cidrNet("2001:db8:9::/64"), Gw: net.ParseIP("2001:db8:1::fe"), LinkIndex: pool0},
 		{Dst: cidrNet("203.0.113.0/24"), LinkIndex: eth0.Attrs().Index, Table: 100},
 		{Dst: cidrNet("198.18.0.0/24"), Gw: net.ParseIP("10.0.0.254"), LinkIndex: eth0.Attrs().Index},
+		// A default route in another table (policy routing) changes the uplinks.
+		{Gw: net.ParseIP("10.0.0.254"), LinkIndex: eth0.Attrs().Index, Table: 200},
+		// A cluster network applied, itself: a block released, a node gone.
+		{Dst: cidrNet("10.244.0.0/16"), LinkIndex: pod0},
+		{Dst: cidrNet("fd04::/48"), LinkIndex: pod0},
 	} {
 		require.NoError(t, netlink.RouteAdd(r))
 		assert.True(t, kicked(2*time.Second), "%v", r)
 		settle(kicked)
+	}
+	// Routes the cluster networks can't change by: a CNI's per-pod routes
+	// inside an applied network, link-local and multicast ones (a host
+	// veth's fe80::/64).
+	for _, r := range []*netlink.Route{
+		{Dst: cidrNet("10.244.1.5/32"), LinkIndex: pod0},
+		{Dst: cidrNet("fd04:0:0:1::5/128"), LinkIndex: pod0},
+		{Dst: cidrNet("fe80:1::/64"), LinkIndex: pod0},
+		{Dst: cidrNet("ff0e::/16"), LinkIndex: pod0},
+		{Dst: cidrNet("239.1.0.0/16"), LinkIndex: pod0},
+	} {
+		require.NoError(t, netlink.RouteAdd(r))
+		assert.False(t, kicked(300*time.Millisecond), "%v", r)
 	}
 	own := []*netlink.Route{
 		{Dst: cidrNet("203.0.113.0/24"), Gw: net.ParseIP("192.0.2.254"), LinkIndex: pool0, Table: datapath.PoolTable(0)},
@@ -516,16 +543,48 @@ func TestNetnsWatchRoutes(t *testing.T) {
 		assert.True(t, kicked(2*time.Second), "deleted from the agent's own table %d", r.Table)
 		settle(kicked)
 	}
+	// A route sent again unchanged (a CNI replacing its routes as it
+	// resyncs them) changes nothing; changed, it kicks.
+	for _, r := range []*netlink.Route{
+		before,
+		{Dst: cidrNet("10.244.0.0/16"), LinkIndex: pod0},
+		{Dst: cidrNet("fd04::/48"), LinkIndex: pod0},
+	} {
+		require.NoError(t, netlink.RouteReplace(r))
+		assert.False(t, kicked(500*time.Millisecond), "sent again unchanged: %v", r)
+	}
+	for _, r := range []*netlink.Route{
+		{Dst: cidrNet("10.244.0.0/16"), LinkIndex: pool0},
+		{Dst: cidrNet("fd04::/48"), LinkIndex: pool0},
+	} {
+		require.NoError(t, netlink.RouteReplace(r))
+		assert.True(t, kicked(2*time.Second), "changed: %v", r)
+		settle(kicked)
+	}
 }
 
 // TestNetnsWatchTunnel wakes the datapath when the tunnel device goes
 // down or away, and when a pod device comes or goes, and for no other
-// device.
+// device; it asks for a full pass (resync) once per subscription, not for
+// an event.
 func TestNetnsWatchTunnel(t *testing.T) {
 	sandbox(t)
 	tun := dummy(t, datapath.TunnelName)
 	other := dummy(t, "other0")
-	kicked := runWatcher(t, func(stop <-chan struct{}, kick func()) { watchTunnel(log.NewNopLogger(), stop, kick) })
+	var resyncs, podKicks atomic.Int32
+	kicked := runWatcher(t, func(stop <-chan struct{}, kick func()) {
+		// Pod devices kick on their own (they owe no full apply), counted
+		// apart and passed on.
+		watchTunnel(log.NewNopLogger(), stop, kick, func(netlink.LinkUpdate) {
+			podKicks.Add(1)
+			kick()
+		}, func() {
+			resyncs.Add(1)
+			kick()
+		})
+	})
+	require.Eventually(t, func() bool { return resyncs.Load() == 1 }, 2*time.Second, 10*time.Millisecond, "subscribed")
+	settle(kicked)
 
 	o, err := netlink.LinkByIndex(other)
 	require.NoError(t, err)
@@ -540,6 +599,7 @@ func TestNetnsWatchTunnel(t *testing.T) {
 	require.NoError(t, netlink.LinkDel(l))
 	assert.True(t, kicked(2*time.Second), "the tunnel deleted")
 	settle(kicked)
+	assert.Zero(t, podKicks.Load(), "the tunnel's events aren't a pod device's")
 
 	// A pod device: a veth whose peer is in another namespace.
 	require.NoError(t, netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vlocal0"}, PeerName: "vlocal1"}))
@@ -552,16 +612,105 @@ func TestNetnsWatchTunnel(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, netlink.LinkDel(v))
 	assert.True(t, kicked(2*time.Second), "a pod device went")
+	assert.GreaterOrEqual(t, podKicks.Load(), int32(2), "a pod device's events are pod kicks")
+	assert.Equal(t, int32(1), resyncs.Load(), "events kick, they don't resync")
+}
+
+// TestNetnsWatchAddrs: a placed IPv6 address the kernel deletes because
+// DAD failed is reported lost; one another program removes while it is
+// still tentative (netplan apply does, at a node address change) only
+// kicks, so it is placed again at once instead of backing off as a DAD
+// failure. Both kick.
+func TestNetnsWatchAddrs(t *testing.T) {
+	sandbox(t)
+	require.NoError(t, netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "dada"}, PeerName: "dadb"}))
+	va, err := netlink.LinkByName("dada")
+	require.NoError(t, err)
+	vb, err := netlink.LinkByName("dadb")
+	require.NoError(t, err)
+	for _, l := range []netlink.Link{va, vb} {
+		dad, err := os.ReadFile("/proc/sys/net/ipv6/conf/" + l.Attrs().Name + "/accept_dad")
+		require.NoError(t, err)
+		if string(dad) == "0\n" {
+			skipOrFailNetns(t, "accept_dad is 0 on %s", l.Attrs().Name)
+		}
+		require.NoError(t, netlink.LinkSetUp(l))
+	}
+	// Polled here, not by require.Eventually: its condition runs on
+	// another goroutine, outside the sandbox's namespace.
+	poll := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(50 * time.Millisecond) {
+			require.True(t, time.Now().Before(deadline), what)
+		}
+	}
+	poll("dada up", func() bool {
+		l, err := netlink.LinkByName("dada")
+		return err == nil && l.Attrs().OperState == netlink.OperUp
+	})
+
+	dup := netip.MustParseAddr("2001:db8:dad::1")
+	removed := netip.MustParseAddr("2001:db8:dad::2")
+	var lostAddrs atomic.Pointer[[]netip.Addr] // lost calls, from the watcher's goroutine
+	lostAddrs.Store(&[]netip.Addr{})
+	kicked := runWatcher(t, func(stop <-chan struct{}, kick func()) {
+		watchAddrs(log.NewNopLogger(), stop,
+			func() map[netip.Addr]bool { return map[netip.Addr]bool{dup: true, removed: true} },
+			func(a netip.Addr) {
+				l := append(append([]netip.Addr{}, *lostAddrs.Load()...), a)
+				lostAddrs.Store(&l)
+			}, kick)
+	})
+	settle(kicked)
+	add := func(l netlink.Link, a netip.Addr, flags int) *netlink.Addr {
+		addr := &netlink.Addr{IPNet: &net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(64, 128)},
+			Flags: flags, ValidLft: 300, PreferedLft: 300}
+		require.NoError(t, netlink.AddrAdd(l, addr))
+		return addr
+	}
+	tentative := func(a netip.Addr) bool {
+		list, err := netlink.AddrList(va, netlink.FAMILY_V6)
+		require.NoError(t, err)
+		for _, x := range list {
+			if x.IP.Equal(a.AsSlice()) {
+				return x.Flags&unix.IFA_F_TENTATIVE != 0
+			}
+		}
+		return false
+	}
+
+	// Removed by a program while tentative: a kick, not lost.
+	addr := add(va, removed, 0)
+	require.True(t, tentative(removed), "tentative after the add")
+	require.NoError(t, netlink.AddrDel(va, addr))
+	assert.True(t, kicked(2*time.Second), "the removal kicks")
+	settle(kicked)
+	assert.Empty(t, *lostAddrs.Load(), "a removal isn't a DAD failure")
+
+	// Another host has it: the kernel deletes it when DAD fails.
+	add(vb, dup, unix.IFA_F_NODAD)
+	add(va, dup, 0)
+	require.True(t, tentative(dup), "tentative after the add")
+	poll("the kernel's DAD deletion is lost", func() bool { return len(*lostAddrs.Load()) == 1 })
+	assert.Equal(t, []netip.Addr{dup}, *lostAddrs.Load())
 }
 
 // TestNetnsWatchNft wakes the datapath when something in the hardening
-// table is deleted, and not for other tables.
+// table is deleted, and not for other tables, nor for the agent's own
+// writes (its connection's port ID).
 func TestNetnsWatchNft(t *testing.T) {
 	sandbox(t)
 	c, err := nftables.New()
 	require.NoError(t, err)
 	require.NoError(t, datapath.SyncTable(c, datapath.Table{Hardening: datapath.Hardening{TunnelPort: 6082}}))
-	kicked := runWatcher(t, func(stop <-chan struct{}, kick func()) { watchNft(log.NewNopLogger(), stop, kick) })
+	var port uint32
+	own, err := datapath.NftConn(nftables.AsLasting(), datapath.NftPort(&port))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = own.CloseLasting() })
+	require.NotZero(t, port)
+	kicked := runWatcher(t, func(stop <-chan struct{}, kick func()) {
+		watchNft(log.NewNopLogger(), stop, func(p uint32) bool { return p == port }, kick)
+	})
 
 	other := c.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: "other"})
 	c.AddChain(&nftables.Chain{Name: "c", Table: other})
@@ -569,6 +718,10 @@ func TestNetnsWatchNft(t *testing.T) {
 	c.DelTable(other)
 	require.NoError(t, c.Flush())
 	assert.False(t, kicked(300*time.Millisecond), "another table")
+
+	// The agent's own rewrite deletes and re-adds the table's objects.
+	require.NoError(t, datapath.RewriteTable(own, datapath.Table{Hardening: datapath.Hardening{TunnelPort: 6083}}))
+	assert.False(t, kicked(300*time.Millisecond), "the agent's own rewrite")
 
 	tbl := &nftables.Table{Family: nftables.TableFamilyINet, Name: datapath.NftTable}
 	ch, err := c.ListChain(tbl, "tun_in")
@@ -582,6 +735,21 @@ func TestNetnsWatchNft(t *testing.T) {
 	c.DelTable(tbl)
 	require.NoError(t, c.Flush())
 	assert.True(t, kicked(2*time.Second), "the table deleted (a flushed ruleset)")
+}
+
+// TestNetnsListAddrFlags lists both families' addresses with their flags
+// (one dump per family).
+func TestNetnsListAddrFlags(t *testing.T) {
+	sandbox(t) // eth0: 10.0.0.1/24, fd00::1/64
+	got, err := listAddrFlags()
+	require.NoError(t, err)
+	for _, a := range []string{"10.0.0.1", "fd00::1"} {
+		f, ok := got[netip.MustParseAddr(a)]
+		if assert.True(t, ok, a) {
+			assert.NotZero(t, f&unix.IFA_F_PERMANENT, "%s: flags %#x", a, f)
+		}
+	}
+	assert.NotZero(t, got[netip.MustParseAddr("fd00::1")]&unix.IFA_F_NODAD, "IPv6 flags")
 }
 
 // TestNetnsWatchRules kicks on a deleted rule, either family, and not on
@@ -620,8 +788,11 @@ func TestNetnsApplyDatapathHeals(t *testing.T) {
 	require.NoError(t, err)
 	tbl := &nftables.Table{Family: nftables.TableFamilyINet, Name: datapath.NftTable}
 
+	// The table is read back only when the nftables watch or the periodic
+	// reconcile asks (checkTable), as each does here.
 	c.DelTable(tbl)
 	require.NoError(t, c.Flush())
+	a.checkTable.Store(true)
 	apply(t, a, w)
 	assert.Equal(t, nodes, setElems(t, "nodes4", "nodes6"), "the table is back")
 
@@ -629,6 +800,9 @@ func TestNetnsApplyDatapathHeals(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.SetDeleteElements(set, []nftables.SetElement{{Key: netip.MustParseAddr("10.0.0.2").AsSlice()}}))
 	require.NoError(t, c.Flush())
+	apply(t, a, w)
+	assert.NotEqual(t, nodes, setElems(t, "nodes4", "nodes6"), "an apply nothing asked to check doesn't read the table")
+	a.checkTable.Store(true)
 	apply(t, a, w)
 	assert.Equal(t, nodes, setElems(t, "nodes4", "nodes6"), "the element is back")
 
@@ -674,6 +848,19 @@ func TestNetnsApplyDatapathAddresses(t *testing.T) {
 		require.NoError(t, err)
 		return got
 	}
+	// What the maps hold for want: counters only where node-a counts, the
+	// lookup flags only where there are Service or reserved ports.
+	installed := func(want map[netip.Addr]*datapath.AddressEntries) map[netip.Addr]*datapath.AddressEntries {
+		out := map[netip.Addr]*datapath.AddressEntries{}
+		for addr, e := range want {
+			c := *e
+			c.Counted = counted(datapath.NodeID("node-a"), e)
+			c.ServicePorts = len(e.Services) > 0
+			c.ReservedPorts = len(e.Reserved) > 0
+			out[addr] = &c
+		}
+		return out
+	}
 
 	a := newNetnsAgent(dir)
 	w := want(node("node-b", "10.0.0.2", "fd00::2"))
@@ -682,13 +869,24 @@ func TestNetnsApplyDatapathAddresses(t *testing.T) {
 		a6: entries(false, map[uint16]uint64{}),
 	}
 	apply(t, a, w)
-	assert.Equal(t, w.hold.addrs, recovered(a))
+	assert.Equal(t, installed(w.hold.addrs), recovered(a))
+	assert.True(t, recovered(a)[a4].Counted, "held: counted")
+	assert.False(t, recovered(a)[a6].Counted, "neither held nor with a slice of node-a's: no counters")
+	assert.True(t, recovered(a)[a4].ServicePorts && recovered(a)[a4].ReservedPorts, "it has both")
+	assert.False(t, recovered(a)[a6].ServicePorts || recovered(a)[a6].ReservedPorts, "it has neither")
+
+	// Its Service and reserved ports go: the flags clear once they are out.
+	w.hold.addrs[a4].Services = map[datapath.PortKey]bool{}
+	w.hold.addrs[a4].Reserved = map[datapath.PortKey]uint64{}
+	apply(t, a, w)
+	assert.Equal(t, installed(w.hold.addrs), recovered(a))
+	assert.False(t, recovered(a)[a4].ServicePorts || recovered(a)[a4].ReservedPorts, "flags cleared")
 
 	// A slice freed, another moved, the IPv6 address now held too.
 	w.hold.addrs[a4] = entries(true, map[uint16]uint64{10: datapath.NodeID("node-b")})
 	w.hold.addrs[a6] = entries(true, map[uint16]uint64{12: datapath.NodeID("node-a")})
 	apply(t, a, w)
-	assert.Equal(t, w.hold.addrs, recovered(a))
+	assert.Equal(t, installed(w.hold.addrs), recovered(a))
 
 	// The agent exits; the IPv4 address goes while it is down.
 	closeAgent(a)
@@ -696,7 +894,7 @@ func TestNetnsApplyDatapathAddresses(t *testing.T) {
 	defer closeAgent(b)
 	delete(w.hold.addrs, a4)
 	apply(t, b, w)
-	assert.Equal(t, w.hold.addrs, recovered(b), "an address gone while the agent was down is pruned")
+	assert.Equal(t, installed(w.hold.addrs), recovered(b), "an address gone while the agent was down is pruned")
 }
 
 // pl_announce is on the uplinks only while the node holds an egress

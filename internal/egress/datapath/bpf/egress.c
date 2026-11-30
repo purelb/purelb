@@ -38,6 +38,15 @@
 // headers are copied with bpf_skb_load_bytes into the per-CPU scratch map,
 // parse state lives there too, values are chosen rather than pointers, and
 // loops run in bpf_loop.
+//
+// Without CAP_PERFMON the verifier also puts a speculation barrier (lfence on
+// x86) after every store to the BPF stack that spills a register or first
+// writes a slot (Spectre v4), about 5 ns each. So the per-packet paths keep
+// nothing on the stack: lookup keys are in scratch (or zero_key), a value
+// needed after a helper call is kept in scratch rather than a local, at most
+// skb and scratch stay in registers, and rare work is in __noinline
+// subprograms, whose frames only their callers pay for.
+// TestBPFStackStores holds each program's count of stack stores.
 
 #include <linux/bpf.h>
 #include <linux/pkt_cls.h>
@@ -132,6 +141,7 @@ enum reason {
 	R_PTB_LIMITED,      // an error not sent, over the rate limit (the packet is dropped)
 	R_INBOUND_RECORDED, // eBPF stage: a flow into a selected pod recorded
 	R_INBOUND_REPLY,    // eBPF stage: a reply to one, passed untranslated
+	R_BROADCAST,        // tunnel: transit to a directed broadcast of this node (dropped)
 	R_MAX,
 };
 
@@ -163,8 +173,16 @@ struct addr_entry {
 	__u32 table;       // the pool interface's routing table, for transit
 	__u16 base;        // first slice port
 	__u8 shift;        // log2(slice size); slices align on absolute ports
-	__u8 held;         // this node announces or advertises the address
+	__u8 flags;        // AF_*
 };
+
+// addr_entry flags. AF_SERVICE_PORTS and AF_RESERVED say the address has
+// entries in svc_ports or reserved: the agent sets them before it adds the
+// first and clears them after it removes the last, so an address without
+// any skips those lookups.
+#define AF_HELD          0x01 // this node announces or advertises the address
+#define AF_SERVICE_PORTS 0x02
+#define AF_RESERVED      0x04
 
 struct slice_key {
 	__u32 addr[4];
@@ -316,7 +334,7 @@ struct nat_key {
 
 struct nat_val {
 	__u32 addr[4];
-	__u64 ts;     // bpf_ktime_get_ns of the last packet (GC)
+	__u64 ts;     // bpf_ktime_get_coarse_ns of the last packet (GC): CLOCK_MONOTONIC, a tick behind at most
 	__u16 port;
 	__u8 state;   // NS_*
 	__u8 slot;
@@ -399,6 +417,22 @@ struct scratch {
 	struct underlay_key uk;
 	__u64 fval;
 	__u64 owner;
+	struct addr_entry ac; // the packet's addr_cfg entry, copied
+	struct node nd;       // the owner's nodes entry, copied
+	__u32 l3;             // where the network header starts
+	__u32 ck;             // egress_reasons' key (count)
+	__be16 proto;         // the network protocol, past in-band VLAN tags
+	__u16 rport, lport;   // the eBPF stage: the flow's remote and local port
+	__u16 op_port;        // owner_of: the port whose owner is sought (address in ak)
+	__u8 hop;             // dec_hop: the new TTL or hop limit
+	__u8 qproto;           // parse_quote: the quoted protocol
+	__u64 fragv;          // owner_of: a first fragment's owner, for frags
+	__u64 now;            // the eBPF stage: bpf_ktime_get_coarse_ns of this packet
+	__s64 rw_diff;        // nat_rewrite: the address checksum difference
+	__u32 rw_aoff, rw_csoff, rw_poff; // nat_rewrite: address, L4 checksum, port offsets
+	__u16 rw_oport, rw_nport;         // nat_rewrite: the port before and after
+	__u8 rw_v6, rw_l4, rw_udp, rw_icmp4;
+	struct pod_policy pp; // the eBPF stage: the policy a new flow matched
 	__u32 ifindex; // a pool_ifs key
 	__u8 hdr[40];  // the IPv4 or IPv6 header
 	__u8 l4b[8];   // ports, or the ICMP header
@@ -473,9 +507,10 @@ struct {
 	__type(value, __u64);
 } reserved SEC(".maps");
 
+// The Service ports of addresses shared with a Service: 16,384 per node.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
+	__uint(max_entries, 16384);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct port_key);
 	__type(value, __u8);
@@ -486,14 +521,16 @@ struct {
 // under pressure only costs later fragments of old datagrams.
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 4096);
 	__type(key, struct frag_key);
 	__type(value, __u64);
 } frags SEC(".maps");
 
+// Every node of the cluster: egress supports at most 1,024 nodes (twice the
+// 500-node target); node_by_underlay and peer_seen hold two addresses each.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 8192);
+	__uint(max_entries, 1024);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, __u64);
 	__type(value, struct node);
@@ -501,7 +538,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 2048);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct underlay_key);
 	__type(value, __u64);
@@ -534,7 +571,7 @@ struct {
 // answered from (bpf_ktime_get_ns); the agent reads it.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 2048);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct underlay_key);
 	__type(value, __u64);
@@ -564,6 +601,19 @@ struct {
 	__type(value, __u8);
 } cluster6 SEC(".maps");
 
+// This node's IPv4 directed broadcasts: the kernel local table's
+// broadcast routes. forward()'s lookup names one table, so it never sees
+// them and would send one out as a broadcast frame; the kernel delivers
+// such a packet locally and never forwards it (bc_forwarding off). IPv6
+// has no broadcast.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, __be32);
+	__type(value, __u8);
+} bcast4 SEC(".maps");
+
 // Sized, not typed: bpf2go can't express bpf_fib_lookup's anonymous
 // unions, and only the programs read it.
 struct {
@@ -590,9 +640,10 @@ struct {
 	__type(value, struct traffic);
 } egress_traffic SEC(".maps");
 
+// The eBPF stage's NAT: two entries a flow, so 32,768 flows per node.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 131072);
+	__uint(max_entries, 65536);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct nat_key);
 	__type(value, struct nat_val);
@@ -675,7 +726,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, 4096);
 	__type(key, struct frag_key);
 	__type(value, struct nat_frag);
 } nat_frags SEC(".maps");
@@ -696,36 +747,82 @@ struct {
 	__type(value, struct ptb_budget);
 } ptb_budgets SEC(".maps");
 
+// The key of the one-entry maps, in .rodata: a key on the stack costs a
+// speculation barrier.
+static const __u32 zero_key = 0;
+
 static __always_inline struct egress_config *config(void)
 {
-	__u32 z = 0;
-	return bpf_map_lookup_elem(&egress_cfg, &z);
+	return bpf_map_lookup_elem(&egress_cfg, &zero_key);
 }
 
 static __always_inline struct scratch *scr(void)
 {
-	__u32 z = 0;
-	return bpf_map_lookup_elem(&egress_scratch, &z);
+	return bpf_map_lookup_elem(&egress_scratch, &zero_key);
 }
 
-static __always_inline void count(__u32 reason, __u8 family)
+// count adds one to reason's counter in family; k is the caller's scratch
+// slot for the key (count() names s->ck).
+static __always_inline void count_at(__u32 *k, __u32 reason, __u8 family)
 {
-	__u32 i = reason * 2 + (family == AF_INET6_ ? 1 : 0);
-	__u64 *v = bpf_map_lookup_elem(&egress_reasons, &i);
+	__u64 *v;
 
+	*k = reason * 2 + (family == AF_INET6_ ? 1 : 0);
+	v = bpf_map_lookup_elem(&egress_reasons, k);
 	if (v)
 		*v += 1; // per-CPU: no atomics needed
 }
 
+#define count(reason, family) count_at(sp(ck), (reason), (family))
+
+// sp is &s->field through an opaque copy of s, for a helper's pointer
+// argument: clang otherwise keeps a pointer it passes more than once in a
+// register for the whole function, and runs out of registers.
+#define sp(field)                                    \
+	({                                           \
+		__typeof__(s) __p = s;               \
+		asm volatile("" : "+r"(__p));        \
+		(void *)&__p->field;                 \
+	})
+
+// V is a verdict materialized where it is returned: clang otherwise keeps
+// the constant most returns share in a register from the start of the
+// function.
+#define V(verdict)                                              \
+	({                                                      \
+		int __v;                                        \
+		asm volatile("%0 = %1" : "=r"(__v) : "i"(verdict)); \
+		__v;                                            \
+	})
+
+// copy_val copies a map value of n bytes (a multiple of 4) into scratch a
+// word at a time, each load next to its store: copied as one block, clang
+// loads everything first and runs out of registers, and a spill to the stack
+// costs a speculation barrier.
+#define copy_val(dst, src, n)                                                     \
+	do {                                                                      \
+		_Static_assert((n) % 4 == 0, "copy_val copies whole words");      \
+		__u64 *__d = (__u64 *)(dst);                                       \
+		const __u64 *__s = (const __u64 *)(src);                           \
+		__u64 __v;                                                        \
+		_Pragma("unroll") for (int __i = 0; __i < (n) / 8; __i++) {        \
+			__v = __s[__i];                                            \
+			asm volatile("" : "+r"(__v)::"memory");                    \
+			__d[__i] = __v;                                            \
+		}                                                                 \
+		if ((n) % 8)                                                      \
+			*((__u32 *)(dst) + (n) / 4 - 1) = *((const __u32 *)(src) + (n) / 4 - 1); \
+	} while (0)
+
 // Count a packet of an egress address. k must not be on the stack
 // (ag_scratch: helpers' stack writes need PERFMON on some kernels).
-static __always_inline void traffic(const struct addr_key *k, __u32 kind, __u32 len)
+static __always_inline void traffic(const struct addr_key *k, __u32 kind, struct __sk_buff *skb)
 {
 	struct traffic *t = bpf_map_lookup_elem(&egress_traffic, k);
 
 	if (t) {
 		t->packets[kind & (T_MAX - 1)] += 1;
-		t->bytes[kind & (T_MAX - 1)] += len;
+		t->bytes[kind & (T_MAX - 1)] += skb->len; // read after the lookup: nothing held across it
 	}
 }
 
@@ -819,44 +916,90 @@ static __noinline int walk_ext(struct __sk_buff *skb)
 	return s->w_done;
 }
 
-// The IP header at l3, into s->hdr and s->f's addresses and protocol.
-// Returns -1 when it isn't a readable IPv4 or IPv6 header.
-static __always_inline int parse_ip(struct __sk_buff *skb, struct scratch *s, __u32 l3, __be16 proto)
+// The IP header at s->l3 (protocol s->proto), into s->hdr and s->f's
+// addresses and protocol. Returns -1 when it isn't a readable IPv4 or IPv6
+// header. Everything is read back from scratch after the load, so the
+// caller's registers are all it keeps across it.
+static __always_inline int parse_ip(struct __sk_buff *skb, struct scratch *s)
 {
-	struct flow *f = &s->f;
-	__u8 *h = s->hdr;
-
-	__builtin_memset(f, 0, sizeof(*f));
-	if (proto == ETH_P_IP_BE) {
-		if (bpf_skb_load_bytes(skb, l3, h, 20) < 0)
+	__builtin_memset(&s->f, 0, sizeof(s->f));
+	if (s->proto == ETH_P_IP_BE) {
+		if (bpf_skb_load_bytes(skb, s->l3, sp(hdr), 20) < 0)
 			return -1;
-		if ((h[0] >> 4) != 4 || (h[0] & 0xf) < 5)
+		if ((s->hdr[0] >> 4) != 4 || (s->hdr[0] & 0xf) < 5)
 			return -1;
-		if (((h[6] & 0x1f) | h[7]) != 0)
-			f->frag = 2;
-		else if (h[6] & 0x20)
-			f->frag = 1;
-		f->frag_id = (__u32)h[4] << 8 | h[5];
-		f->src.family = f->dst.family = AF_INET_;
-		__builtin_memcpy(&f->src.addr[0], h + 12, 4);
-		__builtin_memcpy(&f->dst.addr[0], h + 16, 4);
-		f->proto = f->fproto = h[9];
-		f->l4 = l3 + (h[0] & 0xf) * 4;
+		if (((s->hdr[6] & 0x1f) | s->hdr[7]) != 0)
+			s->f.frag = 2;
+		else if (s->hdr[6] & 0x20)
+			s->f.frag = 1;
+		s->f.frag_id = (__u32)s->hdr[4] << 8 | s->hdr[5];
+		s->f.src.family = s->f.dst.family = AF_INET_;
+		s->f.src.addr[0] = *(__u32 *)(s->hdr + 12);
+		s->f.dst.addr[0] = *(__u32 *)(s->hdr + 16);
+		s->f.proto = s->f.fproto = s->hdr[9];
+		s->f.l4 = s->l3 + (s->hdr[0] & 0xf) * 4;
 		return 0;
 	}
-	if (proto == ETH_P_IPV6_BE) {
-		if (bpf_skb_load_bytes(skb, l3, h, 40) < 0)
+	if (s->proto == ETH_P_IPV6_BE) {
+		if (bpf_skb_load_bytes(skb, s->l3, sp(hdr), 40) < 0)
 			return -1;
-		if ((h[0] >> 4) != 6)
+		if ((s->hdr[0] >> 4) != 6)
 			return -1;
-		f->src.family = f->dst.family = AF_INET6_;
-		__builtin_memcpy(f->src.addr, h + 8, 16);
-		__builtin_memcpy(f->dst.addr, h + 24, 16);
-		f->proto = h[6];
-		f->l4 = l3 + 40;
+		s->f.src.family = s->f.dst.family = AF_INET6_;
+		// Word by word: a memcpy's pointer is kept in a register for the
+		// whole function.
+#pragma unroll
+		for (int i = 0; i < 4; i++) {
+			s->f.src.addr[i] = *(__u32 *)(s->hdr + 8 + 4 * i);
+			s->f.dst.addr[i] = *(__u32 *)(s->hdr + 24 + 4 * i);
+		}
+		s->f.proto = s->hdr[6];
+		s->f.l4 = s->l3 + 40;
 		return 0;
 	}
 	return -1;
+}
+
+// An ICMP error quotes the packet that caused it: one of this address's
+// own, so the quoted source port is the slice's (a reply direction error),
+// or a reply to it, so the quoted destination port is (a transit direction
+// error). The quoted header's options or extension headers aren't walked:
+// such an error finds no owner. The quoted ports at qoff into s->qp and
+// s->f. Rare: its own frame, one per family (merged, the two loads' offsets
+// become a path-dependent add, which the verifier refuses without
+// CAP_PERFMON).
+static __always_inline int quote_ports(struct __sk_buff *skb, struct scratch *s, __u32 qoff)
+{
+	if (bpf_skb_load_bytes(skb, qoff, s->qp, 8) < 0)
+		return -1;
+	if (s->qproto == IPPROTO_TCP || s->qproto == IPPROTO_UDP || s->qproto == IPPROTO_SCTP) {
+		s->f.dport = (__u16)s->qp[0] << 8 | s->qp[1]; // quoted source: ours
+		s->f.sport = (__u16)s->qp[2] << 8 | s->qp[3]; // quoted destination: ours, for transit
+		s->f.ported = 1;
+		s->f.proto = s->qproto;                       // the slice lookup is by port
+	} else if (s->qproto == IPPROTO_ICMP || s->qproto == IPPROTO_ICMPV6_) {
+		s->f.sport = s->f.dport = (__u16)s->qp[4] << 8 | s->qp[5];
+		s->f.ported = 1;
+	}
+	return 0;
+}
+
+static __noinline int parse_quote4(struct __sk_buff *skb, struct scratch *s)
+{
+
+	if (bpf_skb_load_bytes(skb, s->f.l4 + 8, s->qh, 20) < 0)
+		return -1;
+	s->qproto = s->qh[9];
+	return quote_ports(skb, s, s->f.l4 + 8 + (s->qh[0] & 0xf) * 4);
+}
+
+static __noinline int parse_quote6(struct __sk_buff *skb, struct scratch *s)
+{
+
+	if (bpf_skb_load_bytes(skb, s->f.l4 + 8, s->qh, 40) < 0)
+		return -1;
+	s->qproto = s->qh[6];
+	return quote_ports(skb, s, s->f.l4 + 8 + 40);
 }
 
 // The rest after parse_ip: extension headers, then the ports (TCP, UDP,
@@ -865,138 +1008,106 @@ static __always_inline int parse_ip(struct __sk_buff *skb, struct scratch *s, __
 // fragment carries none: frag 2, ported 0.
 static __always_inline int parse_l4(struct __sk_buff *skb, struct scratch *s)
 {
-	struct flow *f = &s->f;
-	__u8 *b = s->l4b, *q = s->qh, *qp = s->qp;
-	__u32 qoff;
-	__u8 qproto;
-
-	if (f->dst.family == AF_INET6_ && ipv6_ext(f->proto)) {
-		s->w_off = f->l4;
-		s->w_nh = f->proto;
+	if (s->f.dst.family == AF_INET6_ && ipv6_ext(s->f.proto)) {
+		s->w_off = s->f.l4;
+		s->w_nh = s->f.proto;
 		s->w_done = 0;
 		if (!walk_ext(skb))
 			return -1;
-		f->proto = s->w_nh;
-		f->l4 = s->w_off;
+		s->f.proto = s->w_nh;
+		s->f.l4 = s->w_off;
 	}
-	f->rproto = f->proto;
-	if (f->frag == 2)
+	s->f.rproto = s->f.proto;
+	if (s->f.frag == 2)
 		return 0;
-	if (f->proto != IPPROTO_TCP && f->proto != IPPROTO_UDP && f->proto != IPPROTO_SCTP &&
-	    f->proto != IPPROTO_ICMP && f->proto != IPPROTO_ICMPV6_)
+	if (s->f.proto != IPPROTO_TCP && s->f.proto != IPPROTO_UDP && s->f.proto != IPPROTO_SCTP &&
+	    s->f.proto != IPPROTO_ICMP && s->f.proto != IPPROTO_ICMPV6_)
 		return 0; // another protocol: only a PerPod address covers it
 	// One 8-byte load for every protocol: loads of different lengths were
 	// merged into one call with a path-dependent destination.
-	if (bpf_skb_load_bytes(skb, f->l4, b, 8) < 0)
+	if (bpf_skb_load_bytes(skb, s->f.l4, sp(l4b), 8) < 0)
 		return -1;
-	if (f->proto == IPPROTO_TCP || f->proto == IPPROTO_UDP || f->proto == IPPROTO_SCTP) {
-		f->sport = (__u16)b[0] << 8 | b[1];
-		f->dport = (__u16)b[2] << 8 | b[3];
-		f->ported = 1;
+	if (s->f.proto == IPPROTO_TCP || s->f.proto == IPPROTO_UDP || s->f.proto == IPPROTO_SCTP) {
+		s->f.sport = (__u16)s->l4b[0] << 8 | s->l4b[1];
+		s->f.dport = (__u16)s->l4b[2] << 8 | s->l4b[3];
+		s->f.ported = 1;
 		return 0;
 	}
-	if ((f->proto == IPPROTO_ICMP && (b[0] == 0 || b[0] == 8)) ||
-	    (f->proto == IPPROTO_ICMPV6_ && (b[0] == 128 || b[0] == 129))) {
+	if ((s->f.proto == IPPROTO_ICMP && (s->l4b[0] == 0 || s->l4b[0] == 8)) ||
+	    (s->f.proto == IPPROTO_ICMPV6_ && (s->l4b[0] == 128 || s->l4b[0] == 129))) {
 		// The echo identifier, which the NAT confined to the slice, is the
 		// slice key both ways.
-		f->sport = f->dport = (__u16)b[4] << 8 | b[5];
-		f->ported = 1;
+		s->f.sport = s->f.dport = (__u16)s->l4b[4] << 8 | s->l4b[5];
+		s->f.ported = 1;
 		return 0;
 	}
-	if (!icmp_error(f->proto, b[0]))
+	if (!icmp_error(s->f.proto, s->l4b[0]))
 		return 0;
-	f->err = 1;
-	// An ICMP error quotes the packet that caused it: one of this address's
-	// own, so the quoted source port is the slice's (a reply direction
-	// error), or a reply to it, so the quoted destination port is (a transit
-	// direction error). The quoted header's options or extension headers
-	// aren't walked: such an error finds no owner.
-	qoff = f->l4 + 8;
-	if (f->dst.family == AF_INET_) {
-		if (bpf_skb_load_bytes(skb, qoff, q, 20) < 0)
-			return -1;
-		qproto = q[9];
-		qoff += (q[0] & 0xf) * 4;
-	} else {
-		if (bpf_skb_load_bytes(skb, qoff, q, 40) < 0)
-			return -1;
-		qproto = q[6];
-		qoff += 40;
-	}
-	if (bpf_skb_load_bytes(skb, qoff, qp, 8) < 0)
-		return -1;
-	if (qproto == IPPROTO_TCP || qproto == IPPROTO_UDP || qproto == IPPROTO_SCTP) {
-		f->dport = (__u16)qp[0] << 8 | qp[1]; // quoted source: ours
-		f->sport = (__u16)qp[2] << 8 | qp[3]; // quoted destination: ours, for transit
-		f->ported = 1;
-		f->proto = qproto;                    // the slice lookup is by port
-	} else if (qproto == IPPROTO_ICMP || qproto == IPPROTO_ICMPV6_) {
-		f->sport = f->dport = (__u16)qp[4] << 8 | qp[5];
-		f->ported = 1;
-	}
-	return 0;
+	s->f.err = 1;
+	if (s->f.dst.family == AF_INET_)
+		return parse_quote4(skb, s);
+	return parse_quote6(skb, s);
 }
 
 // ---- owners ----------------------------------------------------------------
 
-// The owner of port on address a, in reserved then slices; 0 when none.
-static __always_inline __u64 port_owner(struct scratch *s, const struct addr_key *a,
-					const struct addr_entry *c, __u8 proto, __u16 port)
+// The owner of port s->op_port on address s->ak (its entry in s->ac), in
+// reserved then slices; 0 when none.
+static __always_inline __u64 port_owner(struct scratch *s, __u8 proto)
 {
-	struct port_key *pk = &s->pk;
-	struct slice_key *sk = &s->sk;
 	__u64 *o;
 
-	__builtin_memset(pk, 0, sizeof(*pk));
-	__builtin_memcpy(pk->addr, a->addr, 16);
-	pk->family = a->family;
-	pk->proto = proto;
-	pk->port = port;
-	o = bpf_map_lookup_elem(&reserved, pk);
-	if (o)
-		return *o;
-	if (port < c->base)
+	__builtin_memset(&s->pk, 0, sizeof(s->pk));
+	__builtin_memcpy(s->pk.addr, s->ak.addr, 16);
+	s->pk.family = s->ak.family;
+	s->pk.proto = proto;
+	s->pk.port = s->op_port;
+	if (s->ac.flags & AF_RESERVED) {
+		o = bpf_map_lookup_elem(&reserved, sp(pk));
+		if (o)
+			return *o;
+	}
+	if (s->op_port < s->ac.base)
 		return 0;
-	__builtin_memset(sk, 0, sizeof(*sk));
-	__builtin_memcpy(sk->addr, a->addr, 16);
-	sk->family = a->family;
-	sk->index = port >> (c->shift & 15);
-	o = bpf_map_lookup_elem(&slices, sk);
+	__builtin_memset(&s->sk, 0, sizeof(s->sk));
+	__builtin_memcpy(s->sk.addr, s->ak.addr, 16);
+	s->sk.family = s->ak.family;
+	s->sk.index = s->op_port >> (s->ac.shift & 15);
+	o = bpf_map_lookup_elem(&slices, sp(sk));
 	return o ? *o : 0;
 }
 
-// The owner of the packet on address a by port (the destination port for a
-// reply, the source port for transit), as a value, never a pointer into one
-// of two maps. A PerPod address has one owner for everything. A first
-// fragment records its owner in frags (never the sender, so a forged first
-// fragment authorises nothing); a later one takes it, or FRAG_MISS.
-static __always_inline __u64 owner_of(struct scratch *s, const struct addr_key *a,
-				      const struct addr_entry *c, __u16 port)
+// The owner of the packet on address s->ak (entry s->ac) by port s->op_port
+// (the destination port for a reply, the source port for transit), as a
+// value, never a pointer into one of two maps. A PerPod address has one
+// owner for everything. A first fragment records its owner in frags (never
+// the sender, so a forged first fragment authorises nothing); a later one
+// takes it, or FRAG_MISS. Uses s->pk, s->sk, s->fk and s->fragv. Its own
+// frame: it keeps its callers' registers free.
+static __noinline __u64 owner_of(struct scratch *s)
 {
-	struct flow *f = &s->f;
-	struct frag_key *k = &s->fk;
 	__u64 owner = 0, *o;
 
-	if (c->whole_owner)
-		return c->whole_owner;
-	if (f->frag != 2) {
-		if (f->ported)
-			owner = port_owner(s, a, c, f->proto, port);
-		if (f->frag == 0 || owner == 0)
+	if (s->ac.whole_owner)
+		return s->ac.whole_owner;
+	if (s->f.frag != 2) {
+		if (s->f.ported)
+			owner = port_owner(s, s->f.proto);
+		if (s->f.frag == 0 || owner == 0)
 			return owner;
 	}
-	__builtin_memset(k, 0, sizeof(*k));
-	__builtin_memcpy(k->src, f->src.addr, 16);
-	__builtin_memcpy(k->dst, f->dst.addr, 16);
-	k->id = f->frag_id;
-	k->family = f->dst.family;
-	k->proto = f->fproto;
-	if (f->frag == 1) {
-		s->fval = owner;
-		bpf_map_update_elem(&frags, k, &s->fval, BPF_ANY);
-		return owner;
+	__builtin_memset(&s->fk, 0, sizeof(s->fk));
+	__builtin_memcpy(s->fk.src, s->f.src.addr, 16);
+	__builtin_memcpy(s->fk.dst, s->f.dst.addr, 16);
+	s->fk.id = s->f.frag_id;
+	s->fk.family = s->f.dst.family;
+	s->fk.proto = s->f.fproto;
+	if (s->f.frag == 1) {
+		s->fragv = owner;
+		bpf_map_update_elem(&frags, sp(fk), sp(fragv), BPF_ANY);
+		return s->fragv;
 	}
-	o = bpf_map_lookup_elem(&frags, k);
+	o = bpf_map_lookup_elem(&frags, sp(fk));
 	return o ? *o : FRAG_MISS;
 }
 
@@ -1123,7 +1234,7 @@ static __always_inline int ptb6(struct __sk_buff *skb, struct egress_config *c, 
 	return bpf_redirect(s->ptb_if, 0);
 fail:
 	count(R_PTB_FAILED, AF_INET6_);
-	return TCX_DROP;
+	return V(TCX_DROP);
 }
 
 // The IPv4 counterpart: destination unreachable, fragmentation needed, with
@@ -1177,7 +1288,7 @@ static __always_inline int ptb4(struct __sk_buff *skb, struct egress_config *c, 
 	return bpf_redirect(s->ptb_if, 0);
 fail:
 	count(R_PTB_FAILED, AF_INET_);
-	return TCX_DROP;
+	return V(TCX_DROP);
 }
 
 // Errors are rate-limited (RFC 4443 2.4(f), RFC 1812 4.3.2.8), on each CPU:
@@ -1212,14 +1323,14 @@ static __always_inline int send_ptb(struct __sk_buff *skb, struct egress_config 
 
 	if (!ptb_allowed()) {
 		count(R_PTB_LIMITED, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	s->ptb_mtu = c->tun_mtu;
 	s->ptb_if = skb->ifindex;
 	if (bpf_skb_load_bytes(skb, 0, s->eth, ETH_HLEN) < 0 ||
 	    bpf_skb_load_bytes(skb, ETH_HLEN, s->q, PTB6_QUOTE) < 0) {
 		count(R_PTB_FAILED, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	for (i = 0; i < 6; i++) {
 		t = e[i];
@@ -1252,6 +1363,14 @@ static __always_inline int to_cluster(struct scratch *s)
 	return bpf_map_lookup_elem(&cluster6, k) != 0;
 }
 
+// to_broadcast reports whether f's destination is one of this node's IPv4
+// directed broadcasts, which transit must not be sent to. (A pod's own
+// packet to one never reaches pl_pod_out: the kernel delivers it locally.)
+static __always_inline int to_broadcast(struct scratch *s)
+{
+	return s->f.dst.family == AF_INET_ && bpf_map_lookup_elem(&bcast4, &s->f.dst.addr[0]) != 0;
+}
+
 static __always_inline int forward(struct __sk_buff *skb, struct scratch *s, __u32 table)
 {
 	struct bpf_fib_lookup *fib = &s->fib;
@@ -1276,7 +1395,7 @@ static __always_inline int forward(struct __sk_buff *skb, struct scratch *s, __u
 			   BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID | BPF_FIB_LOOKUP_SKIP_NEIGH);
 	if (r != BPF_FIB_LKUP_RET_SUCCESS) {
 		count(R_NO_ROUTE, f->dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	// The lookup leaves the gateway, or the destination itself on-link, in
 	// the destination field.
@@ -1292,107 +1411,116 @@ static __always_inline int forward(struct __sk_buff *skb, struct scratch *s, __u
 
 // ---- uplink ----------------------------------------------------------------
 
-// pl_announce on an uplink. l3 is where the network header starts: ETH_HLEN
-// on Ethernet links (the outer VLAN tag is already in skb metadata; an
-// inner one is in-band), 0 on links without a link-layer header.
-static __always_inline int uplink(struct __sk_buff *skb, __u32 l3)
+// In-band VLAN tags ([TCI][encapsulated ethertype] each; the outer tag may
+// be in skb metadata): s->l3 and s->proto move past them. -1 when there are
+// more than MAX_VLAN_TAGS or they can't be read: the guard decides what it
+// can't read. Rare, so off the fast path.
+static __noinline int skip_vlan(struct __sk_buff *skb, struct scratch *s)
 {
-	struct egress_config *c;
-	struct scratch *s;
-	struct addr_entry *ac;
-	struct flow *f;
-	struct node *n;
-	struct pool_if *pif;
-	__be16 proto = skb->protocol;
 	__u32 tags = skb->vlan_present ? 1 : 0;
-	__u8 type;
 
-	s = scr();
-	c = config();
-	if (!s || !c)
-		return TCX_NEXT;
-	f = &s->f;
-	// In-band VLAN tags: [TCI][encapsulated ethertype] each.
 #pragma unroll
 	for (int i = 0; i < MAX_VLAN_TAGS; i++) {
-		if (l3 == 0 || (proto != ETH_P_8021Q_BE && proto != ETH_P_8021AD_BE))
+		if (s->proto != ETH_P_8021Q_BE && s->proto != ETH_P_8021AD_BE)
 			break;
-		if (tags >= MAX_VLAN_TAGS || bpf_skb_load_bytes(skb, l3, s->l4b, 4) < 0)
-			return TCX_NEXT; // the guard decides what it can't read
-		proto = (__be16)((__u16)s->l4b[3] << 8 | s->l4b[2]);
-		l3 += 4;
+		if (tags >= MAX_VLAN_TAGS || bpf_skb_load_bytes(skb, s->l3, s->l4b, 4) < 0)
+			return -1;
+		s->proto = (__be16)((__u16)s->l4b[3] << 8 | s->l4b[2]);
+		s->l3 += 4;
 		tags++;
 	}
-	if (parse_ip(skb, s, l3, proto) < 0)
-		return TCX_NEXT;
-	// Neighbour discovery (RS, RA, NS, NA, Redirect) is never ours.
-	if (f->dst.family == AF_INET6_ && f->proto == IPPROTO_ICMPV6_) {
-		if (bpf_skb_load_bytes(skb, f->l4, &s->l4b, 1) < 0)
-			return TCX_NEXT;
-		type = s->l4b[0];
-		if (type >= 133 && type <= 137)
-			return TCX_NEXT;
-	}
-	ac = bpf_map_lookup_elem(&addr_cfg, &f->dst);
-	if (!ac)
-		return TCX_NEXT; // the fast path: not an egress address
-	if (!ac->held) {
-		count(R_NOT_ANNOUNCER, f->dst.family);
-		return TCX_DROP;
-	}
+	return 0;
+}
+
+// An oversize reply the tunnel can't carry: answered with PTB (design
+// 6.13). Rare and rate limited, so off the fast path.
+static __noinline int uplink_ptb(struct __sk_buff *skb, struct scratch *s)
+{
+	struct egress_config *c = config();
+
+	if (!c)
+		return V(TCX_DROP);
+	return send_ptb(skb, c, s);
+}
+
+// A packet to an egress address this node holds (s->f parsed, s->ac its
+// entry): to the node owning its port slice, through the tunnel, or on to
+// the stack with the direct-path mark when that is this node.
+static __noinline int uplink_held(struct __sk_buff *skb, struct scratch *s)
+{
+	struct egress_config *c;
+	struct pool_if *pif;
+	struct node *n;
+
 	if (parse_l4(skb, s) < 0) {
-		count(R_MALFORMED, f->dst.family);
-		return TCX_DROP;
+		count(R_MALFORMED, s->f.dst.family);
+		return V(TCX_DROP);
 	}
-	if (f->ported && f->frag != 2 && !ac->whole_owner &&
-	    (f->proto == IPPROTO_TCP || f->proto == IPPROTO_UDP || f->proto == IPPROTO_SCTP)) {
+	// Neighbour discovery behind extension headers: only the walk finds it. An
+	// address this node doesn't hold has nothing to answer, so that drop stands.
+	if (s->f.dst.family == AF_INET6_ && s->f.rproto == IPPROTO_ICMPV6_ && s->f.frag != 2 &&
+	    s->l4b[0] >= 133 && s->l4b[0] <= 137)
+		return V(TCX_NEXT);
+	if ((s->ac.flags & AF_SERVICE_PORTS) && s->f.ported && s->f.frag != 2 && !s->ac.whole_owner &&
+	    (s->f.proto == IPPROTO_TCP || s->f.proto == IPPROTO_UDP || s->f.proto == IPPROTO_SCTP)) {
 		struct port_key *pk = &s->pk;
 
 		__builtin_memset(pk, 0, sizeof(*pk));
-		__builtin_memcpy(pk->addr, f->dst.addr, 16);
-		pk->family = f->dst.family;
-		pk->proto = f->proto;
-		pk->port = f->dport;
+		__builtin_memcpy(pk->addr, s->f.dst.addr, 16);
+		pk->family = s->f.dst.family;
+		pk->proto = s->f.proto;
+		pk->port = s->f.dport;
 		if (bpf_map_lookup_elem(&svc_ports, pk)) {
-			count(R_SERVICE_PORT, f->dst.family);
-			return TCX_NEXT;
+			count(R_SERVICE_PORT, s->f.dst.family);
+			return V(TCX_NEXT);
 		}
 	}
-	s->owner = owner_of(s, &f->dst, ac, f->dport);
+	__builtin_memcpy(&s->ak, &s->f.dst, sizeof(s->ak));
+	s->op_port = s->f.dport;
+	s->owner = owner_of(s);
 	if (s->owner == FRAG_MISS) {
-		count(R_FRAG_MISSING, f->dst.family);
-		return TCX_DROP;
+		count(R_FRAG_MISSING, s->f.dst.family);
+		return V(TCX_DROP);
 	}
 	if (s->owner == 0) {
-		count(R_NO_OWNER, f->dst.family);
-		return TCX_DROP;
+		count(R_NO_OWNER, s->f.dst.family);
+		return V(TCX_DROP);
 	}
+	c = config();
+	if (!c)
+		return V(TCX_DROP);
 	if (s->owner == c->self) {
 		if (c->ebpf_stage)
-			return pod_reply(skb, l3);
+			return pod_reply(skb, s);
 		// The D32 chain admits only established and related packets. The
 		// direct-path mark routes the reverse path check through the pool
 		// interface's table under strict rp_filter.
-		// The key in scratch: on 6.6, two 4-byte stack values sharing a
-		// slot are refused ("attempt to corrupt spilled pointer").
 		s->ifindex = skb->ifindex;
 		pif = bpf_map_lookup_elem(&pool_ifs, &s->ifindex);
-		if (pif && pif->n <= DIRECT_MAX)
-			set_mark(skb, c, REPLY_FLAG + 1 + pif->n);
-		count(R_OWNER_LOCAL, f->dst.family);
-		traffic(&f->dst, T_RETURN_POD, skb->len);
-		return TCX_NEXT;
+		if (pif && pif->n <= DIRECT_MAX) {
+			s->fval = REPLY_FLAG + 1 + pif->n;
+			c = config();
+			if (c)
+				set_mark(skb, c, (__u32)s->fval);
+		}
+		count(R_OWNER_LOCAL, s->f.dst.family);
+		traffic(sp(f.dst), T_RETURN_POD, skb);
+		return V(TCX_NEXT);
 	}
-	n = bpf_map_lookup_elem(&nodes, &s->owner);
+	n = bpf_map_lookup_elem(&nodes, sp(owner));
 	if (!n) {
-		count(R_NO_NODE, f->dst.family);
-		return TCX_DROP;
+		count(R_NO_NODE, s->f.dst.family);
+		return V(TCX_DROP);
 	}
+	copy_val(&s->nd, n, sizeof(s->nd));
+	c = config();
+	if (!c)
+		return V(TCX_DROP);
 	// The PTB is built on an untagged Ethernet frame (an in-band tag would
 	// move the quote).
-	if (l3 == ETH_HLEN && key_v6(c, s, n) && c->tun_mtu >= PTB_MIN_MTU &&
-	    !skb->gso_size && skb->len > l3 + c->tun_mtu)
-		return send_ptb(skb, c, s);
+	if (s->l3 == ETH_HLEN && key_v6(c, s, &s->nd) && c->tun_mtu >= PTB_MIN_MTU &&
+	    !skb->gso_size && skb->len > s->l3 + c->tun_mtu)
+		return uplink_ptb(skb, s);
 	// Out through the tunnel without the VLAN tags: on L3 Geneve the
 	// redirect strips only the Ethernet header.
 #pragma unroll
@@ -1400,21 +1528,63 @@ static __always_inline int uplink(struct __sk_buff *skb, __u32 l3)
 		if (!skb->vlan_present && skb->protocol != ETH_P_8021Q_BE && skb->protocol != ETH_P_8021AD_BE)
 			break;
 		if (bpf_skb_vlan_pop(skb) < 0) {
-			count(R_MALFORMED, f->dst.family);
-			return TCX_DROP;
+			count(R_MALFORMED, s->f.dst.family);
+			return V(TCX_DROP);
 		}
 	}
-	if (set_key(skb, c, s, n) < 0) {
-		count(R_NO_NODE, f->dst.family);
-		return TCX_DROP;
+	c = config();
+	if (!c || set_key(skb, c, s, &s->nd) < 0) {
+		count(R_NO_NODE, s->f.dst.family);
+		return V(TCX_DROP);
 	}
-	if (l3 && c->l2 && bpf_skb_store_bytes(skb, 0, n->mac, 6, 0) < 0) {
-		count(R_MALFORMED, f->dst.family);
-		return TCX_DROP;
+	c = config();
+	if (!c)
+		return V(TCX_DROP);
+	if (s->l3 && c->l2 && bpf_skb_store_bytes(skb, 0, s->nd.mac, 6, 0) < 0) {
+		count(R_MALFORMED, s->f.dst.family);
+		return V(TCX_DROP);
 	}
-	count(R_TO_TUNNEL, f->dst.family);
-	traffic(&f->dst, T_RETURN_ANNOUNCER, skb->len);
+	count(R_TO_TUNNEL, s->f.dst.family);
+	traffic(sp(f.dst), T_RETURN_ANNOUNCER, skb);
+	c = config();
+	if (!c)
+		return V(TCX_DROP);
 	return bpf_redirect(c->tun_ifindex, 0);
+}
+
+// pl_announce on an uplink. l3 is where the network header starts: ETH_HLEN
+// on Ethernet links (the outer VLAN tag is already in skb metadata; an
+// inner one is in-band), 0 on links without a link-layer header. Every
+// packet on the uplink comes here; only those to an egress address go on.
+static __always_inline int uplink(struct __sk_buff *skb, __u32 l3)
+{
+	struct scratch *s = scr();
+	struct addr_entry *ac;
+
+	if (!s)
+		return V(TCX_NEXT);
+	s->l3 = l3;
+	s->proto = skb->protocol;
+	if (l3 && (s->proto == ETH_P_8021Q_BE || s->proto == ETH_P_8021AD_BE) && skip_vlan(skb, s) < 0)
+		return V(TCX_NEXT);
+	if (parse_ip(skb, s) < 0)
+		return V(TCX_NEXT);
+	// Neighbour discovery (RS, RA, NS, NA, Redirect) is never ours.
+	if (s->f.dst.family == AF_INET6_ && s->f.proto == IPPROTO_ICMPV6_) {
+		if (bpf_skb_load_bytes(skb, s->f.l4, sp(l4b), 1) < 0)
+			return V(TCX_NEXT);
+		if (s->l4b[0] >= 133 && s->l4b[0] <= 137)
+			return V(TCX_NEXT);
+	}
+	ac = bpf_map_lookup_elem(&addr_cfg, sp(f.dst));
+	if (!ac)
+		return V(TCX_NEXT); // the fast path: not an egress address
+	copy_val(&s->ac, ac, sizeof(s->ac));
+	if (!(s->ac.flags & AF_HELD)) {
+		count(R_NOT_ANNOUNCER, s->f.dst.family);
+		return V(TCX_DROP);
+	}
+	return uplink_held(skb, s);
 }
 
 SEC("tcx/ingress")
@@ -1433,26 +1603,21 @@ int pl_announce_l3(struct __sk_buff *skb)
 
 // Decrement the IPv4 TTL or IPv6 hop limit of transit (a forwarding hop),
 // through helpers. Returns -1 when it would expire.
-static __always_inline int dec_hop(struct __sk_buff *skb, struct scratch *s, __u32 l3)
+static __always_inline int dec_hop(struct __sk_buff *skb, struct scratch *s)
 {
-	__u8 *h = s->hdr, v;
-
 	if (s->f.dst.family == AF_INET_) {
-		__be16 old, new;
-
-		if (h[8] <= 1)
+		if (s->hdr[8] <= 1)
 			return -1;
-		old = bpf_htons((__u16)h[8] << 8 | h[9]);
-		new = bpf_htons((__u16)(h[8] - 1) << 8 | h[9]);
-		v = h[8] - 1;
-		if (bpf_l3_csum_replace(skb, l3 + 10, old, new, 2) < 0)
+		s->hop = s->hdr[8] - 1;
+		if (bpf_l3_csum_replace(skb, s->l3 + 10, bpf_htons((__u16)s->hdr[8] << 8 | s->hdr[9]),
+					bpf_htons((__u16)s->hop << 8 | s->hdr[9]), 2) < 0)
 			return -1;
-		return bpf_skb_store_bytes(skb, l3 + 8, &v, 1, 0) < 0 ? -1 : 0;
+		return bpf_skb_store_bytes(skb, s->l3 + 8, &s->hop, 1, 0) < 0 ? -1 : 0;
 	}
-	if (h[7] <= 1)
+	if (s->hdr[7] <= 1)
 		return -1;
-	v = h[7] - 1;
-	return bpf_skb_store_bytes(skb, l3 + 7, &v, 1, 0) < 0 ? -1 : 0;
+	s->hop = s->hdr[7] - 1;
+	return bpf_skb_store_bytes(skb, s->l3 + 7, &s->hop, 1, 0) < 0 ? -1 : 0;
 }
 
 // Send transit out the address's pool interface: a FIB lookup in its table,
@@ -1482,40 +1647,40 @@ static __always_inline int probe(struct __sk_buff *skb, struct egress_config *c,
 	if (bpf_skb_load_bytes(skb, off, s->l4b, 8) < 0 || s->l4b[0] != 'P' || s->l4b[1] != 'L' ||
 	    s->l4b[2] != 'P' || s->l4b[3] != 'B') {
 		count(R_MALFORMED, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	if (s->l4b[4] == PROBE_REPLY) {
 		// In the scratch map, not on the stack (design 6.6, rule 2).
 		s->owner = bpf_ktime_get_ns();
 		bpf_map_update_elem(&peer_seen, uk, &s->owner, BPF_ANY);
 		count(R_PROBE_REPLY, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	if (s->l4b[4] != PROBE_REQ) {
 		count(R_MALFORMED, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	// The type byte leads its 16-bit word: fix the UDP checksum (left 0
 	// when the IPv4 sender sent none).
 	if (bpf_l4_csum_replace(skb, s->f.l4 + 6, bpf_htons(PROBE_REQ << 8), bpf_htons(PROBE_REPLY << 8),
 				2 | BPF_F_MARK_MANGLED_0) < 0)
-		return TCX_DROP;
+		return V(TCX_DROP);
 	s->l4b[4] = PROBE_REPLY;
 	if (bpf_skb_store_bytes(skb, off + 4, &s->l4b[4], 1, 0) < 0)
-		return TCX_DROP;
+		return V(TCX_DROP);
 	// L2: from this node's tunnel MAC; the sender's geneve drops a frame
 	// carrying its own as the source.
 	if (c->l2 && bpf_skb_store_bytes(skb, 6, c->tun_mac, 6, 0) < 0)
-		return TCX_DROP;
+		return V(TCX_DROP);
 	// From the peer to the sender, as is_probe wants at the sender. A swap
 	// leaves the IPv4 header and UDP pseudo header sums as they were.
 	if (s->f.dst.family == AF_INET_) {
 		if (bpf_skb_store_bytes(skb, l3 + 12, &s->f.dst.addr[0], 4, 0) < 0 ||
 		    bpf_skb_store_bytes(skb, l3 + 16, &s->f.src.addr[0], 4, 0) < 0)
-			return TCX_DROP;
-	} else if (bpf_skb_store_bytes(skb, l3 + 8, s->f.dst.addr, 16, 0) < 0 ||
-		   bpf_skb_store_bytes(skb, l3 + 24, s->f.src.addr, 16, 0) < 0) {
-		return TCX_DROP;
+			return V(TCX_DROP);
+	} else if (bpf_skb_store_bytes(skb, l3 + 8, sp(f.dst.addr), 16, 0) < 0 ||
+		   bpf_skb_store_bytes(skb, l3 + 24, sp(f.src.addr), 16, 0) < 0) {
+		return V(TCX_DROP);
 	}
 	// Back the way it came: the sender's underlay address, both families
 	// stored unconditionally (see set_key).
@@ -1530,9 +1695,93 @@ static __always_inline int probe(struct __sk_buff *skb, struct egress_config *c,
 	k->remote_ipv6[3] = uk->addr[3] & mask;
 	set_local(k, c, mask);
 	if (bpf_skb_set_tunnel_key(skb, k, sizeof(*k), (__u64)(v6 & 1) * BPF_F_TUNINFO_IPV6) < 0)
-		return TCX_DROP;
+		return V(TCX_DROP);
 	count(R_PROBE_REFLECTED, s->f.dst.family);
 	return bpf_redirect(c->tun_ifindex, 0);
+}
+
+// Transit from s->fval (the sending node) whose inner source is an egress
+// address this node holds (s->ac): its port must lie in the sender's slice
+// or reserved port; then out the address's pool interface.
+static __noinline int tun_transit(struct __sk_buff *skb, struct scratch *s)
+{
+	struct egress_config *c;
+
+	__builtin_memcpy(&s->ak, &s->f.src, sizeof(s->ak));
+	s->op_port = s->f.sport;
+	s->owner = owner_of(s);
+	if (s->owner == FRAG_MISS) {
+		count(R_FRAG_MISSING, s->f.dst.family);
+		return V(TCX_DROP);
+	}
+	if (s->owner == 0 || s->owner != s->fval) {
+		count(R_FORGED_INNER, s->f.dst.family);
+		return V(TCX_DROP);
+	}
+	if (dec_hop(skb, s) < 0) {
+		count(R_TTL_EXPIRED, s->f.dst.family);
+		return V(TCX_DROP);
+	}
+	if (to_broadcast(s)) {
+		count(R_BROADCAST, s->f.dst.family);
+		return V(TCX_DROP);
+	}
+	c = config();
+	if (!c)
+		return V(TCX_DROP);
+	if (!c->l2) {
+		// bpf_redirect_neigh drops an skb without an Ethernet header.
+		if (bpf_skb_change_head(skb, ETH_HLEN, 0) < 0)
+			return V(TCX_DROP);
+		__builtin_memset(s->eth, 0, ETH_HLEN);
+		s->eth[12] = (__u8)(s->proto & 0xff);
+		s->eth[13] = (__u8)(s->proto >> 8);
+		if (bpf_skb_store_bytes(skb, 0, s->eth, ETH_HLEN, 0) < 0)
+			return V(TCX_DROP);
+	}
+	count(R_TRANSIT, s->f.dst.family);
+	traffic(sp(f.src), T_OUT_ANNOUNCER, skb);
+	return forward(skb, s, s->ac.table);
+}
+
+// The probe's own frame: rare.
+static __noinline int tun_probe(struct __sk_buff *skb, struct scratch *s)
+{
+	struct egress_config *c = config();
+
+	if (!c)
+		return V(TCX_DROP);
+	return probe(skb, c, s, s->l3);
+}
+
+// The node a tunnel packet came from, by its outer source, into s->fval
+// (held across the map lookups after it); -1 when it isn't a node: only
+// nodes may send tunnel traffic. The underlay family can differ from the
+// inner one; the helper refuses the wrong family.
+static __noinline int tun_sender(struct __sk_buff *skb, struct scratch *s)
+{
+	__u64 *sender;
+
+	// Zeroed word by word (it is a hash key: v6's padding too).
+	s->uk.addr[0] = 0;
+	s->uk.addr[1] = 0;
+	s->uk.addr[2] = 0;
+	s->uk.addr[3] = 0;
+	*(__u32 *)&s->uk.v6 = 0;
+	if (bpf_skb_get_tunnel_key(skb, sp(key), sizeof(s->key), 0) == 0 && s->key.remote_ipv4) {
+		s->uk.addr[0] = bpf_htonl(s->key.remote_ipv4);
+	} else if (bpf_skb_get_tunnel_key(skb, sp(key), sizeof(s->key), BPF_F_TUNINFO_IPV6) == 0) {
+		s->uk.addr[0] = s->key.remote_ipv6[0];
+		s->uk.addr[1] = s->key.remote_ipv6[1];
+		s->uk.addr[2] = s->key.remote_ipv6[2];
+		s->uk.addr[3] = s->key.remote_ipv6[3];
+		s->uk.v6 = 1;
+	}
+	sender = bpf_map_lookup_elem(&node_by_underlay, sp(uk));
+	if (!sender)
+		return -1;
+	s->fval = *sender;
+	return 0;
 }
 
 SEC("tcx/ingress")
@@ -1541,127 +1790,90 @@ int pl_announce_tun(struct __sk_buff *skb)
 	struct egress_config *c;
 	struct scratch *s;
 	struct addr_entry *ac;
-	struct flow *f;
-	struct underlay_key *uk;
-	__u64 *sender;
-	__be16 proto = skb->protocol;
-	__u32 l3 = 0;
 
 	s = scr();
+	if (!s)
+		return V(TCX_DROP);
+	if (tun_sender(skb, s) < 0) {
+		count(R_FORGED_TUNNEL, s->uk.v6 ? AF_INET6_ : AF_INET_);
+		return V(TCX_DROP);
+	}
+	s->proto = skb->protocol;
+	s->l3 = 0;
 	c = config();
-	if (!s || !c)
-		return TCX_DROP;
-	f = &s->f;
-	uk = &s->uk;
-	// Only nodes may send tunnel traffic. The underlay family can differ
-	// from the inner one; the helper refuses the wrong family.
-	__builtin_memset(uk, 0, sizeof(*uk));
-	if (bpf_skb_get_tunnel_key(skb, &s->key, sizeof(s->key), 0) == 0 && s->key.remote_ipv4) {
-		uk->addr[0] = bpf_htonl(s->key.remote_ipv4);
-	} else if (bpf_skb_get_tunnel_key(skb, &s->key, sizeof(s->key), BPF_F_TUNINFO_IPV6) == 0) {
-		uk->addr[0] = s->key.remote_ipv6[0];
-		uk->addr[1] = s->key.remote_ipv6[1];
-		uk->addr[2] = s->key.remote_ipv6[2];
-		uk->addr[3] = s->key.remote_ipv6[3];
-		uk->v6 = 1;
-	}
-	sender = bpf_map_lookup_elem(&node_by_underlay, uk);
-	if (!sender) {
-		count(R_FORGED_TUNNEL, uk->v6 ? AF_INET6_ : AF_INET_);
-		return TCX_DROP;
-	}
-	s->fval = *sender; // the sender, held across the map lookups below
+	if (!c)
+		return V(TCX_DROP);
 	if (c->l2) {
 		// The relayed frame carries the uplink's MAC: as PACKET_OTHERHOST
 		// the stack would drop it.
-		if (bpf_skb_load_bytes(skb, 12, s->l4b, 2) < 0 ||
-		    bpf_skb_store_bytes(skb, 0, c->tun_mac, 6, 0) < 0)
-			return TCX_DROP;
+		if (bpf_skb_load_bytes(skb, 12, s->l4b, 2) < 0)
+			return V(TCX_DROP);
+		c = config();
+		if (!c || bpf_skb_store_bytes(skb, 0, c->tun_mac, 6, 0) < 0)
+			return V(TCX_DROP);
 		bpf_skb_change_type(skb, PACKET_HOST);
-		proto = (__be16)((__u16)s->l4b[1] << 8 | s->l4b[0]);
-		l3 = ETH_HLEN;
+		s->proto = (__be16)((__u16)s->l4b[1] << 8 | s->l4b[0]);
+		s->l3 = ETH_HLEN;
 	}
-	if (parse_ip(skb, s, l3, proto) < 0 || parse_l4(skb, s) < 0) {
-		count(R_FORGED_INNER_DST, f->dst.family);
-		return TCX_DROP;
+	if (parse_ip(skb, s) < 0 || parse_l4(skb, s) < 0) {
+		count(R_FORGED_INNER_DST, s->f.dst.family);
+		return V(TCX_DROP);
 	}
 	if (is_probe(s))
-		return probe(skb, c, s, l3);
+		return tun_probe(skb, s);
 
-	// Transit: the inner source is an egress address this node holds, and
-	// its port lies in the sender's slice or reserved port.
-	ac = bpf_map_lookup_elem(&addr_cfg, &f->src);
-	if (ac && ac->held) {
-		__u64 from = s->fval;
-
-		s->owner = owner_of(s, &f->src, ac, f->sport);
-		if (s->owner == FRAG_MISS) {
-			count(R_FRAG_MISSING, f->dst.family);
-			return TCX_DROP;
-		}
-		if (s->owner == 0 || s->owner != from) {
-			count(R_FORGED_INNER, f->dst.family);
-			return TCX_DROP;
-		}
-		if (dec_hop(skb, s, l3) < 0) {
-			count(R_TTL_EXPIRED, f->dst.family);
-			return TCX_DROP;
-		}
-		if (!c->l2) {
-			// bpf_redirect_neigh drops an skb without an Ethernet header.
-			if (bpf_skb_change_head(skb, ETH_HLEN, 0) < 0)
-				return TCX_DROP;
-			__builtin_memset(s->eth, 0, ETH_HLEN);
-			s->eth[12] = (__u8)(proto & 0xff);
-			s->eth[13] = (__u8)(proto >> 8);
-			if (bpf_skb_store_bytes(skb, 0, s->eth, ETH_HLEN, 0) < 0)
-				return TCX_DROP;
-		}
-		s->fval = ac->table;
-		count(R_TRANSIT, f->dst.family);
-		traffic(&f->src, T_OUT_ANNOUNCER, skb->len);
-		return forward(skb, s, (__u32)s->fval);
+	// Transit: the inner source is an egress address this node holds.
+	ac = bpf_map_lookup_elem(&addr_cfg, sp(f.src));
+	if (ac && (ac->flags & AF_HELD)) {
+		copy_val(&s->ac, ac, sizeof(s->ac));
+		return tun_transit(skb, s);
 	}
 
 	// A reply for a pod on this node: the slice must be ours.
-	ac = bpf_map_lookup_elem(&addr_cfg, &f->dst);
+	ac = bpf_map_lookup_elem(&addr_cfg, sp(f.dst));
 	if (ac) {
-		s->owner = owner_of(s, &f->dst, ac, f->dport);
+		copy_val(&s->ac, ac, sizeof(s->ac));
+		__builtin_memcpy(&s->ak, &s->f.dst, sizeof(s->ak));
+		s->op_port = s->f.dport;
+		s->owner = owner_of(s);
 		if (s->owner == FRAG_MISS) {
-			count(R_FRAG_MISSING, f->dst.family);
-			return TCX_DROP;
+			count(R_FRAG_MISSING, s->f.dst.family);
+			return V(TCX_DROP);
 		}
+		c = config();
+		if (!c)
+			return V(TCX_DROP);
 		if (s->owner == c->self) {
 			if (c->ebpf_stage)
-				return pod_reply(skb, l3);
+				return pod_reply(skb, s);
 			set_mark(skb, c, REPLY_FLAG);
-			count(R_REPLY_LOCAL, f->dst.family);
-			traffic(&f->dst, T_RETURN_POD, skb->len);
-			return TCX_NEXT;
+			count(R_REPLY_LOCAL, s->f.dst.family);
+			traffic(sp(f.dst), T_RETURN_POD, skb);
+			return V(TCX_NEXT);
 		}
 	}
-	count(R_FORGED_INNER_DST, f->dst.family);
-	return TCX_DROP;
+	count(R_FORGED_INNER_DST, s->f.dst.family);
+	return V(TCX_DROP);
 }
 
 // ---- pod devices -------------------------------------------------------------
 
 // An IPv6 source a pod may use without owning it: link-local or
 // unspecified, for neighbour discovery and multicast listener reports
-// (ICMPv6 130-137 and 143) only. Those never leave the link.
-static __always_inline int nd_source(struct __sk_buff *skb, struct scratch *s)
+// (ICMPv6 130-137 and 143) only. Those never leave the link: passed,
+// neither held nor tagged. Anything else from another source is dropped.
+static __noinline int pod_tag_nd(struct __sk_buff *skb, struct scratch *s)
 {
-	struct flow *f = &s->f;
-	__u32 a0 = bpf_ntohl(f->src.addr[0]);
-	__u8 type;
+	__u32 a0;
 
-	if (!((a0 & 0xffc00000) == 0xfe800000 ||
-	      (f->src.addr[0] | f->src.addr[1] | f->src.addr[2] | f->src.addr[3]) == 0))
-		return 0;
-	if (parse_l4(skb, s) < 0 || f->proto != IPPROTO_ICMPV6_ || f->frag == 2)
-		return 0;
-	type = s->l4b[0];
-	return (type >= 130 && type <= 137) || type == 143;
+	a0 = bpf_ntohl(s->f.src.addr[0]);
+	if (((a0 & 0xffc00000) == 0xfe800000 ||
+	     (s->f.src.addr[0] | s->f.src.addr[1] | s->f.src.addr[2] | s->f.src.addr[3]) == 0) &&
+	    parse_l4(skb, s) == 0 && s->f.proto == IPPROTO_ICMPV6_ && s->f.frag != 2 &&
+	    ((s->l4b[0] >= 130 && s->l4b[0] <= 137) || s->l4b[0] == 143))
+		return V(TCX_NEXT);
+	count(R_SOURCE_CHECK, AF_INET6_);
+	return V(TCX_DROP);
 }
 
 SEC("tcx/ingress")
@@ -1670,45 +1882,43 @@ int pl_pod_tag(struct __sk_buff *skb)
 	struct egress_config *c;
 	struct scratch *s;
 	struct pod_dev *pd;
-	struct flow *f;
-	__be16 proto = skb->protocol;
 
-	if (proto != ETH_P_IP_BE && proto != ETH_P_IPV6_BE)
-		return TCX_NEXT; // ARP and the rest: no address to check
+	if (skb->protocol != ETH_P_IP_BE && skb->protocol != ETH_P_IPV6_BE)
+		return V(TCX_NEXT); // ARP and the rest: no address to check
 	s = scr();
-	c = config();
-	if (!s || !c)
-		return TCX_NEXT;
+	if (!s)
+		return V(TCX_NEXT);
 	s->ifindex = skb->ifindex; // the key in scratch, as in uplink()
-	pd = bpf_map_lookup_elem(&pod_devs, &s->ifindex);
+	pd = bpf_map_lookup_elem(&pod_devs, sp(ifindex));
 	if (!pd)
-		return TCX_NEXT; // not (yet) a known pod
-	if (parse_ip(skb, s, ETH_HLEN, proto) < 0)
-		return TCX_NEXT; // the stack drops what it can't parse
-	f = &s->f;
-	if (f->src.family == AF_INET_) {
-		if (!pd->has_v4 || f->src.addr[0] != pd->v4) {
+		return V(TCX_NEXT); // not (yet) a known pod
+	copy_val(&s->pd, pd, sizeof(s->pd));
+	s->l3 = ETH_HLEN;
+	s->proto = skb->protocol;
+	if (parse_ip(skb, s) < 0)
+		return V(TCX_NEXT); // the stack drops what it can't parse
+	if (s->f.src.family == AF_INET_) {
+		if (!s->pd.has_v4 || s->f.src.addr[0] != s->pd.v4) {
 			count(R_SOURCE_CHECK, AF_INET_);
-			return TCX_DROP;
+			return V(TCX_DROP);
 		}
-	} else if (!pd->has_v6 || f->src.addr[0] != pd->v6[0] || f->src.addr[1] != pd->v6[1] ||
-		   f->src.addr[2] != pd->v6[2] || f->src.addr[3] != pd->v6[3]) {
-		if (!nd_source(skb, s)) {
-			count(R_SOURCE_CHECK, AF_INET6_);
-			return TCX_DROP;
-		}
-		return TCX_NEXT; // on-link only: neither held nor tagged
+	} else if (!s->pd.has_v6 || s->f.src.addr[0] != s->pd.v6[0] || s->f.src.addr[1] != s->pd.v6[1] ||
+		   s->f.src.addr[2] != s->pd.v6[2] || s->f.src.addr[3] != s->pd.v6[3]) {
+		return pod_tag_nd(skb, s);
 	}
-	if (pd->hold && !to_cluster(s)) {
-		count(R_FAIL_CLOSED, f->src.family);
-		return TCX_DROP;
+	if (s->pd.hold && !to_cluster(s)) {
+		count(R_FAIL_CLOSED, s->f.src.family);
+		return V(TCX_DROP);
 	}
+	c = config();
+	if (!c)
+		return V(TCX_NEXT);
 	// The eBPF stage classifies on its own: the mark would only reach the CNI.
 	if (c->ebpf_stage)
-		return tag_stage(skb, c, s, pd->pod_set);
-	if (pd->pod_set)
-		set_mark(skb, c, pd->pod_set);
-	return TCX_NEXT;
+		return tag_stage(skb, s);
+	if (s->pd.pod_set)
+		set_mark(skb, c, s->pd.pod_set);
+	return V(TCX_NEXT);
 }
 
 // ---- steering ----------------------------------------------------------------
@@ -1720,44 +1930,49 @@ int pl_steer(struct __sk_buff *skb)
 	struct scratch *s;
 	struct holders *st;
 	struct node *n;
-	__u32 field, idx;
-	__u8 fam = skb->protocol == ETH_P_IPV6_BE ? AF_INET6_ : AF_INET_;
+	__u32 idx;
 
 	s = scr();
 	c = config();
 	if (!s || !c)
-		return TCX_NEXT;
-	field = (skb->mark >> (c->mark_shift & 24)) & 0xff;
+		return V(TCX_NEXT);
+	s->f.dst.family = skb->protocol == ETH_P_IPV6_BE ? AF_INET6_ : AF_INET_; // set_key picks the outer family from it
+	s->ifindex = (skb->mark >> (c->mark_shift & 24)) & 0xff; // the key in scratch, as in uplink()
 	// No slot (or a reply pl_announce already keyed): never overwrite a key.
-	if (field == 0 || (field & REPLY_FLAG))
-		return TCX_NEXT;
-	s->ifindex = field; // the key in scratch, as in uplink()
-	st = bpf_map_lookup_elem(&steer, &s->ifindex);
-	if (!st || st->n == 0 || st->n > MAX_HOLDERS) {
-		count(R_NO_HOLDER, fam);
-		return TCX_DROP;
-	}
+	if (s->ifindex == 0 || (s->ifindex & REPLY_FLAG))
+		return V(TCX_NEXT);
 	// bpf_get_hash_recalc is the flow hash ip_fragment copies to every
 	// fragment, so a datagram's fragments reach the same holder.
-	idx = bpf_get_hash_recalc(skb) % st->n;
-	if (idx >= MAX_HOLDERS)
-		return TCX_DROP;
-	s->owner = st->holders[idx];
-	n = bpf_map_lookup_elem(&nodes, &s->owner);
-	if (!n) {
-		count(R_NO_NODE, fam);
-		return TCX_DROP;
+	s->fval = bpf_get_hash_recalc(skb);
+	st = bpf_map_lookup_elem(&steer, &s->ifindex);
+	if (!st || st->n == 0 || st->n > MAX_HOLDERS) {
+		count(R_NO_HOLDER, s->f.dst.family);
+		return V(TCX_DROP);
 	}
-	s->f.dst.family = fam; // set_key picks the outer family from it
-	if (set_key(skb, c, s, n) < 0) {
-		count(R_NO_NODE, fam);
-		return TCX_DROP;
+	idx = (__u32)s->fval % st->n;
+	// Opaque, or clang drops the bound the verifier needs (idx < n <= 32).
+	asm volatile("" : "+r"(idx));
+	if (idx >= MAX_HOLDERS)
+		return V(TCX_DROP);
+	s->owner = st->holders[idx];
+	n = bpf_map_lookup_elem(&nodes, sp(owner));
+	if (!n) {
+		count(R_NO_NODE, s->f.dst.family);
+		return V(TCX_DROP);
+	}
+	copy_val(&s->nd, n, sizeof(s->nd));
+	c = config();
+	if (!c || set_key(skb, c, s, &s->nd) < 0) {
+		count(R_NO_NODE, s->f.dst.family);
+		return V(TCX_DROP);
 	}
 	// The outer route lookup uses skb->mark: cleared, it can't match the
 	// slot rule (the underlay throw routes are the backstop).
-	set_mark(skb, c, 0);
-	count(R_STEERED, fam);
-	return TCX_NEXT;
+	c = config();
+	if (c)
+		set_mark(skb, c, 0);
+	count(R_STEERED, s->f.dst.family);
+	return V(TCX_NEXT);
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

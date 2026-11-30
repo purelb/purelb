@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/nftables"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"purelb.io/internal/egress/datapath"
@@ -78,16 +79,17 @@ type markRead struct {
 // table whose counters they are, and how many windows in a row had flows
 // marked and none translated.
 type fwdWindow struct {
-	table              *datapath.Table
+	table              uint64 // the table write it counts (dpState.tableGen)
 	start              time.Time
 	marked, translated uint64
 	blocked            int
 }
 
-// stepForward moves w on to f, counted now in table: a new table's
-// counters start a new window (the count of blocked windows stays); a
-// window ended is judged, and true returned.
-func stepForward(w *fwdWindow, table *datapath.Table, now time.Time, f datapath.SlotFlows) bool {
+// stepForward moves w on to f, counted now in the table written as write
+// number table: a table written again starts a new window (the count of
+// blocked windows stays); a window ended is judged, and true returned. A
+// pod pass changing only elements writes no table.
+func stepForward(w *fwdWindow, table uint64, now time.Time, f datapath.SlotFlows) bool {
 	switch {
 	case w.table != table:
 		*w = fwdWindow{table: table, start: now, marked: f.Marked, translated: f.Translated, blocked: w.blocked}
@@ -159,32 +161,88 @@ func conflictMessage(shift uint8, uses []datapath.MarkUse) string {
 	return fmt.Sprintf("markField %s is used by other rules: %s", fieldName(shift), strings.Join(parts, "; "))
 }
 
-// readMarks returns the foreign rules' mark uses, read again once
-// markReread has passed: legacy iptables' each time, nf_tables' when its
-// generation moved. Datapath goroutine only.
-func (a *Agent) readMarks(st *dpState) ([]datapath.MarkUse, error) {
-	now := a.now()
-	r := st.marks
-	if r == nil || now.Sub(r.at) >= markReread {
-		gen, err := datapath.RulesetGen()
-		if err != nil {
-			return nil, err
-		}
-		legacy, err := datapath.LegacyMarks()
-		if err != nil {
-			return nil, err
-		}
-		next := &markRead{at: now, gen: gen, legacy: legacy}
-		if r != nil && gen == r.gen {
-			next.nft = r.nft
-		} else if next.nft, err = datapath.ForeignMarks(st.nft); err != nil {
-			return nil, err
-		}
-		st.marks, r = next, next
-		logging.Debug(a.logger, "op", "egressMarks", "node", a.node, "nft", len(r.nft), "legacy", len(r.legacy),
-			"generation", gen, "msg", "read the mark uses of the node's other netfilter rules")
+// uses are a read's mark uses, nf_tables' then legacy iptables'.
+func (r *markRead) uses() []datapath.MarkUse {
+	return append(slices.Clone(r.nft), r.legacy...)
+}
+
+// refreshMarks reads the foreign rules again on c: legacy iptables' each
+// time, nf_tables' when its generation moved since the last read. It
+// publishes the read (Agent.foreignMarks) and reports whether the uses
+// changed. Reading a busy CNI's whole ruleset took about 250 ms, so the
+// datapath doesn't wait for it: watchMarks runs it, except for a session's
+// first read (readMarks).
+func (a *Agent) refreshMarks(c *nftables.Conn) (bool, error) {
+	prev := a.foreignMarks.Load()
+	gen, err := datapath.RulesetGen()
+	if err != nil {
+		return false, err
 	}
-	return append(slices.Clone(r.nft), r.legacy...), nil
+	legacy, err := datapath.LegacyMarks()
+	if err != nil {
+		return false, err
+	}
+	next := &markRead{at: a.now(), gen: gen, legacy: legacy}
+	if prev != nil && gen == prev.gen {
+		next.nft = prev.nft
+	} else if next.nft, err = datapath.ForeignMarks(c); err != nil {
+		return false, err
+	}
+	a.foreignMarks.Store(next)
+	logging.Debug(a.logger, "op", "egressMarks", "node", a.node, "nft", len(next.nft), "legacy", len(next.legacy),
+		"generation", gen, "msg", "read the mark uses of the node's other netfilter rules")
+	return prev == nil || !slices.Equal(prev.uses(), next.uses()), nil
+}
+
+// readMarks returns the foreign rules' mark uses as last read, reading
+// them here only when no read is published yet (a session's first apply,
+// before its byte is chosen). Datapath goroutine only.
+func (a *Agent) readMarks(st *dpState) ([]datapath.MarkUse, error) {
+	if a.foreignMarks.Load() == nil {
+		if _, err := a.refreshMarks(st.nft); err != nil {
+			return nil, err
+		}
+	}
+	return a.foreignMarks.Load().uses(), nil
+}
+
+// watchMarks reads the foreign rules again every markReread, on its own
+// lasting connection, and kicks the datapath when their mark uses changed,
+// so the byte can move or a conflict be reported (D18).
+func (a *Agent) watchMarks(stop <-chan struct{}, kick func()) {
+	t := time.NewTicker(markReread)
+	defer t.Stop()
+	var c *nftables.Conn
+	defer func() {
+		if c != nil {
+			_ = c.CloseLasting()
+		}
+	}()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if c == nil {
+			var err error
+			if c, err = datapath.NftConn(nftables.AsLasting()); err != nil {
+				logging.Info(a.logger, "op", "egressMarks", "node", a.node, "error", err, "msg", "reading the netfilter rules; retrying")
+				c = nil
+				continue
+			}
+		}
+		changed, err := a.refreshMarks(c)
+		if err != nil {
+			logging.Info(a.logger, "op", "egressMarks", "node", a.node, "error", err, "msg", "reading the netfilter rules; retrying")
+			_ = c.CloseLasting() // a failed read may leave replies on the socket
+			c = nil
+			continue
+		}
+		if changed {
+			kick()
+		}
+	}
 }
 
 // syncMarkByte chooses the mark byte (D18) once the pod-node state is
@@ -195,17 +253,14 @@ func (a *Agent) syncMarkByte(st *dpState, w dpWant) {
 	if !w.podsKnown {
 		return
 	}
-	if st.nft == nil {
-		c, err := datapath.NftConn()
-		if err != nil {
-			logging.Info(a.logger, "op", "egressMarks", "node", a.node, "error", err, "msg", "reading the netfilter rules; retrying")
-			return
-		}
-		st.nft = c
+	if err := a.openNft(st); err != nil {
+		logging.Info(a.logger, "op", "egressMarks", "node", a.node, "error", err, "msg", "reading the netfilter rules; retrying")
+		return
 	}
 	uses, err := a.readMarks(st)
 	if err != nil {
 		// The byte in use stays, and so does what was reported.
+		a.dropNft(st)
 		logging.Info(a.logger, "op", "egressMarks", "node", a.node, "error", err, "msg", "reading the netfilter rules; retrying")
 		return
 	}
@@ -232,8 +287,14 @@ func (a *Agent) syncMarkByte(st *dpState, w dpWant) {
 	}
 	if msg != st.markConflict {
 		if msg != "" {
+			// Why the byte stays: an explicit markField is never moved
+			// (resolution 9); an unset one moves only to a free byte.
+			stays := "markField is set"
+			if w.spec.MarkField == "" {
+				stays = "no other byte is free"
+			}
 			logging.Info(a.logger, "op", "egressMarks", "node", a.node, "markField", fieldName(shift), "conflict", msg,
-				"msg", "MarkConflict: other netfilter rules use egress's mark byte")
+				"stays", stays, "msg", "MarkConflict: other netfilter rules use egress's mark byte")
 		} else if st.markConflict != "" {
 			logging.Info(a.logger, "op", "egressMarks", "node", a.node, "markField", fieldName(shift),
 				"msg", "MarkConflict cleared: no other rule uses egress's mark byte")
@@ -317,7 +378,7 @@ func (a *Agent) syncForward(st *dpState) {
 	for i, fam := range []string{"IPv4", "IPv6"} {
 		w := &st.fwd[i]
 		prev := *w
-		if stepForward(w, st.table, now, sum[i]) {
+		if stepForward(w, st.tableGen, now, sum[i]) {
 			logging.Debug(a.logger, "op", "egressForward", "node", a.node, "family", fam, "marked", sum[i].Marked-prev.marked,
 				"translated", sum[i].Translated-prev.translated, "blocked", w.blocked, "msg", "egress flow window")
 		}

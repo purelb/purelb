@@ -29,6 +29,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -412,8 +413,8 @@ func main() {
 
 		// Lease configuration (optional, uses defaults if not set)
 		leaseDuration = flag.Duration("lease-duration", parseDurationEnv("PURELB_LEASE_DURATION", election.DefaultLeaseDuration), "lease duration for leader election")
-		renewDeadline = flag.Duration("renew-deadline", parseDurationEnv("PURELB_RENEW_DEADLINE", election.DefaultRenewDeadline), "renew deadline for lease renewal")
-		retryPeriod   = flag.Duration("retry-period", parseDurationEnv("PURELB_RETRY_PERIOD", election.DefaultRetryPeriod), "retry period between renewal attempts")
+		renewDeadline = flag.Duration("renew-deadline", parseDurationEnv("PURELB_RENEW_DEADLINE", election.DefaultRenewDeadline), "accepted but not used: changes nothing")
+		retryPeriod   = flag.Duration("retry-period", parseDurationEnv("PURELB_RETRY_PERIOD", election.DefaultRetryPeriod), "accepted but not used: changes nothing")
 
 		// How long a link must stay down, or up again, before its subnets
 		// leave or rejoin this node's lease
@@ -586,7 +587,25 @@ func main() {
 	// No announcement-aware readiness condition here on purpose: lease
 	// health and guard stand-down must not gate readiness, because
 	// readiness gates rollouts. See Client.Ready.
-	go k8s.RunMetrics(logger, *host, *port, client)
+	// The listener follows the node's address if the node is renumbered
+	// (the Node is read only then), and the API connections, from the old
+	// address too, are closed so they reconnect before the Lease lapses.
+	nodeAddrs := func() ([]string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		node, err := client.Clientset().CoreV1().Nodes().Get(ctx, *myNode, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		for _, a := range node.Status.Addresses {
+			if a.Type == corev1.NodeInternalIP {
+				out = append(out, a.Address)
+			}
+		}
+		return out, nil
+	}
+	go k8s.RunMetrics(logger, *host, *port, client, nodeAddrs, client.CloseConnections)
 
 	// the k8s client doesn't return until it's time to shut down
 	if err := client.Run(stopCh); err != nil {

@@ -745,9 +745,14 @@ func runCleanup(ctx context.Context, c *clients, node string, force bool) error 
 	failed := 0
 	for _, n := range nodes {
 		fmt.Printf("%s: ", n)
-		if err := cleanupNode(ctx, c, n, image, confDir, binDir); err != nil {
+		warning, err := cleanupNode(ctx, c, n, image, confDir, binDir)
+		if err != nil {
 			fmt.Printf("FAILED: %v\n", err)
 			failed++
+			continue
+		}
+		if warning != "" {
+			fmt.Printf("egress removed; WARN: %s\n", warning)
 			continue
 		}
 		fmt.Println("egress removed")
@@ -796,27 +801,44 @@ func cleanupPod(node, image, confDir, binDir string) *v1.Pod {
 	return p
 }
 
-func cleanupNode(ctx context.Context, c *clients, node, image, confDir, binDir string) error {
+// cleanupNode runs egress-cleanup on node, returning the warning it logged,
+// if any: a CNI whose own configuration chains the plugin keeps its entry.
+func cleanupNode(ctx context.Context, c *clients, node, image, confDir, binDir string) (string, error) {
 	pods := c.core.CoreV1().Pods(purelbNamespace)
 	pod, err := pods.Create(ctx, cleanupPod(node, image, confDir, binDir), metav1.CreateOptions{})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = pods.Delete(context.WithoutCancel(ctx), pod.Name, metav1.DeleteOptions{}) }()
 	for deadline := time.Now().Add(3 * time.Minute); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
 		cur, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
 		if err != nil {
-			return err
+			return "", err
 		}
 		switch cur.Status.Phase {
 		case v1.PodSucceeded:
-			return nil
+			logs, _ := pods.GetLogs(pod.Name, &v1.PodLogOptions{}).DoRaw(ctx)
+			return cleanupWarning(logs), nil
 		case v1.PodFailed:
 			logs, _ := pods.GetLogs(pod.Name, &v1.PodLogOptions{}).DoRaw(ctx)
-			return fmt.Errorf("%s", strings.TrimSpace(string(logs)))
+			return "", fmt.Errorf("%s", strings.TrimSpace(string(logs)))
 		}
 	}
-	return fmt.Errorf("pod %s didn't finish in 3 minutes", pod.Name)
+	return "", fmt.Errorf("pod %s didn't finish in 3 minutes", pod.Name)
+}
+
+// cleanupWarning is the warning egress-cleanup logged (a JSON line with a
+// "warning" key), or "".
+func cleanupWarning(logs []byte) string {
+	for _, line := range strings.Split(string(logs), "\n") {
+		var l struct {
+			Warning string `json:"warning"`
+		}
+		if json.Unmarshal([]byte(line), &l) == nil && l.Warning != "" {
+			return l.Warning
+		}
+	}
+	return ""
 }
 
 func newEgressReleaseCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {

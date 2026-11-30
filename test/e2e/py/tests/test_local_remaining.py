@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import json
 import ipaddress
+import os
+import time
 from collections import Counter
 from typing import Dict, List
 
@@ -37,6 +39,7 @@ import pytest
 
 from purelb_e2e import TEST_NAMESPACE, announcing, metrics, nodes, topology
 from purelb_e2e.cluster import Cluster
+from purelb_e2e.nodes import ssh
 from purelb_e2e.wait import wait_until
 
 NAMESPACE = TEST_NAMESPACE
@@ -367,3 +370,66 @@ def test_a_node_can_reach_a_vip_on_the_other_subnet(
         f"is announced on {holder}, so this is routing between the subnets. "
         f"Got {body[:200]!r}"
     )
+
+
+# ------------------------------------------------------------- egress idle
+
+# The egress kinds an agent watches while egress is on (the allocator
+# watches each once whenever the CRDs are served).
+EGRESS_KINDS = ("egresses", "clusteregresses", "egressendpoints", "egressmembers", "egressaddresses",
+                "egressnodestates")
+# Set to a file to also sample agent RSS and the API server's request rate
+# over 10 idle minutes (D-idle's baseline, compared across install methods).
+IDLE_BASELINE = os.environ.get("PURELB_IDLE_BASELINE", "")
+
+
+def test_egress_leaves_no_trace_while_no_node_enables_it(cluster: Cluster, topo: topology.Topology) -> None:
+    """D-idle: with no LBNodeAgent enabling egress -- whatever the install
+    method, egress installed or not -- no node carries anything of it: no
+    CNI chain entry or plugin binary, no pinned BPF objects (the guard's
+    included: pinning is egress's), no tunnel device, no egress nft table,
+    no egress routing rules or tables, and no agent watches an egress kind
+    (each is watched at most twice: by the allocator and by
+    kube-controller-manager, which watches every resource kind for garbage
+    collection; one agent watching would make three).
+
+    With PURELB_IDLE_BASELINE set, also samples every agent's RSS and the
+    API server's request rate over 10 idle minutes into that file, for the
+    comparison between install methods."""
+    agents = cluster.list_crs("lbnodeagent", cluster.purelb_namespace)
+    on = [a["metadata"]["name"] for a in agents if ((a.get("spec") or {}).get("egress") or {}).get("enabled")]
+    if on:
+        pytest.skip(f"egress is enabled by {on}")
+    for n, ip in topo.node_ips.items():
+        found = ssh(ip, "sudo sh -c '"
+                        "grep -l purelb-egress /etc/cni/net.d/* 2>/dev/null; "
+                        "ls /opt/cni/bin/purelb-egress 2>/dev/null; "
+                        "ls /sys/fs/bpf/purelb 2>/dev/null | sed s,^,pin:,; "
+                        "ip -o link show purelb-eg0 2>/dev/null; "
+                        "nft list table inet purelb_egress >/dev/null 2>&1 && echo nft:purelb_egress; "
+                        "for f in -4 -6; do ip $f rule; done | grep -E \"lookup (77|78|79)[0-9][0-9]( |$)\"; "
+                        "for f in -4 -6; do ip $f route show table all; done | grep -E \"table (77|78|79)[0-9][0-9]( |$)\"; "
+                        "true'").split("\n")
+        found = [ln for ln in found if ln.strip()]
+        assert not found, f"{n} carries egress state with egress off: {found}"
+    api = metrics.scrape_apiserver(cluster.context)
+    watches = {k: api.counter("apiserver_longrunning_requests", verb="WATCH", group="purelb.io", resource=k)
+               for k in EGRESS_KINDS}
+    assert all(v <= 2 for v in watches.values()), \
+        f"egress kinds watched by more than the allocator and kube-controller-manager: {watches}"
+    if not IDLE_BASELINE:
+        return
+
+    def sample() -> Dict[str, float]:
+        out = {n: metrics.scrape_node(ip).value("process_resident_memory_bytes") for n, ip in topo.node_ips.items()}
+        out["_requests"] = metrics.scrape_apiserver(cluster.context).counter("apiserver_request_total")
+        return out
+    first, t0 = sample(), time.time()
+    time.sleep(600)
+    last, t1 = sample(), time.time()
+    result = {"rss": {n: (first[n] + last[n]) / 2 for n in topo.node_ips},
+              "api_requests_per_s": (last["_requests"] - first["_requests"]) / (t1 - t0),
+              "seconds": t1 - t0}
+    with open(IDLE_BASELINE, "w") as f:
+        json.dump(result, f, indent=1)
+    print(f"\nidle baseline: {result}")

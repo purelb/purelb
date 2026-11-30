@@ -38,6 +38,9 @@ const defaultMarkField = "0x000000ff"
 type runner struct {
 	next atomic.Pointer[func()]
 	kick chan struct{}
+	// idle runs when the goroutine is woken with nothing submitted (poke):
+	// work that needs no new desired state. Set before run starts.
+	idle func()
 	// started is when the running item began (Unix nanoseconds), 0 when
 	// idle; exited closes once run returns, handing what the goroutine
 	// owned to whoever waits on it.
@@ -58,6 +61,14 @@ func (d *runner) submit(f func()) {
 	}
 }
 
+// poke wakes the goroutine for its idle work.
+func (d *runner) poke() {
+	select {
+	case d.kick <- struct{}{}:
+	default:
+	}
+}
+
 // run runs items until stop closes.
 func (d *runner) run(stop <-chan struct{}) {
 	defer close(d.exited)
@@ -69,6 +80,11 @@ func (d *runner) run(stop <-chan struct{}) {
 		}
 		f := d.next.Swap(nil)
 		if f == nil {
+			if d.idle != nil {
+				d.started.Store(time.Now().UnixNano())
+				d.idle()
+				d.started.Store(0)
+			}
 			continue
 		}
 		d.started.Store(time.Now().UnixNano())

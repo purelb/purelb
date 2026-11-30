@@ -103,7 +103,9 @@ func targetRoutes(t Targets, fam, table int) []netlink.Route {
 // syncTable makes table's routes in fam exactly want: what differs is
 // removed, what is missing added.
 func syncTable(h *netlink.Handle, fam, table int, want []netlink.Route) error {
-	have, err := h.RouteListFiltered(fam, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	have, err := Dump(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(fam, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
+	})
 	if err != nil {
 		return err
 	}
@@ -172,7 +174,7 @@ func SyncRules(h *netlink.Handle, shift uint8, want []MarkRule) error {
 	mask := uint32(0xff) << shift
 	var errs []error
 	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		have, err := h.RuleList(fam)
+		have, err := Dump(func() ([]netlink.Rule, error) { return h.RuleList(fam) })
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -307,7 +309,9 @@ func DefaultRouteMTU(h *netlink.Handle, v6 bool) int {
 	if v6 {
 		fam = netlink.FAMILY_V6
 	}
-	routes, err := h.RouteListFiltered(fam, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
+	routes, err := Dump(func() ([]netlink.Route, error) {
+		return h.RouteListFiltered(fam, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
+	})
 	if err != nil {
 		return 0
 	}

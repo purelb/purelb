@@ -22,12 +22,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"purelb.io/internal/bpfpin"
@@ -471,25 +474,51 @@ func (o *Objects) NatDelete(f NatFlow) error {
 }
 
 // NatGC deletes the flows idle past their timeout at now, a time on
-// bpf_ktime_get_ns's clock, and returns how many.
-func (o *Objects) NatGC(now time.Duration) (int, error) {
+// bpf_ktime_get_ns's clock. It returns how many it deleted, and how many it
+// kept because a packet used them after the scan found them idle.
+func (o *Objects) NatGC(now time.Duration) (deleted, skipped int, err error) {
 	flows, err := o.NatFlows()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	n := 0
 	var errs []error
 	for _, f := range flows {
 		if now-f.Seen <= natTimeout(f.Proto, f.State) {
 			continue
 		}
-		if err := o.NatDelete(f); err != nil {
+		gone, err := o.natDeleteIdle(f, now)
+		switch {
+		case err != nil:
 			errs = append(errs, err)
-			continue
+		case gone:
+			deleted++
+		default:
+			skipped++
 		}
-		n++
 	}
-	return n, errors.Join(errs...)
+	return deleted, skipped, errors.Join(errs...)
+}
+
+// natDeleteIdle deletes a flow the scan found idle, unless a packet has used
+// it since: a SYN that opens the same tuple again reuses the entries
+// (nat_state) and refreshes the inbound one's time, so deleting by the scan
+// alone would remove a live flow, and its next packet would leave
+// untranslated. The inbound entry is read again just before the delete; a
+// packet between that read and the delete is not seen (a hash map has no
+// compare-and-delete), which leaves a window of one lookup instead of the
+// whole pass.
+func (o *Objects) natDeleteIdle(f NatFlow, now time.Duration) (bool, error) {
+	var v egressNatVal
+	if err := o.Nat.Lookup(&f.key, &v); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil // deleted meanwhile; nothing to do
+		}
+		return false, err
+	}
+	if now-time.Duration(v.Ts) <= natTimeout(f.Proto, v.State) {
+		return false, nil
+	}
+	return true, o.NatDelete(f)
 }
 
 // MonotonicNow is the time on bpf_ktime_get_ns's clock.
@@ -528,7 +557,7 @@ func AttachNetkitPeer(pinDir, name string, ifindex int, prog *ebpf.Program) (lin
 	path := ""
 	if pinDir != "" {
 		path = filepath.Join(pinDir, name)
-		if l, err := bpfpin.Adopt(path, ifindex, prog); err != nil || l != nil {
+		if l, err := bpfpin.Adopt(path, netkitPeer(nil, ifindex), prog); err != nil || l != nil {
 			return l, err
 		}
 	}
@@ -543,6 +572,31 @@ func AttachNetkitPeer(pinDir, name string, ifindex int, prog *ebpf.Program) (lin
 		}
 	}
 	return l, nil
+}
+
+// LinkDevice is the interface a link's own info names while it is still
+// attached where it was attached to ifindex: ifindex for a tcx or XDP link;
+// for a netkit peer link the pod-side peer, the device the kernel's link
+// holds, by its index in the pod's namespace (the host side's IFLA_LINK).
+// A detached link names none (0). h nil: the current namespace's.
+func LinkDevice(h *netlink.Handle, ifindex int, info *link.Info) int {
+	if n := info.Netkit(); n != nil && ebpf.AttachType(n.AttachType) == ebpf.AttachNetkitPeer {
+		return netkitPeer(h, ifindex)
+	}
+	return ifindex
+}
+
+// netkitPeer is the index of the netkit device ifindex's peer, in the
+// peer's namespace; 0 once ifindex is gone.
+func netkitPeer(h *netlink.Handle, ifindex int) int {
+	if h == nil {
+		h = &netlink.Handle{}
+	}
+	l, err := h.LinkByIndex(ifindex)
+	if err != nil {
+		return 0
+	}
+	return l.Attrs().ParentIndex
 }
 
 // AttachInbound attaches pl_pod_inbound to the root cgroup, pinned, taking
@@ -588,11 +642,39 @@ func AtHead(ifindex int, hook ebpf.AttachType, prog *ebpf.Program) bool {
 	if !ok {
 		return true
 	}
-	res, err := link.QueryPrograms(link.QueryOptions{Target: ifindex, Attach: hook})
-	if err != nil || len(res.Programs) == 0 {
+	head, ok, err := headProgram(ifindex, hook)
+	if err != nil || !ok {
 		return true
 	}
-	return res.Programs[0].ID == id
+	return head == id
+}
+
+// headProgram is the first program in device ifindex's hook chain, with
+// one BPF_PROG_QUERY asking for one program id: the kernel takes RTNL for
+// each query (link.QueryPrograms makes two, counting first). A chain of
+// more than one program answers ENOSPC, the first id filled (bpf_mprog
+// query). ok is false for an empty chain.
+func headProgram(ifindex int, hook ebpf.AttachType) (ebpf.ProgramID, bool, error) {
+	var id uint32
+	// The query part of union bpf_attr.
+	attr := struct {
+		target, attachType, queryFlags, attachFlags uint32
+		progIDs                                     uint64
+		count, _                                    uint32
+		progAttachFlags, linkIDs, linkAttachFlags   uint64
+		revision                                    uint64
+	}{target: uint32(ifindex), attachType: uint32(hook), progIDs: uint64(uintptr(unsafe.Pointer(&id))), count: 1}
+	_, _, errno := unix.Syscall(unix.SYS_BPF, unix.BPF_PROG_QUERY, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr))
+	runtime.KeepAlive(&id)
+	switch {
+	case errno == unix.ENOSPC:
+		return ebpf.ProgramID(id), true, nil
+	case errno != 0:
+		return 0, false, errno
+	case attr.count == 0:
+		return 0, false, nil
+	}
+	return ebpf.ProgramID(id), true, nil
 }
 
 // PinnedEBPFStage reports whether an earlier agent ran the eBPF stage here:

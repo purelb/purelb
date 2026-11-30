@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -80,19 +81,157 @@ func metricsAddr(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// RunMetrics runs the metrics and health server. It only returns if the
-// listener fails, which it logs: the error used to be discarded, so a
-// metrics endpoint that never came up was indistinguishable from an idle
-// one.
+// RunMetrics runs the metrics and health server on host:port for the life
+// of the process. An empty host listens on every address (the allocator).
+//
+// The node agent's host is its node's address (status.hostIP), and the
+// listener follows it: kubelet probes the pod's address, which follows
+// the Node's, so a listener left on an address the node no longer has
+// (the node was renumbered) fails every probe until kubelet kills the
+// container -- 300 s after a kubelet restart, the startup probe's bound.
+// Every metricsCheck the node's own addresses are checked for host. Once
+// it is gone, lost runs (the agent closes its API connections, which are
+// from that address too), and nodeAddrs (the Node's InternalIPs, read
+// from the API only then) names the address of the same family to move
+// to. A listener that fails, at start or later, is retried on the next
+// check: it used to be logged and never retried.
 //
 // Health shares the metrics listener rather than taking a port of its
 // own. Both PureLB manifests already declare 7472, and the probe spec is
 // then identical in the BGP and no-BGP variants -- the k8gobgp sidecar's
 // 7474 does not exist in a no-BGP install.
-func RunMetrics(logger log.Logger, metricsHost string, metricsPort int, health *Client) {
-	addr := metricsAddr(metricsHost, metricsPort)
-	err := http.ListenAndServe(addr, serveMux(logger, health))
-	logging.Info(logger, "op", "metrics", "action", "listen", "addr", addr, "error", err)
+func RunMetrics(logger log.Logger, host string, port int, health *Client, nodeAddrs func() ([]string, error), lost func()) {
+	runMetrics(logger, host, port, serveMux(logger, health), localAddrs, nodeAddrs, lost, metricsCheck, nil)
+}
+
+// metricsCheck is how often the listener checks its address: well inside
+// a Lease's 10 s, which lost has to beat. It reads the node's addresses,
+// not the API.
+const metricsCheck = 2 * time.Second
+
+// runMetrics is RunMetrics, its node's addresses from local, until stop
+// closes. Its goroutine alone owns the server.
+func runMetrics(logger log.Logger, host string, port int, h http.Handler, local func() (map[netip.Addr]bool, error),
+	nodeAddrs func() ([]string, error), lost func(), every time.Duration, stop <-chan struct{}) {
+	var srv *http.Server
+	wasGone := false
+	failed := make(chan *http.Server, 1)
+	listen := func() {
+		addr := metricsAddr(host, port)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			logging.Info(logger, "op", "metrics", "action", "listen", "addr", addr, "error", err, "msg", "retrying")
+			return
+		}
+		s := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+		srv = s
+		// "listen" is kept for failures: the e2e harness reads it as a listener down.
+		logging.Info(logger, "op", "metrics", "action", "start", "addr", addr, "msg", "listening")
+		go func() {
+			if err := s.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+				logging.Info(logger, "op", "metrics", "action", "listen", "addr", addr, "error", err, "msg", "retrying")
+				failed <- s
+			}
+		}()
+	}
+	listen()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			if srv != nil {
+				_ = srv.Close()
+			}
+			return
+		case s := <-failed:
+			if s == srv {
+				srv = nil
+			}
+		case <-tick.C:
+			// The connections close before the Node is read: the read
+			// would wait on the dead ones.
+			have, gone := hostGone(host, local)
+			if gone && !wasGone && lost != nil {
+				logging.Info(logger, "op", "metrics", "action", "lost", "addr", host,
+					"msg", "the node no longer has its address; reconnecting to the API")
+				lost()
+			}
+			wasGone = gone
+			if to := movedHost(logger, host, have, gone, nodeAddrs); to != "" {
+				logging.Info(logger, "op", "metrics", "action", "move", "from", host, "to", to,
+					"msg", "the node's address changed; moving the metrics and health listener")
+				if srv != nil {
+					_ = srv.Close()
+					srv = nil
+				}
+				host, wasGone = to, false
+			}
+			if srv == nil {
+				listen()
+			}
+		}
+	}
+}
+
+// hostGone reports whether the node no longer has host, with the node's
+// addresses; never for an empty host, or when they can't be read.
+func hostGone(host string, local func() (map[netip.Addr]bool, error)) (map[netip.Addr]bool, bool) {
+	h, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil, false
+	}
+	have, err := local()
+	if err != nil || have[h] {
+		return have, false
+	}
+	return have, true
+}
+
+// movedHost is the address to move the listener to once host is gone:
+// the Node's InternalIP of host's family, once the node (have) has it;
+// "" otherwise.
+func movedHost(logger log.Logger, host string, have map[netip.Addr]bool, gone bool,
+	nodeAddrs func() ([]string, error)) string {
+	if !gone || nodeAddrs == nil {
+		return ""
+	}
+	addrs, err := nodeAddrs()
+	if err != nil {
+		logging.Debug(logger, "op", "metrics", "action", "move", "addr", host, "error", err,
+			"msg", "the node no longer has the listener's address, and its Node can't be read")
+		return ""
+	}
+	if to := sameFamily(netip.MustParseAddr(host), addrs); to.IsValid() && to.String() != host && have[to] {
+		return to.String()
+	}
+	return ""
+}
+
+// sameFamily is the first of addrs in h's family.
+func sameFamily(h netip.Addr, addrs []string) netip.Addr {
+	for _, s := range addrs {
+		if a, err := netip.ParseAddr(s); err == nil && a.Unmap().Is4() == h.Unmap().Is4() {
+			return a.Unmap()
+		}
+	}
+	return netip.Addr{}
+}
+
+// localAddrs are the addresses on this host's interfaces (the agent runs
+// in the host network namespace).
+func localAddrs() (map[netip.Addr]bool, error) {
+	ifas, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	have := map[netip.Addr]bool{}
+	for _, ifa := range ifas {
+		if p, err := netip.ParsePrefix(ifa.String()); err == nil {
+			have[p.Addr().Unmap()] = true
+		}
+	}
+	return have, nil
 }
 
 // serveMux builds the handler RunMetrics serves.

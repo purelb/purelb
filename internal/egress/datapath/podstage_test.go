@@ -16,6 +16,7 @@ package datapath
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
@@ -414,6 +415,39 @@ func testStage() PodStage {
 // families: classification per (pod, destination), the slice SNAT, a
 // reserved port, PerPod, the port-less rule, FailClosed and FailOpen, the
 // MSS clamp, and the mark variant.
+// extHeadersUDP sends a datagram from h behind 8 Destination Options headers,
+// from a raw socket, and returns the source the server saw at dst:port.
+func extHeadersUDP(t *testing.T, x *stageNet, src, dst string, port int) string {
+	t.Helper()
+	var pc net.PacketConn
+	require.NoError(t, x.s.in(func() error {
+		var err error
+		pc, err = net.ListenPacket("udp", net.JoinHostPort(dst, strconv.Itoa(port)))
+		return err
+	}))
+	defer func() { _ = pc.Close() }()
+	s, d := netip.MustParseAddr(src), netip.MustParseAddr(dst)
+	udp := binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint16(nil, 40000), uint16(port))
+	udp = binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint16(udp, 12), 0)
+	udp = append(udp, "ping"...)
+	pseudo := append(append(s.AsSlice(), d.AsSlice()...), 0, 0, 0, byte(len(udp)), 0, 0, 0, protoUDP)
+	binary.BigEndian.PutUint16(udp[6:], checksum(append(pseudo, udp...)))
+	const dest = 60
+	pkt := ipv6(s, d, dest, append(ipv6Ext(protoUDP, dest, dest, dest, dest, dest, dest, dest, dest), udp...))
+	require.NoError(t, x.p.in(func() error {
+		fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_RAW, unix.IPPROTO_RAW)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		return unix.Sendto(fd, pkt, 0, &unix.SockaddrInet6{Addr: d.As16()})
+	}))
+	require.NoError(t, pc.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, from, err := pc.ReadFrom(make([]byte, 64))
+	require.NoError(t, err, "the datagram didn't arrive")
+	return from.String()
+}
+
 func TestNetnsPodStage(t *testing.T) {
 	netnsOrSkip(t)
 	x := newStageNet(t)
@@ -476,6 +510,11 @@ func TestNetnsPodStage(t *testing.T) {
 			assert.Equal(t, f.p, src(askUDP(t, x.p, f.s, 7000, 0, time.Second)), "an excluded destination")
 			assert.Equal(t, f.p, src(askUDP(t, x.p, f.cluster, 7001, 0, time.Second)), "a cluster destination")
 			assert.Equal(t, f.q, src(askUDP(t, x.q, f.s, 7001, 0, 5*time.Second)), "an unselected pod")
+			if f.name == "IPv6" {
+				// Past the 7 extension headers pl_pod_out's walk reads: the
+				// netfilter stage translates it too, never the pod's address.
+				assert.True(t, inSlice(extHeadersUDP(t, x, f.p, f.s, 7005), f.eg, 20480, 24575), "behind 8 extension headers")
+			}
 			marks := ctMarks(t, x.n, f.p)
 			assert.Equal(t, f.slot, marks[net.JoinHostPort(f.s, "7001")], "the slot in the ct mark")
 			assert.Equal(t, uint32(noEgress), marks[net.JoinHostPort(f.s, "7000")], "an excluded flow is cached not egress")
@@ -553,6 +592,32 @@ func TestNetnsPodStage(t *testing.T) {
 	all, marked = probe()
 	assert.Equal(t, uint64(3), all)
 	assert.Equal(t, all, marked, "the field is cleared")
+
+	// A FailClosed pod on a mark node (Backstop): classified by its source
+	// address whatever its mark, and counted when it arrives without it
+	// (a CNI that clears the mark): q, untagged, leaves from the slice in
+	// both families; p, tagged, still does, uncounted.
+	require.NoError(t, x.n.in(func() error { return netlink.ConntrackTableFlush(netlink.ConntrackTable) }))
+	stage = testStage()
+	stage.SourceIP, stage.MarkShift = false, 8
+	stage.Backstop = map[netip.Addr]uint8{netip.MustParseAddr("10.0.1.5"): 10, netip.MustParseAddr("fd01::5"): 10,
+		netip.MustParseAddr("10.0.3.5"): 10, netip.MustParseAddr("fd03::5"): 10}
+	require.NoError(t, SyncTable(x.nft, Table{Pods: &stage}))
+	assert.True(t, inSlice(askUDP(t, x.p, "10.0.2.2", 7001, 0, time.Second), "10.9.9.9", 20480, 24575), "tagged")
+	untagged, err := Untagged(x.nft)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]uint64{"4": 0, "6": 0}, untagged, "a tagged flow isn't counted")
+	assert.True(t, inSlice(askUDP(t, x.q, "10.0.2.2", 7001, 0, time.Second), "10.9.9.9", 20480, 24575), "untagged, by its source")
+	assert.True(t, inSlice(askUDP(t, x.q, "fd02::2", 7001, 0, time.Second), "fd09::9", 20480, 24575), "untagged, by its source")
+	untagged, err = Untagged(x.nft)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]uint64{"4": 1, "6": 1}, untagged, "each untagged new flow counted")
+	ok, err = TableIntact(x.nft, Table{Pods: &stage})
+	require.NoError(t, err)
+	assert.True(t, ok, "intact with the backstop")
+	stage = testStage()
+	stage.SourceIP, stage.MarkShift = false, 8
+	require.NoError(t, SyncTable(x.nft, Table{Pods: &stage}))
 
 	// Intact no longer once a map element is gone.
 	snat, err := x.nft.GetSetByName(tb, "snat")
@@ -726,9 +791,17 @@ func TestNetnsRewriteCountsThroughout(t *testing.T) {
 	ok, err := TableIntact(x.nft, hard)
 	require.NoError(t, err)
 	assert.True(t, ok, "intact without the pod stage")
-	objs, err := x.nft.GetNamedObjects(&nftables.Table{Family: nftables.TableFamilyINet, Name: NftTable})
+	// The hardening chains' own drop counters (hd_*) stay with them.
+	byName, err := namedCounters(x.nft)
 	require.NoError(t, err)
-	assert.Empty(t, objs, "the pod stage's counters gone")
+	var left []string
+	for name := range byName {
+		if !strings.HasPrefix(name, "hd_") {
+			left = append(left, name)
+		}
+	}
+	assert.Empty(t, left, "the pod stage's counters gone")
+	assert.Len(t, byName, 8, "the hardening counters kept, 4 chains in 2 families")
 	require.NoError(t, RewriteTable(x.nft, tbl))
 	ok, err = TableIntact(x.nft, tbl)
 	require.NoError(t, err)

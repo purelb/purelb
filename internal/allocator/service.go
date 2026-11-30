@@ -108,7 +108,24 @@ func (c *controller) isMultiPoolService(st *allocatorState, svc *v1.Service) boo
 // based on that Service's configuration. It returns a k8s.SyncState
 // value - SyncStateSuccess or SyncStateError.
 // Note: The allocator ignores EndpointSlices - they are only used by lbnodeagent.
-func (c *controller) SetBalancer(svc *v1.Service, _ []*discoveryv1.EndpointSlice) k8s.SyncState {
+//
+// svc comes from the informer cache. Once it shows the addresses this
+// allocator last left the Service with, the allocator's own record of them
+// goes; when this sync changes them, the record holds them until it does
+// (Allocator.unconfirmed), so a pool rebuild meanwhile doesn't give them
+// out again.
+func (c *controller) SetBalancer(svc *v1.Service, eps []*discoveryv1.EndpointSlice) k8s.SyncState {
+	key := svc.Namespace + "/" + svc.Name
+	before := ingressAddresses(svc)
+	c.ips.confirm(key, before)
+	state := c.setBalancer(svc, eps)
+	if state == k8s.SyncStateSuccess {
+		c.ips.changed(key, before, svc)
+	}
+	return state
+}
+
+func (c *controller) setBalancer(svc *v1.Service, _ []*discoveryv1.EndpointSlice) k8s.SyncState {
 	nsName := svc.Namespace + "/" + svc.Name
 	l := log.With(c.logger, "svc", nsName)
 
@@ -335,7 +352,7 @@ func (c *controller) releaseOrphaned(st *allocatorState, svc *v1.Service, l log.
 	// Replay existing Services first, as Allocate would: a replay after
 	// the release would record the cached, unchanged copy of this Service
 	// in the pool it is leaving, and its old address would stay taken.
-	c.ips.populateFromExisting(st.pools)
+	c.ips.populateFromExisting(st)
 	var orphaned []string
 	kept := svc.Status.LoadBalancer.Ingress[:0:0]
 	for _, in := range svc.Status.LoadBalancer.Ingress {

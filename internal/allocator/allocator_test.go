@@ -2393,8 +2393,9 @@ func TestEgressHookReplay(t *testing.T) {
 		assert.Error(t, record("missing", "egress:Egress:ns1:e3", []net.IP{net.ParseIP("192.168.1.3")}, false))
 	}}
 
-	alloc.populateFromExisting(pools)
-	assert.True(t, alloc.populated.Load())
+	st := &allocatorState{pools: pools}
+	alloc.populateFromExisting(st)
+	assert.True(t, st.populated.Load())
 	assert.Equal(t, 2, pool.InUse())
 
 	require.NoError(t, alloc.Unassign(pools, "ns1/svc1", ""))
@@ -2409,15 +2410,16 @@ func TestEgressHookNotSynced(t *testing.T) {
 	hook := &fakeEgressHook{notSynced: true}
 	alloc.egress = hook
 
-	alloc.populateFromExisting(map[string]Pool{})
-	assert.False(t, alloc.populated.Load())
+	st := &allocatorState{pools: map[string]Pool{}}
+	alloc.populateFromExisting(st)
+	assert.False(t, st.populated.Load())
 	c := &controller{logger: allocatorTestLogger, ips: alloc, client: &testK8S{t: t}, synced: true}
 	svc := service("svc", ports("tcp/80"), "")
 	assert.Equal(t, k8s.SyncStateError, c.SetBalancer(&svc, nil))
 
 	hook.notSynced = false
-	alloc.populateFromExisting(map[string]Pool{})
-	assert.True(t, alloc.populated.Load())
+	alloc.populateFromExisting(st)
+	assert.True(t, st.populated.Load())
 }
 
 // The allocator skips releasing an address that egress says it holds.

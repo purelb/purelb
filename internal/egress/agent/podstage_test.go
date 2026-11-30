@@ -114,6 +114,8 @@ func TestStagePlan(t *testing.T) {
 
 	assert.Equal(t, map[netip.Addr]uint8{netip.MustParseAddr("10.1.0.5"): a, netip.MustParseAddr("fd01::5"): a,
 		netip.MustParseAddr("10.1.0.6"): b, netip.MustParseAddr("10.1.0.9"): dbID}, ps.Pods)
+	assert.Equal(t, map[netip.Addr]uint8{netip.MustParseAddr("10.1.0.9"): dbID}, ps.Backstop,
+		"the pods a FailClosed policy selects (db's), for a node classifying by mark")
 
 	// The same input plans the same program (the datapath rewrites the
 	// table only when it changes).

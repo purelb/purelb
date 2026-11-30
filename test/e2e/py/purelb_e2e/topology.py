@@ -55,14 +55,14 @@ from .nodes import ssh
 class Subnet:
     """One node subnet, with the IPv6 prefix on the same interface."""
 
-    v4: str                       # "172.30.250.0/24"
+    v4: str                       # "192.0.2.0/24"
     nodes: List[str] = field(default_factory=list)
-    v6: Optional[str] = None      # "2001:470:b8f3:250::/64"
-    v6_prefix: Optional[str] = None  # "2001:470:b8f3:250::"
+    v6: Optional[str] = None      # "2001:db8:250::/64"
+    v6_prefix: Optional[str] = None  # "2001:db8:250::"
 
     @property
     def v4_octets(self) -> str:
-        """First three octets, e.g. "172.30.250"."""
+        """First three octets, e.g. "192.0.2"."""
         return ".".join(self.v4.split("/")[0].split(".")[:3])
 
     def band(self, first: int, last: int) -> str:
@@ -145,7 +145,7 @@ class SecondaryInterface:
 
     node: str
     interface: str
-    v4: str                        # network, e.g. "172.30.250.0/24"
+    v4: str                        # network, e.g. "192.0.2.0/24"
     v6: Optional[str] = None
     v6_prefix: Optional[str] = None
 
@@ -221,7 +221,7 @@ def discover(node_ips: Dict[str, str]) -> Topology:
 
     The interface is found by looking for the node's OWN InternalIP rather
     than by name. common.sh guessed by name, which broke when cloud-init
-    renamed purelb2-3's second NIC to eth0.
+    renamed a node's second NIC to eth0.
     """
     by_v4: Dict[str, Subnet] = {}
     node_iface: Dict[str, str] = {}

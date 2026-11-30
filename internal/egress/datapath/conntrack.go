@@ -26,10 +26,11 @@ import (
 // The ctnetlink attributes the kernel's headers name and the library
 // doesn't (linux/netfilter/nfnetlink_conntrack.h).
 const (
-	ctaMarkMask = 21 // CTA_MARK_MASK
-	ctaTupleIP  = 1  // CTA_TUPLE_IP
-	ctaIPv4Src  = 1  // CTA_IP_V4_SRC
-	ctaIPv6Src  = 3  // CTA_IP_V6_SRC
+	ctaMarkMask  = 21 // CTA_MARK_MASK
+	ctaTupleIP   = 1  // CTA_TUPLE_IP
+	ctaTupleZone = 3  // CTA_TUPLE_ZONE
+	ctaIPv4Src   = 1  // CTA_IP_V4_SRC
+	ctaIPv6Src   = 3  // CTA_IP_V6_SRC
 )
 
 // CtFlow is one conntrack entry: its original source, and its attributes
@@ -41,7 +42,11 @@ type CtFlow struct {
 }
 
 // CtFlows lists the conntrack entries of both families whose mark field
-// at shift is v (D18): one dump, filtered by the kernel.
+// at shift is v (D18), in the default zone only: one dump, filtered by the
+// kernel by mark, then by zone here. PureLB's marks are set by nft, whose
+// entries are in zone 0; another zone's entries are another datapath's
+// (Antrea's OVS keeps its own marks in zone 65520), whatever their mark.
+// The kernel can't be asked for zone 0 (its zone filter treats 0 as none).
 func CtFlows(shift, v uint8) ([]CtFlow, error) {
 	msgs, err := ctMarkRequest(nl.IPCTNL_MSG_CT_GET, unix.NLM_F_DUMP, shift, v).Execute(unix.NETLINK_NETFILTER, 0)
 	if err != nil {
@@ -53,20 +58,29 @@ func CtFlows(shift, v uint8) ([]CtFlow, error) {
 			continue
 		}
 		f := CtFlow{family: m[0], attrs: m[4:]}
+		if !defaultZone(f.attrs) {
+			continue
+		}
 		f.Src = origSrc(f.attrs)
 		out = append(out, f)
 	}
 	return out, nil
 }
 
-// CtFlush deletes the conntrack entries of both families whose mark field
-// at shift is v, in one request.
-func CtFlush(shift, v uint8) error {
-	_, err := ctMarkRequest(nl.IPCTNL_MSG_CT_DELETE, unix.NLM_F_ACK, shift, v).Execute(unix.NETLINK_NETFILTER, 0)
-	if err != nil && !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("deleting conntrack entries of mark %#x: %w", v, err)
+// CtDeleteFlows deletes each of flows (CtDelete) and returns how many it
+// deleted. There's no flush by mark: the kernel's would take every zone's
+// entries of that mark.
+func CtDeleteFlows(flows []CtFlow) (int, error) {
+	var errs []error
+	n := 0
+	for _, f := range flows {
+		if err := CtDelete(f); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		n++
 	}
-	return nil
+	return n, errors.Join(errs...)
 }
 
 // CtDelete deletes f; one already gone is no error.
@@ -94,21 +108,34 @@ func ctMarkRequest(op, flags int, shift, v uint8) *nl.NetlinkRequest {
 	return req
 }
 
+// ctAttr is the value of b's attribute typ, nil if it has none.
+func ctAttr(b []byte, typ uint16) []byte {
+	as, err := nl.ParseRouteAttr(b)
+	if err != nil {
+		return nil
+	}
+	for _, a := range as {
+		if a.Attr.Type&nl.NLA_TYPE_MASK == typ {
+			return a.Value
+		}
+	}
+	return nil
+}
+
+// defaultZone reports whether an entry is in zone 0. The kernel sends
+// CTA_ZONE only for another zone, and a zone of one direction only as the
+// tuple's CTA_TUPLE_ZONE (both big-endian 16 bits).
+func defaultZone(attrs []byte) bool {
+	zero := func(z []byte) bool { return len(z) < 2 || z[0]|z[1] == 0 }
+	return zero(ctAttr(attrs, nl.CTA_ZONE)) &&
+		zero(ctAttr(ctAttr(attrs, nl.CTA_TUPLE_ORIG), ctaTupleZone)) &&
+		zero(ctAttr(ctAttr(attrs, nl.CTA_TUPLE_REPLY), ctaTupleZone))
+}
+
 // origSrc is the original direction's source address in an entry's
 // attributes; invalid if it has none.
 func origSrc(attrs []byte) netip.Addr {
-	find := func(b []byte, typ uint16) []byte {
-		as, err := nl.ParseRouteAttr(b)
-		if err != nil {
-			return nil
-		}
-		for _, a := range as {
-			if a.Attr.Type&nl.NLA_TYPE_MASK == typ {
-				return a.Value
-			}
-		}
-		return nil
-	}
+	find := ctAttr
 	ip := find(find(attrs, nl.CTA_TUPLE_ORIG), ctaTupleIP)
 	for _, typ := range []uint16{ctaIPv4Src, ctaIPv6Src} {
 		if a, ok := netip.AddrFromSlice(find(ip, typ)); ok {

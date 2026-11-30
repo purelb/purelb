@@ -75,14 +75,18 @@ func TestSyncRecords(t *testing.T) {
 	done := pod("done", "u-done", "10.1.0.10")
 	done.Status.Phase = corev1.PodSucceeded
 	require.NoError(t, pods.Update(done))
+	static := pod("static", "u-mirror", "10.1.0.11") // told by the socket, under its manifest hash
+	static.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "h-static"}
+	require.NoError(t, pods.Update(static))
 
 	tagged := map[netip.Addr]datapath.PodDev{}
 	for _, ip := range []string{"10.1.0.1", "fd04::1", "10.1.0.2", "10.1.0.3", "fd04::4", "10.1.0.6", "10.1.0.7", "10.1.0.8",
-		"10.1.0.9", "10.1.0.10"} {
+		"10.1.0.9", "10.1.0.10", "10.1.0.11"} {
 		tagged[netip.MustParseAddr(ip)] = datapath.PodDev{}
 	}
-	a.tagged.Store(&tagged)
+	a.tags.Store(&tagView{tagged: tagged})
 	a.sandboxes.Store("c-told", &cniSandbox{namespace: "web", name: "told", uid: "u-told", ips: []netip.Addr{netip.MustParseAddr("fd04::1")}})
+	a.sandboxes.Store("c-static", &cniSandbox{namespace: "web", name: "static", uid: "h-static", ips: []netip.Addr{netip.MustParseAddr("10.1.0.11")}})
 	a.sandboxes.Store("c-redone", &cniSandbox{namespace: "web", name: "redone", uid: "u-redone",
 		ips: []netip.Addr{netip.MustParseAddr("10.1.0.6")}, deleted: true})
 	require.NoError(t, cnisock.WriteRecord(a.recordDir, "c-rec", cnisock.Record{Namespace: "web", Name: "recorded", UID: "u-rec", IPs: []string{"10.1.0.2"}}))
@@ -130,7 +134,7 @@ func TestSyncRecords(t *testing.T) {
 	// address is wired, and not reported.
 	wired := maps.Clone(tagged)
 	wired[netip.MustParseAddr("10.1.0.5")] = datapath.PodDev{}
-	a.tagged.Store(&wired)
+	a.tags.Store(&tagView{tagged: wired})
 	require.NoError(t, cnisock.WriteRecord(a.recordDir, "c-stale2", cnisock.Record{Namespace: "web", Name: "stale", UID: "u-stale", IPs: []string{"10.1.0.5"}}))
 	a.syncRecords(s, pn)
 	assert.Empty(t, reported())

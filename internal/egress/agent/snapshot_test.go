@@ -46,7 +46,9 @@ func TestSnapshotOf(t *testing.T) {
 	}
 	host := pod("voice", "host", appA)
 	host.Spec.HostNetwork = true
-	in := pnIn("Active", []*corev1.Pod{pod("web", "w", appA), pod("voice", "b", nil), pod("voice", "a", appA), host},
+	static := pod("web", "s", nil)
+	static.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "h-s"}
+	in := pnIn("Active", []*corev1.Pod{pod("web", "w", appA), pod("voice", "b", nil), pod("voice", "a", appA), host, static},
 		closed, openToo, open)
 	pn := planPodNode(in, nil)
 	assert.False(t, pn.pods["voice/a"].hold, "its slice is Active")
@@ -56,8 +58,9 @@ func TestSnapshotOf(t *testing.T) {
 		Pods: []cnisock.SnapshotPod{
 			{Namespace: "voice", Name: "a", UID: "u-a", FailClosed: true},
 			{Namespace: "voice", Name: "b", UID: "u-b"},
+			{Namespace: "web", Name: "s", UID: "h-s"},
 			{Namespace: "web", Name: "w", UID: "u-w"},
-		}}, s, "host-network pods never reach the plugin")
+		}}, s, "host-network pods never reach the plugin; a static pod's UID is its sandboxes' (the manifest hash)")
 
 	s = snapshotOf(pn, in.pods, purelbv2.LBNodeAgentEgressSpec{SnapshotMaxAge: &metav1.Duration{Duration: time.Minute}})
 	assert.Equal(t, int64(60), s.MaxAgeSeconds)

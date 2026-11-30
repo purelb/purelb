@@ -198,7 +198,7 @@ Flag | Description
 `--strict` | Fail on warnings (for CI/CD)
 `--live` | Also check each node's egress settings: kernel config, bpffs, forwarding, `arp_announce`, chain order. Runs `lbnodeagent diag` through `kubectl exec`
 
-Checks: overlapping pools, unreachable subnets, missing BGP configuration for remote pools, LBNodeAgent consistency, and for the address guard: an installed LBNodeAgent CRD that would silently drop `addressGuard`, nodes whose kernel is too old to run it, an lbnodeagent container without the `BPF` capability, and excluded interfaces.
+Checks: overlapping pools, unreachable subnets, missing BGP configuration for remote pools, LBNodeAgent consistency, a Calico node address that is a PureLB address (pool, Service or egress address; see [Calico node addresses](../../installation/prerequisites/#calico-node-addresses)), and for the address guard: an installed LBNodeAgent CRD that would silently drop `addressGuard`, nodes whose kernel is too old to run it, an lbnodeagent container without the `BPF` capability, and excluded interfaces.
 
 The capability and CRD checks read the lbnodeagent DaemonSet and the LBNodeAgent CRD. The sample ClusterRole in `cmd/kubectl-purelb/rbac-sample.yaml` grants that read access; without it these checks report "unable to check" instead of failing.
 

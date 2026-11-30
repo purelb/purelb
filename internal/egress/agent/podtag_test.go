@@ -19,16 +19,19 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/go-kit/log"
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -209,6 +212,26 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 	intact, err := datapath.TableIntact(a.dp.nft, *a.dp.table)
 	require.NoError(t, err)
 	assert.True(t, intact)
+	// Classifying by mark, the pods' addresses aren't in the table: a new
+	// selected pod leaves it as written; classifying by source address,
+	// the pod's address is in it, so it is rewritten.
+	// Each plan gets maps of its own, as the queue goroutine's do: the
+	// written table shares them with the plan it came from.
+	stage.SourceIP = false
+	apply(t, a, w)
+	byMark := a.dp.table
+	assert.Nil(t, byMark.Pods.Pods)
+	newPod := netip.MustParseAddr("10.244.1.6")
+	before := stage.Pods
+	stage.Pods = maps.Clone(before)
+	stage.Pods[newPod] = 3
+	apply(t, a, w)
+	assert.Same(t, byMark, a.dp.table, "a new pod doesn't rewrite a mark node's table")
+	stage.SourceIP = true
+	apply(t, a, w)
+	assert.Equal(t, uint8(3), a.dp.table.Pods.Pods[newPod], "a source-address node's table holds the pod")
+	stage.Pods = before
+	apply(t, a, w)
 	tag := progID(t, a.dp.objs.PlPodTag)
 	assert.Equal(t, []ebpf.ProgramID{tag}, chain(t, veth, ebpf.AttachTCXIngress))
 	assert.True(t, pinned())
@@ -251,6 +274,43 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 	assert.Equal(t, id, again, "the same link")
 	assert.Equal(t, []ebpf.ProgramID{progID(t, b.dp.objs.PlPodTag)}, chain(t, veth, ebpf.AttachTCXIngress),
 		"now running this agent's program")
+
+	// Something goes ahead of pl_pod_tag (a CNI setting the pod up; our
+	// pl_steer stands in): overtaken at the first check due (headCheckAt,
+	// 2 s after attaching), not before; once every check is done, only at
+	// a full pass (the reconcile), since each check is a query the kernel
+	// serializes (user decisions 2026-11-21, 2026-11-23).
+	tag, steer := progID(t, b.dp.objs.PlPodTag), progID(t, b.dp.objs.PlSteer)
+	ahead := func() link.Link {
+		l, err := link.AttachTCX(link.TCXOptions{Program: b.dp.objs.PlSteer, Interface: veth,
+			Attach: ebpf.AttachTCXIngress, Anchor: link.Head()})
+		require.NoError(t, err)
+		return l
+	}
+	at := func(d time.Duration) {
+		base := b.dp.linkAt["pl_pod_tag-vpod0"]
+		b.now = func() time.Time { return base.Add(d) }
+	}
+	at(time.Second)
+	first := ahead()
+	apply(t, b, w)
+	assert.Equal(t, []ebpf.ProgramID{steer, tag}, chain(t, veth, ebpf.AttachTCXIngress), "no check due yet")
+	at(3 * time.Second)
+	apply(t, b, w)
+	assert.Equal(t, []ebpf.ProgramID{tag, steer}, chain(t, veth, ebpf.AttachTCXIngress), "the 2 s check: overtaken")
+	require.NoError(t, first.Close())
+	at(2 * time.Minute) // a new link's (the one attached again): every check due, run once
+	apply(t, b, w)
+	assert.Equal(t, len(headCheckAt), b.dp.linkChecks["pl_pod_tag-vpod0"], "every check done")
+	second := ahead()
+	defer second.Close()
+	apply(t, b, w)
+	assert.Equal(t, []ebpf.ProgramID{steer, tag}, chain(t, veth, ebpf.AttachTCXIngress), "no check left: the full pass's")
+	b.rescanDevs.Store(true)
+	apply(t, b, w)
+	assert.Equal(t, []ebpf.ProgramID{tag, steer}, chain(t, veth, ebpf.AttachTCXIngress), "the full pass overtakes it")
+	require.NoError(t, second.Close())
+	b.now = time.Now
 
 	// A protocol without ports from the pod to the slice's destinations is
 	// dropped and reported (D4): ProtocolUnsupported on the address.
@@ -356,6 +416,26 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 	assert.Equal(t, tx, txPackets(), "dropped: the probe never leaves the node")
 	b.stage.Store(nil)
 
+	// The probe as the running pod's (user decision 2026-11-21): the
+	// agent's frames arrive on the pod's veth as the pod's own datagrams,
+	// pl_pod_tag tags them, and they reach classify and are forwarded in
+	// both families: the same stage, judged by its own datagrams.
+	dev := b.dp.tagDevs[pod4]
+	require.Equal(t, veth, dev.Ifindex)
+	require.NotEqual(t, [6]byte{}, dev.MAC, "the pod's MAC, from its namespace")
+	tk = &probeTicket{container: "agent:voice/a", pod: "voice/a", at: time.Now(), base: counts, done: make(chan struct{})}
+	b.prober.Store(tk)
+	b.runInjected(tk, "voice/a", dev, []netip.Addr{pod4, pod6})
+	require.NotNil(t, tk.result.Load())
+	assert.Equal(t, cnisock.StageMark, tk.result.Load().stage)
+	both := uint64(1 + cnisock.ProbeDatagrams) // the plugin's one, and the agent's
+	counts, err = datapath.ProbeCounts(b.dp.nft)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]datapath.ProbeCount{"4": {Seen: both, Tagged: both, Forwarded: both},
+		"6": {Seen: both, Tagged: both, Forwarded: both}}, counts)
+	assert.Equal(t, tx, txPackets(), "dropped as the pod's: the probe never leaves the node")
+	b.stage.Store(nil)
+
 	faults := b.faultList(health(b.dp, w, nil))
 	assert.Contains(t, faults, purelbv2.EgressAddressFault{Address: "192.0.2.1", Reason: "ProtocolUnsupported",
 		Message: b.dp.podFaults[eg].Message})
@@ -406,7 +486,16 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 	ctFlow(t, "10.244.1.5", 2000, 4)
 	ctFlow(t, "10.0.0.99", 2001, 4)
 	moves, moved := testutil.ToFloat64(markMoves), testutil.ToFloat64(ctDeleted.WithLabelValues("markMoved"))
-	clock = clock.Add(markReread)
+	// The rules are read again by watchMarks (each markReread), not by
+	// the apply, which uses the last read: until then the byte stays.
+	reread := func() bool {
+		t.Helper()
+		changed, err := b.refreshMarks(b.dp.nft)
+		require.NoError(t, err)
+		return changed
+	}
+	assert.Equal(t, "0x000000ff", apply(t, b, w).MarkField, "not read yet")
+	assert.True(t, reread(), "the rule changed the uses: watchMarks kicks")
 	capa := apply(t, b, w)
 	assert.Equal(t, "0x00ff0000", capa.MarkField)
 	assert.Equal(t, []string{"80 0x800000 7800", "90 0x40000 7700", "90 0x60000 7700",
@@ -428,21 +517,21 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 		return apimeta.FindStatusCondition(b.nodeConditions(c, health(b.dp, w, nil), nil), condDatapathCompatible)
 	}
 	w.spec.MarkField = "0x000000ff"
-	clock = clock.Add(markReread)
+	reread()
 	capa = apply(t, b, w)
 	assert.Equal(t, "0x000000ff", capa.MarkField)
 	assert.Equal(t, "markField 0x000000ff is used by other rules: ip cni post (sets mark 0x1)", b.dp.markConflict)
 	assert.Equal(t, 1.0, testutil.ToFloat64(markConflict))
 	assert.Equal(t, "MarkConflict", compat(capa).Reason)
 	dropForeign(t, cni)
-	clock = clock.Add(markReread)
+	reread()
 	capa = apply(t, b, w)
 	assert.Empty(t, b.dp.markConflict)
 	assert.Equal(t, 0.0, testutil.ToFloat64(markConflict))
 	assert.Equal(t, metav1.ConditionTrue, compat(capa).Status)
 	// Unset again: the byte in use stays while it is free.
 	w.spec.MarkField = ""
-	clock = clock.Add(markReread)
+	reread()
 	assert.Equal(t, "0x000000ff", apply(t, b, w).MarkField)
 
 	// Shutting down (D7): slot 4's routed address, held here too, goes
@@ -593,6 +682,55 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 	assert.NotContains(t, c.dp.links, "pl_pod_tag-vpod0")
 	assert.Empty(t, c.dp.tagged)
 	assert.False(t, pinned())
+
+	// A pod's device read before it had the pod's address (it had only its
+	// IPv6 one, and the pod is planned with its IPv4 one): read again at the
+	// next apply, without waiting for a full pass (user decision 2026-11-21).
+	late4 := netip.MustParseAddr("10.244.1.20")
+	_, lateNS := podNetnsAt(t, "vpod9", "fd04:0:0:1::20/64")
+	w.pods = []dpPod{{name: "voice/late", v4: late4, podSet: 3}}
+	apply(t, c, w)
+	require.NotContains(t, c.dp.tagged, late4, "no device has it yet")
+	lh, err := netlink.NewHandleAt(lateNS, unix.NETLINK_ROUTE)
+	require.NoError(t, err)
+	defer lh.Close()
+	leth, err := lh.LinkByName("eth0")
+	require.NoError(t, err)
+	a4, err := netlink.ParseAddr("10.244.1.20/24")
+	require.NoError(t, err)
+	require.NoError(t, lh.AddrAdd(leth, a4))
+	apply(t, c, w)
+	assert.Contains(t, c.dp.tagged, late4, "found at the next apply")
+
+	// Named by its ADD (user decision 2026-11-22): a new pod's device is
+	// read for it alone; a new device no ADD named waits for a search,
+	// which no planned pod needs here.
+	named4 := netip.MustParseAddr("10.244.1.21")
+	namedDev, _ := podNetnsAt(t, "vpod10", "10.244.1.21/24")
+	_, _ = podNetnsAt(t, "vpod11", "10.244.1.22/24") // a pod not planned yet
+	w.pods = append(w.pods, dpPod{name: "voice/named", v4: named4, podSet: 3, dev: namedDev})
+	logs.Reset()
+	apply(t, c, w)
+	assert.Equal(t, namedDev, c.dp.tagDevs[named4].Ifindex, "found by the device its ADD named")
+	assert.Contains(t, logs.String(), `"msg":"pod devices read","named":1,"node":"node-a","op":"egressPods","read":1,"search":false`)
+
+	// An ADD that arrives once the pod is tagged (its device already read
+	// with its address, as when a full apply ran as the ADD came): the tag
+	// can't answer it (tagView.ready), so it counts as waiting untagged,
+	// and the next full apply reads the device again for it, rather than
+	// leaving it to the reconcile.
+	wt := &waiter{namespace: "voice", name: "named", ips: []netip.Addr{named4}, hint: namedDev, seq: c.readSeq.Load()}
+	c.waiters.Store("c-named", wt)
+	assert.True(t, c.untaggedWaiter(), "tagged from a read older than the ADD")
+	logs.Reset()
+	apply(t, c, w)
+	assert.Greater(t, c.dp.tagSeq[named4], wt.seq, "read again for the ADD")
+	assert.Contains(t, logs.String(), `"msg":"pod devices read","named":1,"node":"node-a","op":"egressPods","read":1,"search":false`)
+	assert.False(t, c.untaggedWaiter())
+	c.waiters.Delete("c-named")
+	logs.Reset()
+	apply(t, c, w)
+	assert.Contains(t, logs.String(), `"read":0`, "not read again with no ADD waiting")
 	closeAgent(c)
 }
 
@@ -870,4 +1008,334 @@ func noMACs(m map[netip.Addr]datapath.PodDev) map[netip.Addr]datapath.PodDev {
 		out[k] = noMAC(v)
 	}
 	return out
+}
+
+// The pod pass (fast-path design rev 3) tags a new pod whose ADD named its
+// device without a full apply: the pods' by-source elements first, then the
+// pod's entry and program, then its tag, read after its ADD arrived. The
+// table isn't rewritten, and the next full apply finds it as it would have
+// written it. A device without the pod's address is left to a full apply's
+// search; a failed element write tags nothing. Mark and source-address
+// classification; netkit sets PodBySrc before its pod counts.
+func TestNetnsPodPass(t *testing.T) {
+	dir := sandbox(t)
+	eth0, err := netlink.LinkByName("eth0")
+	require.NoError(t, err)
+	require.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: eth0.Attrs().Index, Gw: net.ParseIP("10.0.0.254")}))
+	vA := podNetns(t, "vpod0", "10.244.1.5/24", "fd04:0:0:1::5/64")
+	a4, a6 := netip.MustParseAddr("10.244.1.5"), netip.MustParseAddr("fd04:0:0:1::5")
+	eg := netip.MustParseAddr("192.0.2.1")
+	stage := func(sourceIP bool, pods map[netip.Addr]uint8) *datapath.PodStage {
+		s := &datapath.PodStage{SourceIP: sourceIP, PodSets: map[uint8][]string{3: {"p0"}},
+			Policies: map[string]datapath.Policy{"p0": {V4: &datapath.PolicyFamily{
+				Include: []datapath.Destination{{Prefixes: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}}}, Slot: 4, Address: eg}}},
+			Slots: map[uint8]datapath.Slot{4: {Addr: eg, First: 20480, Last: 24575}}}
+		if sourceIP {
+			s.Pods = pods
+		} else {
+			s.Backstop = pods
+		}
+		return s
+	}
+	a := newNetnsAgent(dir)
+	w := want(node("node-b", "10.0.0.2", "fd00::2"))
+	w.cluster = []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}
+	w.podsKnown, w.session = true, 1
+	w.steer = map[uint8]dpSteer{4: {addr: eg, holders: []string{"node-b"}, mtu: 1400}}
+	podA := dpPod{name: "voice/a", v4: a4, v6: a6, podSet: 3, failClosed: true, dev: vA}
+	w.pods, w.stage = []dpPod{podA}, stage(false, map[netip.Addr]uint8{a4: 3, a6: 3})
+	apply(t, a, w)
+	a.dp.applied = &w
+	require.Contains(t, a.dp.tagged, a4)
+	gen := a.dp.tableGen
+
+	pass := func(w dpWant) bool {
+		t.Helper()
+		kind, _ := decide(a.dp.applied, &w, 0, true)
+		require.Equal(t, runPod, kind, "only the pods changed")
+		pods, search, gone := a.podWork(a.dp, &w)
+		require.False(t, search)
+		var short bool
+		var err error
+		asAgent(t, func() { short, err = a.podPass(a.dp, w, pods, gone) })
+		require.NoError(t, err)
+		a.dp.applied = &w
+		return short
+	}
+
+	// A new FailClosed pod on a mark node: its backstop elements, entry,
+	// program and tag; no table write; a full apply after writes nothing.
+	vB := podNetns(t, "vpod1", "10.244.1.6/24", "fd04:0:0:1::6/64")
+	b4, b6 := netip.MustParseAddr("10.244.1.6"), netip.MustParseAddr("fd04:0:0:1::6")
+	w2 := w
+	podB := dpPod{name: "voice/b", v4: b4, v6: b6, podSet: 3, failClosed: true, dev: vB}
+	w2.pods, w2.stage = []dpPod{podA, podB}, stage(false, map[netip.Addr]uint8{a4: 3, a6: 3, b4: 3, b6: 3})
+	pods, _, _ := a.podWork(a.dp, &w2)
+	assert.Equal(t, []dpPod{podB}, pods, "only the new pod")
+	byPass := testutil.ToFloat64(podsTagged.WithLabelValues("pod"))
+	assert.False(t, pass(w2))
+	assert.Equal(t, byPass+1, testutil.ToFloat64(podsTagged.WithLabelValues("pod")), "counted")
+	held := datapath.PodDev{V4: b4, V6: b6, PodSet: 3}
+	assert.Equal(t, held, noMAC(a.dp.tagged[b4]))
+	assert.Equal(t, vB, a.dp.tagDevs[b6].Ifindex)
+	tv := a.tags.Load()
+	require.NotNil(t, tv)
+	assert.Contains(t, tv.tagged, b4, "published")
+	devs, err := a.dp.objs.RecoverPodDevs()
+	require.NoError(t, err)
+	assert.Equal(t, held, noMAC(devs[vB]))
+	assert.Equal(t, []ebpf.ProgramID{progID(t, a.dp.objs.PlPodTag)}, chain(t, vB, ebpf.AttachTCXIngress))
+	assert.Equal(t, []string{a4.String(), b4.String()}, setElems(t, "backstop4"))
+	assert.Equal(t, []string{a6.String(), b6.String()}, setElems(t, "backstopped6"))
+	assert.Equal(t, gen, a.dp.tableGen, "elements, not a table write")
+	intact, err := datapath.TableIntact(a.dp.nft, *a.dp.table)
+	require.NoError(t, err)
+	assert.True(t, intact, "the table as recorded")
+	repairs := testutil.ToFloat64(podRepairs.WithLabelValues("entry"))
+	a.dp.repairing = true
+	apply(t, a, w2)
+	assert.Equal(t, gen, a.dp.tableGen, "the full apply finds the table as it would have written it")
+	assert.Equal(t, repairs, testutil.ToFloat64(podRepairs.WithLabelValues("entry")), "and nothing to repair")
+	// Another deleted the pass's entry: the full apply repairs it, counted.
+	require.NoError(t, a.dp.objs.DeletePodDev(vB))
+	apply(t, a, w2)
+	assert.Equal(t, repairs+1, testutil.ToFloat64(podRepairs.WithLabelValues("entry")), "a repair")
+	assert.Equal(t, []string{"vpod1"}, a.dp.repairs)
+	// A full apply whose plan changes the pass's pod (held now) writes the
+	// entry anew; that is the plan, not a repair.
+	a.dp.repairs = nil
+	wh := w2
+	heldB := podB
+	heldB.hold = true
+	wh.pods = []dpPod{podA, heldB}
+	apply(t, a, wh)
+	devs, err = a.dp.objs.RecoverPodDevs()
+	require.NoError(t, err)
+	assert.True(t, devs[vB].Hold, "the plan's entry written")
+	assert.Equal(t, repairs+1, testutil.ToFloat64(podRepairs.WithLabelValues("entry")), "a planned change isn't a repair")
+	assert.Empty(t, a.dp.repairs)
+	apply(t, a, w2)
+	assert.Equal(t, repairs+1, testutil.ToFloat64(podRepairs.WithLabelValues("entry")), "nor is its change back")
+	assert.Empty(t, a.dp.repairs)
+	// A source-address entry left pointing at a device no pod has: swept.
+	stray := netip.MustParseAddr("10.244.1.99")
+	require.NoError(t, a.dp.objs.SetPodDev(9999, datapath.PodDev{V4: stray}))
+	require.NoError(t, a.dp.objs.PodDevs.Delete(uint32(9999)))
+	srcRepairs := testutil.ToFloat64(podRepairs.WithLabelValues("pod_src"))
+	apply(t, a, w2)
+	assert.Equal(t, srcRepairs+1, testutil.ToFloat64(podRepairs.WithLabelValues("pod_src")), "the stray entry swept")
+	n, err := a.dp.objs.SweepPodSrc(map[netip.Addr]int{a4: vA, a6: vA, b4: vB, b6: vB})
+	require.NoError(t, err)
+	assert.Zero(t, n, "only the pods' entries left")
+	a.dp.repairing, a.dp.repairs = false, nil
+
+	// An ADD that arrived after the tag's read: answered only from a read
+	// begun after it, so the pod is read again.
+	wt := &waiter{namespace: "voice", name: "b", ips: []netip.Addr{b4, b6}, hint: vB, seq: a.readSeq.Load()}
+	assert.False(t, a.tags.Load().ready(b4, 3, false, wt), "tagged before the ADD arrived")
+	a.waiters.Store("c-b", wt)
+	pods, _, _ = a.podWork(a.dp, &w2)
+	assert.Equal(t, []dpPod{podB}, pods, "read again for the ADD")
+	assert.False(t, pass(w2))
+	assert.True(t, a.tags.Load().ready(b4, 3, false, wt))
+	assert.True(t, a.tags.Load().ready(b6, 3, false, wt))
+	a.waiters.Delete("c-b")
+
+	// A device the ADD named that doesn't hold the pod's address: noted,
+	// left to a full apply's search.
+	c4 := netip.MustParseAddr("10.244.1.7")
+	w3 := w2
+	podC := dpPod{name: "voice/c", v4: c4, podSet: 3, dev: vA}
+	w3.pods, w3.stage = []dpPod{podA, podB, podC}, stage(false, map[netip.Addr]uint8{a4: 3, a6: 3, b4: 3, b6: 3, c4: 3})
+	pods, search, _ := a.podWork(a.dp, &w3)
+	require.Equal(t, []dpPod{podC}, pods)
+	require.False(t, search)
+	var short bool
+	fallbacks := testutil.ToFloat64(passFallbacks.WithLabelValues("device"))
+	asAgent(t, func() { short, err = a.podPass(a.dp, w3, pods, false) })
+	require.NoError(t, err)
+	assert.True(t, short, "a full apply follows")
+	assert.Equal(t, fallbacks+1, testutil.ToFloat64(passFallbacks.WithLabelValues("device")))
+	assert.True(t, a.dp.disproved[vA])
+	assert.NotContains(t, a.dp.tagged, c4)
+	_, search, _ = a.podWork(a.dp, &w3)
+	assert.True(t, search, "only a search finds it now")
+	assert.Contains(t, a.dp.tagged, a4, "the device's own pod keeps its tag")
+
+	// The elements can't be written (one the agent wrote was deleted by
+	// another, so the transaction's deletion of it fails, and with it the
+	// whole transaction): nothing is tagged, and the full apply reads the
+	// table back and rewrites it.
+	apply(t, a, w2)
+	a.dp.applied = &w2
+	vD := podNetns(t, "vpod2", "10.244.1.8/24")
+	d4 := netip.MustParseAddr("10.244.1.8")
+	podD := dpPod{name: "voice/d", v4: d4, podSet: 3, failClosed: true, dev: vD}
+	w4 := w2
+	w4.pods, w4.stage = []dpPod{podA, podD}, stage(false, map[netip.Addr]uint8{a4: 3, a6: 3, d4: 3})
+	c, err := nftables.New()
+	require.NoError(t, err)
+	bs, err := c.GetSetByName(&nftables.Table{Family: nftables.TableFamilyINet, Name: datapath.NftTable}, "backstop4")
+	require.NoError(t, err)
+	require.NoError(t, c.SetDeleteElements(bs, []nftables.SetElement{{Key: b4.AsSlice()}}))
+	require.NoError(t, c.Flush())
+	pods, _, gone := a.podWork(a.dp, &w4)
+	require.Equal(t, []dpPod{podD}, pods)
+	assert.True(t, gone, "pod b went")
+	asAgent(t, func() { short, err = a.podPass(a.dp, w4, pods, gone) })
+	assert.Error(t, err)
+	assert.NotContains(t, a.dp.tagged, d4, "never tagged before its classification is written")
+	assert.Contains(t, setElems(t, "backstopped6"), b6.String(), "the transaction undone whole")
+	assert.True(t, a.checkTable.Load(), "the full apply reads the table back")
+	apply(t, a, w4)
+	a.dp.applied = &w4
+	require.Contains(t, a.dp.tagged, d4)
+	assert.Equal(t, []string{a4.String(), d4.String()}, setElems(t, "backstop4"))
+
+	// Classifying by source address: the pod's elements in pods4/6.
+	w5 := w4
+	w5.stage = stage(true, map[netip.Addr]uint8{a4: 3, a6: 3, d4: 3})
+	apply(t, a, w5)
+	a.dp.applied = &w5
+	gen = a.dp.tableGen
+	vE := podNetns(t, "vpod3", "10.244.1.9/24", "fd04:0:0:1::9/64")
+	e4, e6 := netip.MustParseAddr("10.244.1.9"), netip.MustParseAddr("fd04:0:0:1::9")
+	w6 := w5
+	w6.pods = append(slices.Clone(w5.pods), dpPod{name: "voice/e", v4: e4, v6: e6, podSet: 3, dev: vE})
+	w6.stage = stage(true, map[netip.Addr]uint8{a4: 3, a6: 3, d4: 3, e4: 3, e6: 3})
+	assert.False(t, pass(w6))
+	assert.Contains(t, setElems(t, "pods4"), e4.String())
+	assert.Contains(t, setElems(t, "pods6"), e6.String())
+	assert.Equal(t, gen, a.dp.tableGen)
+	apply(t, a, w6)
+	assert.Equal(t, gen, a.dp.tableGen, "nothing for the full apply to write")
+	a.dp.applied = &w6
+
+	// A pod gone (deleted, its device still there for now): its entry,
+	// tag and elements go in the pod pass, its flows at the next sync; its
+	// program stays until its device goes.
+	w6g := w6
+	w6g.pods = slices.DeleteFunc(slices.Clone(w6.pods), func(p dpPod) bool { return p.v4 == e4 })
+	w6g.stage = stage(true, map[netip.Addr]uint8{a4: 3, a6: 3, d4: 3})
+	pods, _, gone = a.podWork(a.dp, &w6g)
+	assert.Empty(t, pods)
+	assert.True(t, gone)
+	asAgent(t, func() { a.runPodPass(w6g, pods, gone, 0) })
+	assert.NotContains(t, a.dp.tagged, e4)
+	assert.NotContains(t, a.tags.Load().tagged, e6, "published")
+	devs, err = a.dp.objs.RecoverPodDevs()
+	require.NoError(t, err)
+	assert.NotContains(t, devs, vE)
+	assert.NotContains(t, setElems(t, "pods4"), e4.String())
+	assert.Contains(t, a.dp.links, "pl_pod_tag-vpod3", "kept until its device goes")
+	assert.False(t, a.dp.flowsOwed, "the flows synced")
+	assert.Equal(t, gen, a.dp.tableGen)
+	w6 = w6g
+	a.dp.applied = &w6
+
+	// A pod's device deleted (the link watch's event): on the next idle
+	// run its link is closed and unpinned and its entry and tag go.
+	require.Contains(t, a.dp.tagged, d4)
+	require.NoError(t, netlink.LinkDel(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: vD}}))
+	a.podDevEvent(netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_DELLINK},
+		Link: &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: vD, Name: "vpod2"}}})
+	asAgent(t, a.runIdle)
+	assert.NotContains(t, a.dp.links, "pl_pod_tag-vpod2")
+	_, err = os.Stat(filepath.Join(dir, "pl_pod_tag-vpod2"))
+	assert.True(t, os.IsNotExist(err), "unpinned")
+	assert.NotContains(t, a.dp.tagged, d4)
+	assert.NotContains(t, a.tags.Load().tagged, d4, "published")
+	devs, err = a.dp.objs.RecoverPodDevs()
+	require.NoError(t, err)
+	assert.NotContains(t, devs, vD)
+	// Its CNI DEL takes it out of the plan.
+	wd := w6
+	wd.pods = []dpPod{podA}
+	wd.stage = stage(true, map[netip.Addr]uint8{a4: 3, a6: 3})
+	assert.False(t, pass(wd))
+	assert.NotContains(t, setElems(t, "pods4"), d4.String())
+	w6 = wd
+
+	// A pod pass's link is checked when due: overtaken at the idle run the
+	// timer pokes for.
+	require.NotNil(t, a.dp.checkTimer, "the next check timed")
+	tag, steer := progID(t, a.dp.objs.PlPodTag), progID(t, a.dp.objs.PlSteer)
+	ahead, err := link.AttachTCX(link.TCXOptions{Program: a.dp.objs.PlSteer, Interface: vA,
+		Attach: ebpf.AttachTCXIngress, Anchor: link.Head()})
+	require.NoError(t, err)
+	defer ahead.Close()
+	base := a.dp.linkAt["pl_pod_tag-vpod0"]
+	a.now = func() time.Time { return base.Add(time.Second) }
+	asAgent(t, a.runIdle)
+	assert.Equal(t, []ebpf.ProgramID{steer, tag}, chain(t, vA, ebpf.AttachTCXIngress), "not due yet")
+	a.now = func() time.Time { return base.Add(3 * time.Second) }
+	asAgent(t, a.runIdle)
+	assert.Equal(t, []ebpf.ProgramID{tag, steer}, chain(t, vA, ebpf.AttachTCXIngress), "the 2 s check")
+	a.now = time.Now
+
+	// netkit: the node's first netkit pod sets PodBySrc before it counts.
+	here, err := netns.Get()
+	require.NoError(t, err)
+	nkNS, err := netns.New()
+	require.NoError(t, err)
+	require.NoError(t, netns.Set(here))
+	_ = here.Close()
+	t.Cleanup(func() { _ = nkNS.Close() })
+	nk := &netlink.Netkit{LinkAttrs: netlink.LinkAttrs{Name: "nk0"}, Mode: netlink.NETKIT_MODE_L3,
+		Policy: netlink.NETKIT_POLICY_FORWARD, PeerPolicy: netlink.NETKIT_POLICY_FORWARD}
+	peer := netlink.NewLinkAttrs()
+	peer.Name = "eth0"
+	peer.Namespace = netlink.NsFd(int(nkNS))
+	nk.SetPeerAttrs(&peer)
+	if err := netlink.LinkAdd(nk); err != nil {
+		t.Logf("no netkit on this kernel (it needs 6.7): %v", err)
+		closeAgent(a)
+		return
+	}
+	nh, err := netlink.NewHandleAt(nkNS, unix.NETLINK_ROUTE)
+	require.NoError(t, err)
+	defer nh.Close()
+	pe, err := nh.LinkByName("eth0")
+	require.NoError(t, err)
+	n4 := netip.MustParseAddr("10.244.1.30")
+	na, err := netlink.ParseAddr("10.244.1.30/24")
+	require.NoError(t, err)
+	require.NoError(t, nh.AddrAdd(pe, na))
+	require.NoError(t, nh.LinkSetUp(pe))
+	host, err := netlink.LinkByName("nk0")
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(host))
+	require.False(t, a.dp.podBySrc)
+	w7 := w6
+	w7.pods = append(slices.Clone(w6.pods), dpPod{name: "voice/nk", v4: n4, podSet: 3, dev: host.Attrs().Index})
+	w7.stage = stage(true, map[netip.Addr]uint8{a4: 3, a6: 3, n4: 3})
+	assert.False(t, pass(w7))
+	assert.Contains(t, a.dp.tagged, n4)
+	assert.True(t, a.dp.podBySrc)
+	bySrc, err := a.dp.objs.PodBySrc()
+	require.NoError(t, err)
+	assert.True(t, bySrc, "written to the kernel before the pod counts")
+
+	// A restart: the first apply, before the pods are planned, keeps the
+	// earlier agent's PodBySrc, or the netkit pod's packets reach the NIC
+	// with no ingress device and leave untranslated until the pods are
+	// planned (found on a netkit cluster: a rolling update's flows reset by
+	// the server). Once planned, the pods decide again.
+	closeAgent(a)
+	b := newNetnsAgent(dir)
+	early := w7
+	early.pods, early.podsKnown, early.stage = nil, false, nil
+	apply(t, b, early)
+	bySrc, err = b.dp.objs.PodBySrc()
+	require.NoError(t, err)
+	assert.True(t, bySrc, "the earlier agent's, kept until the pods are planned")
+	apply(t, b, w7)
+	bySrc, err = b.dp.objs.PodBySrc()
+	require.NoError(t, err)
+	assert.True(t, bySrc, "planned, with the netkit pod")
+	apply(t, b, w6)
+	bySrc, err = b.dp.objs.PodBySrc()
+	require.NoError(t, err)
+	assert.False(t, bySrc, "planned, with no netkit pod")
+	closeAgent(b)
 }

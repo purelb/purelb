@@ -46,6 +46,10 @@ type podNodeInformers struct {
 	synced []cache.InformerSynced
 }
 
+// slimPod is the pod informer's transform. It keeps the static pods'
+// config.mirror annotation, which sandboxUID matches CNI requests by.
+var slimPod = k8s.SlimPod(purelbv2.EgressOptOutAnnotation, corev1.MirrorPodAnnotationKey)
+
 // podNodeInformers sets up the pod-node stage's informers on s: this
 // node's pods only (field selector, §11.3), and the policies, namespaces
 // and Services its pods are selected by. Any change recomputes the
@@ -62,7 +66,7 @@ func (a *Agent) podNodeInformers(s *session, kf kubeinformers.SharedInformerFact
 			o.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", a.node).String()
 		}))
 	pods := pf.Core().V1().Pods().Informer()
-	if err := pods.SetTransform(k8s.SlimPod(purelbv2.EgressOptOutAnnotation)); err != nil {
+	if err := pods.SetTransform(slimPod); err != nil {
 		return podNodeInformers{}, err
 	}
 	nss := kf.Core().V1().Namespaces().Informer()
@@ -154,6 +158,7 @@ func (a *Agent) syncPods() {
 	}
 	a.settled()
 	in := a.podNodeInput(s)
+	a.trackStarting(s, in.pods)
 	prev := a.podnode
 	if prev == nil {
 		// The session's first plan: keep the pod-set ids an earlier
@@ -212,7 +217,25 @@ func (a *Agent) podNodeInput(s *session) pnInput {
 			in.pods = append(in.pods, pod)
 		}
 	}
-	in.ips, in.ended = a.sandboxInput(in.pods)
+	in.ips, in.ended, in.devs = a.sandboxInput(in.pods)
+	in.unstaged, in.netkit, in.probing = a.stage.Load() == nil, map[netip.Addr]bool{}, map[string]bool{}
+	if tv := a.tags.Load(); tv != nil {
+		for ip, dev := range tv.devs {
+			in.netkit[ip] = dev.Kind == "netkit"
+		}
+	}
+	a.waiters.Range(func(_, v any) bool {
+		w := v.(*waiter)
+		in.probing[w.namespace+"/"+w.name] = true
+		return true
+	})
+	if t := a.prober.Load(); t != nil {
+		in.probing[t.pod] = true
+		if v, ok := a.sandboxes.Load(t.container); ok {
+			sb := v.(*cniSandbox)
+			in.probing[sb.namespace+"/"+sb.name] = true
+		}
+	}
 	for _, o := range s.namespaces.List() {
 		ns := o.(*corev1.Namespace)
 		in.namespaces[ns.Name] = ns
@@ -273,8 +296,11 @@ func (a *Agent) pnPolicy(s *session, ref egress.PolicyRef, group string, sg *pur
 	var pods labels.Selector
 	switch {
 	case e.Spec.ServiceRef != nil:
+		// As the allocator: a Service that is gone, isn't a LoadBalancer
+		// or has no selector selects no pod (§5.8).
 		obj, ok, _ := s.services.GetByKey(e.Namespace + "/" + e.Spec.ServiceRef.Name)
-		if !ok || len(obj.(*corev1.Service).Spec.Selector) == 0 {
+		if !ok || obj.(*corev1.Service).Spec.Type != corev1.ServiceTypeLoadBalancer ||
+			len(obj.(*corev1.Service).Spec.Selector) == 0 {
 			return nil
 		}
 		pods = labels.SelectorFromSet(obj.(*corev1.Service).Spec.Selector)
@@ -300,7 +326,7 @@ func slimNamespace(obj interface{}) (interface{}, error) {
 	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns.Name, Labels: ns.Labels, ResourceVersion: ns.ResourceVersion}}, nil
 }
 
-// slimService is a Service informer transform keeping its name and
+// slimService is a Service informer transform keeping its name, type and
 // selector.
 func slimService(obj interface{}) (interface{}, error) {
 	svc, ok := obj.(*corev1.Service)
@@ -308,5 +334,5 @@ func slimService(obj interface{}) (interface{}, error) {
 		return obj, nil
 	}
 	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: svc.Name, Namespace: svc.Namespace, ResourceVersion: svc.ResourceVersion},
-		Spec: corev1.ServiceSpec{Selector: svc.Spec.Selector}}, nil
+		Spec: corev1.ServiceSpec{Type: svc.Spec.Type, Selector: svc.Spec.Selector}}, nil
 }

@@ -159,14 +159,14 @@ func blast(c *net.UDPConn, d time.Duration) error {
 // the server (out) or toward the pod (not out), dropped at the receiver's link
 // by a program that counts nothing, so that the path between is what the CPU is
 // spent on. CPU nanoseconds and Mpps per run.
-func udpLoad(t *testing.T, s *stageTopo, out bool) (mpps, nsPkt []float64) {
-	ua := net.UDPAddrFromAddrPort(netip.AddrPortFrom(s.server, 9100))
+func udpLoad(t *testing.T, pod, srv *host, server netip.Addr, counts func() map[string][2]uint64, out bool) (mpps, nsPkt []float64) {
+	ua := net.UDPAddrFromAddrPort(netip.AddrPortFrom(server, 9100))
 	var sc, c *net.UDPConn
-	require.NoError(t, s.srv.in(func() (err error) {
+	require.NoError(t, srv.in(func() (err error) {
 		sc, err = net.ListenUDP("udp", ua)
 		return err
 	}))
-	require.NoError(t, s.pod.in(func() (err error) {
+	require.NoError(t, pod.in(func() (err error) {
 		c, err = net.DialUDP("udp", nil, ua)
 		return err
 	}))
@@ -176,24 +176,24 @@ func udpLoad(t *testing.T, s *stageTopo, out bool) (mpps, nsPkt []float64) {
 	b := make([]byte, 64)
 	require.NoError(t, sc.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, peer, err := sc.ReadFromUDP(b)
-	require.NoError(t, err, "the first packet didn't reach the server: %v", s.counts())
+	require.NoError(t, err, "the first packet didn't reach the server: %v", counts())
 	_, err = sc.WriteToUDP([]byte("ok"), peer)
 	require.NoError(t, err)
 	require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, err = c.Read(b)
-	require.NoError(t, err, "the answer didn't reach the pod: %v", s.counts())
+	require.NoError(t, err, "the answer didn't reach the pod: %v", counts())
 
-	sender, recv, dev := c, s.srv, "eth0"
+	sender, recv, dev := c, srv, "eth0"
 	if !out {
 		// The same five-tuple the flow has, sending. A reply's source port is
 		// the server's own, so nothing else can hold it.
 		require.NoError(t, sc.Close())
-		require.NoError(t, s.srv.in(func() (err error) {
+		require.NoError(t, srv.in(func() (err error) {
 			sender, err = net.DialUDP("udp", ua, peer)
 			return err
 		}))
 		defer sender.Close()
-		recv = s.pod
+		recv = pod
 	} else {
 		defer sc.Close()
 	}
@@ -212,7 +212,7 @@ func udpLoad(t *testing.T, s *stageTopo, out bool) (mpps, nsPkt []float64) {
 		require.NoError(t, err)
 		time.Sleep(100 * time.Millisecond)
 		n := rx() - rx0
-		require.NotZero(t, n, "nothing arrived: %v", s.counts())
+		require.NotZero(t, n, "nothing arrived: %v", counts())
 		if run >= 0 {
 			mpps = append(mpps, float64(n)/el.Seconds()/1e6)
 			nsPkt = append(nsPkt, cores(c0, c1)*el.Seconds()*1e9/float64(n))
@@ -249,12 +249,12 @@ func tcpServe(ln net.Listener) {
 }
 
 // tcpLoad is one transfer of 2 s, upload or download: Gbit/s and busy CPUs.
-func tcpLoad(t *testing.T, s *stageTopo, dir byte, hp string) (gbps, busy float64) {
+func tcpLoad(t *testing.T, pod *host, counts func() map[string][2]uint64, dir byte, hp string) (gbps, busy float64) {
 	var c net.Conn
-	require.NoError(t, s.pod.in(func() (err error) {
+	require.NoError(t, pod.in(func() (err error) {
 		c, err = net.DialTimeout("tcp", hp, 3*time.Second)
 		return err
-	}), "%v", s.counts())
+	}), "%v", counts())
 	defer c.Close()
 	_, err := c.Write([]byte{dir})
 	require.NoError(t, err)
@@ -287,8 +287,11 @@ func tcpLoad(t *testing.T, s *stageTopo, dir byte, hp string) (gbps, busy float6
 func TestPerfEBPFStageLoad(t *testing.T) {
 	perfOrSkip(t)
 	for _, v6 := range []bool{false, true} {
-		for _, mode := range []string{"plain", "stage"} {
-			name := map[bool]string{false: "IPv4", true: "IPv6"}[v6] + "/" + mode
+		fam := map[bool]string{false: "IPv4", true: "IPv6"}[v6]
+		var res [2]stream // plain, stage
+		var udpOut [2]float64
+		for i, mode := range []string{"plain", "stage"} {
+			name := fam + "/" + mode
 			t.Run(name, func(t *testing.T) {
 				s := newBareStageTopo(t, v6, 0, 0)
 				if mode == "stage" {
@@ -297,8 +300,11 @@ func TestPerfEBPFStageLoad(t *testing.T) {
 				for _, out := range []bool{true, false} {
 					dir := map[bool]string{true: "pod->server", false: "server->pod"}[out]
 					t.Run("udp "+dir, func(t *testing.T) {
-						mpps, ns := udpLoad(t, s, out)
+						mpps, ns := udpLoad(t, s.pod, s.srv, s.server, s.counts, out)
 						t.Logf("STAGEPERF %s | udp 64B %s | CPU ns/pkt %s | Mpps %s", name, dir, minMed(ns), maxMed(mpps))
+						if out {
+							udpOut[i] = median(ns)
+						}
 					})
 				}
 				hp := net.JoinHostPort(s.server.String(), "8000")
@@ -309,19 +315,26 @@ func TestPerfEBPFStageLoad(t *testing.T) {
 				}))
 				defer ln.Close()
 				go tcpServe(ln)
-				for _, d := range []byte{'U', 'D'} {
+				for j, d := range []byte{'U', 'D'} {
 					var g, cp []float64
 					for range perfRuns {
-						gb, busy := tcpLoad(t, s, d, hp)
+						gb, busy := tcpLoad(t, s.pod, s.counts, d, hp)
 						g, cp = append(g, gb), append(cp, busy/gb)
 					}
 					t.Logf("STAGEPERF %s | tcp %c | Gbit/s %s | CPUs per Gbit/s %s", name, d, maxMed(g), minMed(cp))
+					res[i][j] = dirResult{gbps: median(g), cpg: median(cp)}
 				}
 				if mode == "stage" {
 					t.Logf("STAGEPERF %s | counters %v", name, s.counts())
 				}
 			})
 		}
+		// The small-packet budget is absolute (spike 10, raised 2026-11-05);
+		// stage-perf.sh gate scales it by the guard measured in the same VM.
+		if udpOut[0] > 0 && udpOut[1] > 0 {
+			gateLog(t, "stage_small_packet_"+fam, udpOut[1]-udpOut[0], "ns")
+		}
+		gateRatios(t, "stage_direct_"+fam, res[0], res[1], gateDirect)
 	}
 }
 
@@ -443,7 +456,7 @@ func soakPath(t *testing.T, pod, srv *host, o *Objects, servers []netip.Addr) {
 	gc := func() {
 		now, err := MonotonicNow()
 		require.NoError(t, err)
-		_, err = o.NatGC(now)
+		_, _, err = o.NatGC(now)
 		require.NoError(t, err)
 	}
 	wait := func(d time.Duration) {
@@ -469,6 +482,7 @@ func soakPath(t *testing.T, pod, srv *host, o *Objects, servers []netip.Addr) {
 	t.Logf("STAGESOAK end: top: %s; counters %v", slabTop(t, 5), nonzeroCounts(o))
 	assert.LessOrEqual(t, memInfo(t, "Slab")-slab0, soakMaxSlab, "slab growth, kB")
 	assert.Zero(t, nonzeroCounts(o)["nat_insert_failed"], "the slice never fills at this rate")
+	assert.Zero(t, nonzeroCounts(o)["nat_midstream"], "a live flow lost its NAT entries")
 	assert.Less(t, failed.Load()*100, flows.Load(), "over 1%% of the new flows failed")
 	for len(flowErrs) > 0 {
 		t.Logf("a new flow failed: %v", <-flowErrs)

@@ -49,7 +49,8 @@ spec:
     socket: /var/run/purelb/ipam.sock
     # announce selects the announcement mechanism for allocated addresses:
     #   local  - announced on the node's primary interface
-    #   remote - announced on the kube-lb0 dummy interface (for BGP/routing)
+    #   remote - announced on the kube-lb0 dummy interface as a host route
+    #            (/32 or /128), for BGP/routing; every node announces it
     announce: remote
 ```
 

@@ -42,7 +42,7 @@ var kernelHelpers = map[purelbv2.EgressHelper][]datapath.Helper{
 // shows pl_pod_tag's mark reaching classify (design 6.1). The datapath
 // adds the cluster networks and each slot's MSS. Queue goroutine only.
 func stagePlan(pn *podNode, in pnInput, markShift uint8, sourceIP bool) *datapath.PodStage {
-	ps := &datapath.PodStage{MarkShift: markShift, SourceIP: sourceIP, Pods: map[netip.Addr]uint8{},
+	ps := &datapath.PodStage{MarkShift: markShift, SourceIP: sourceIP, Pods: map[netip.Addr]uint8{}, Backstop: map[netip.Addr]uint8{},
 		PodSets: map[uint8][]string{}, Policies: map[string]datapath.Policy{}, Slots: map[uint8]datapath.Slot{}}
 	policies := map[egress.PolicyRef]*pnPolicy{}
 	for _, p := range in.policies {
@@ -114,6 +114,9 @@ func stagePlan(pn *podNode, in pnInput, markShift uint8, sourceIP bool) *datapat
 		}
 		for _, ip := range st.ips {
 			ps.Pods[ip] = st.podSet
+			if st.failClosed {
+				ps.Backstop[ip] = st.podSet
+			}
 		}
 	}
 	return ps

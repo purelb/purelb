@@ -71,6 +71,10 @@ type announcerConfig struct {
 
 	groups       map[string]*purelbv2.ServiceGroupLocalSpec  // groupName -> ServiceGroupLocalSpec
 	remoteGroups map[string]*purelbv2.ServiceGroupRemoteSpec // groupName -> ServiceGroupRemoteSpec
+	// externalRemote names the external (sidecar) groups announced
+	// remotely. They have no pool ranges to match an address against, so a
+	// Service's address is theirs by the group the allocator recorded.
+	externalRemote map[string]bool
 
 	// localNameRegex is the pattern that we use to determine if an
 	// interface is local or not. nil means "default interface".
@@ -288,12 +292,16 @@ func (a *announcer) SetConfig(cfg *purelbv2.Config) error {
 	// stash the local ServiceGroup configs
 	groups := map[string]*purelbv2.ServiceGroupLocalSpec{}
 	remoteGroups := map[string]*purelbv2.ServiceGroupRemoteSpec{}
+	externalRemote := map[string]bool{}
 	for _, group := range cfg.Groups {
 		if group.Spec.Local != nil {
 			groups[group.ObjectMeta.Name] = group.Spec.Local
 		}
 		if group.Spec.Remote != nil {
 			remoteGroups[group.ObjectMeta.Name] = group.Spec.Remote
+		}
+		if group.Spec.External != nil && group.Spec.External.Announce == purelbv2.PoolTypeRemote {
+			externalRemote[group.ObjectMeta.Name] = true
 		}
 	}
 
@@ -319,6 +327,7 @@ func (a *announcer) SetConfig(cfg *purelbv2.Config) error {
 		spec:           spec,
 		groups:         groups,
 		remoteGroups:   remoteGroups,
+		externalRemote: externalRemote,
 		localNameRegex: localNameRegex,
 		dummyInt:       dummyInt,
 	})
@@ -435,7 +444,7 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 		}
 		// Every node reports where the address goes, whether or not it
 		// announces it: pod nodes steer a shared egress address there.
-		a.egressHook().ServicePlacement(nsName, lbIP, egressPlacement(svc, epSlices, preferred, a.isRemotePool(cfg, lbIP)))
+		a.egressHook().ServicePlacement(nsName, lbIP, egressPlacement(svc, epSlices, preferred, a.isRemote(cfg, svc, lbIP)))
 
 		// The fail-closed address guard couldn't write this address's
 		// rules (the guard logs why): it can't be filtered, so it isn't
@@ -466,7 +475,7 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 			if err := a.announceLocal(cfg, svc, preferred, localif, lbIP, lbIPNet); err != nil {
 				retErr = err
 			}
-		} else if a.isRemotePool(cfg, lbIP) {
+		} else if a.isRemote(cfg, svc, lbIP) {
 			// lbIP is from a remote pool, so add it to dummyInt
 			if err := a.announceRemote(cfg, svc, epSlices, lbIP); err != nil {
 				retErr = err
@@ -759,10 +768,18 @@ func (a *announcer) announceRemote(cfg *announcerConfig, svc *v1.Service, epSlic
 	}
 
 	// Find the group from which this address was allocated, which
-	// gives us the subnet and aggregation that we need.
-	groupName, group, err := a.poolFor(cfg, lbIP)
-	if err != nil {
-		return err
+	// gives us the subnet and aggregation that we need. An external pool
+	// has neither: its address is announced as a host route.
+	groupName := svc.Annotations[purelbv2.PoolAnnotation]
+	var group *purelbv2.AddressPool
+	if cfg.externalRemote[groupName] {
+		group = &purelbv2.AddressPool{Subnet: purelbv2.HostSubnet(lbIP)}
+	} else {
+		var err error
+		groupName, group, err = a.poolFor(cfg, lbIP)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Add this address to the dummy interface so routing software
@@ -1169,6 +1186,12 @@ func (a *announcer) isRemotePool(cfg *announcerConfig, lbIP net.IP) bool {
 		}
 	}
 	return false
+}
+
+// isRemote returns true if the Service's address goes on kube-lb0: it
+// belongs to a remote pool, or to an external group announced remotely.
+func (a *announcer) isRemote(cfg *announcerConfig, svc *v1.Service, lbIP net.IP) bool {
+	return a.isRemotePool(cfg, lbIP) || cfg.externalRemote[svc.Annotations[purelbv2.PoolAnnotation]]
 }
 
 // renewalKey generates the map key for a service's address renewal.

@@ -15,17 +15,23 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/workqueue"
 
 	"purelb.io/internal/egresshook"
@@ -33,8 +39,8 @@ import (
 
 func TestMetricsAddr(t *testing.T) {
 	assert.Equal(t, ":7472", metricsAddr("", 7472), "empty host listens on every address")
-	assert.Equal(t, "172.30.250.104:7472", metricsAddr("172.30.250.104", 7472))
-	assert.Equal(t, "[2001:470:b8f3:250::104]:7472", metricsAddr("2001:470:b8f3:250::104", 7472),
+	assert.Equal(t, "192.0.2.104:7472", metricsAddr("192.0.2.104", 7472))
+	assert.Equal(t, "[2001:db8:250::104]:7472", metricsAddr("2001:db8:250::104", 7472),
 		"an IPv6 host must be bracketed")
 }
 
@@ -237,4 +243,177 @@ func TestServeMuxOverIPv6(t *testing.T) {
 		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode, path)
 	}
+}
+
+// The node's addresses (fake) and the Node's InternalIPs, as runMetrics
+// reads them; the test goroutine changes them while it runs.
+type fakeNode struct {
+	local atomic.Pointer[map[netip.Addr]bool]
+	addrs atomic.Pointer[[]string]
+}
+
+func (f *fakeNode) set(local []string, internal ...string) {
+	m := map[netip.Addr]bool{}
+	for _, a := range local {
+		m[netip.MustParseAddr(a)] = true
+	}
+	f.local.Store(&m)
+	f.addrs.Store(&internal)
+}
+
+func (f *fakeNode) localAddrs() (map[netip.Addr]bool, error) { return *f.local.Load(), nil }
+func (f *fakeNode) nodeAddrs() ([]string, error)             { return *f.addrs.Load(), nil }
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	return port
+}
+
+func answers(host string, port int) bool {
+	c := http.Client{Timeout: time.Second}
+	resp, err := c.Get("http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func okHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+}
+
+// A renumbered node: once the node no longer has the listener's address,
+// the listener moves to the Node's InternalIP (127.0.0.1 -> 127.0.0.2,
+// both always local on Linux), and leaves the old one.
+func TestMetricsFollowsTheNodesAddress(t *testing.T) {
+	port := freePort(t)
+	f := &fakeNode{}
+	f.set([]string{"127.0.0.1"}, "127.0.0.1")
+	var lost atomic.Int32
+	var readFirst atomic.Bool
+	// The Node is read over the API connections: only after lost closed
+	// the dead ones, or the read waits on them.
+	nodeAddrs := func() ([]string, error) {
+		if lost.Load() == 0 {
+			readFirst.Store(true)
+		}
+		return f.nodeAddrs()
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		runMetrics(log.NewNopLogger(), "127.0.0.1", port, okHandler(), f.localAddrs, nodeAddrs,
+			func() { lost.Add(1) }, 20*time.Millisecond, stop)
+		close(done)
+	}()
+	require.Eventually(t, func() bool { return answers("127.0.0.1", port) }, 5*time.Second, 20*time.Millisecond)
+	assert.Zero(t, lost.Load())
+
+	// The address goes before the Node shows the new one: the API
+	// connections are closed at once, once.
+	f.set([]string{"127.0.0.2"}, "127.0.0.1")
+	require.Eventually(t, func() bool { return lost.Load() == 1 }, 5*time.Second, 20*time.Millisecond, "lost")
+	f.set([]string{"127.0.0.2"}, "127.0.0.2")
+	require.Eventually(t, func() bool { return answers("127.0.0.2", port) }, 5*time.Second, 20*time.Millisecond,
+		"the listener moved to the new address")
+	assert.False(t, answers("127.0.0.1", port), "and left the old one")
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, int32(1), lost.Load(), "once for the address's loss")
+	assert.False(t, readFirst.Load(), "the Node was read before the connections were closed")
+	close(stop)
+	<-done
+	assert.False(t, answers("127.0.0.2", port), "stopped")
+}
+
+// A listener that can't bind (here, the port is taken) is retried.
+func TestMetricsRetriesItsListener(t *testing.T) {
+	port := freePort(t)
+	taken, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	require.NoError(t, err)
+	f := &fakeNode{}
+	f.set([]string{"127.0.0.1"}, "127.0.0.1")
+	stop := make(chan struct{})
+	defer close(stop)
+	go runMetrics(log.NewNopLogger(), "127.0.0.1", port, okHandler(), f.localAddrs, f.nodeAddrs, nil, 20*time.Millisecond, stop)
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, taken.Close())
+	require.Eventually(t, func() bool { return answers("127.0.0.1", port) }, 5*time.Second, 20*time.Millisecond)
+}
+
+// Where the listener moves, both families: the Node's InternalIP of the
+// listener's family, only once the node no longer has the old address and
+// does have the new one.
+func TestMovedHost(t *testing.T) {
+	f := &fakeNode{}
+	type res struct {
+		to   string
+		gone bool
+	}
+	moved := func(host string) res {
+		have, gone := hostGone(host, f.localAddrs)
+		return res{movedHost(log.NewNopLogger(), host, have, gone, f.nodeAddrs), gone}
+	}
+	for _, c := range []struct{ old, new, other string }{
+		{"198.51.100.100", "198.51.100.102", "2001:db8::2"},
+		{"2001:db8::1", "2001:db8::2", "198.51.100.102"},
+	} {
+		f.set([]string{c.old, c.new}, c.other, c.new)
+		assert.Equal(t, res{}, moved(c.old), "%s still on the node", c.old)
+		f.set([]string{c.new, c.other}, c.other, c.new)
+		assert.Equal(t, res{c.new, true}, moved(c.old), "%s gone: the InternalIP of its family", c.old)
+		f.set([]string{c.other}, c.other, c.new)
+		assert.Equal(t, res{"", true}, moved(c.old), "%s gone, but the node hasn't %s yet", c.old, c.new)
+		f.set([]string{c.new}, c.other)
+		assert.Equal(t, res{"", true}, moved(c.old), "the Node has no InternalIP of %s's family", c.old)
+	}
+	f.set(nil, "198.51.100.102")
+	assert.Equal(t, res{}, moved(""), "every address (the allocator)")
+	have, gone := hostGone("198.51.100.100", f.localAddrs)
+	assert.Equal(t, res{"", true}, res{movedHost(log.NewNopLogger(), "198.51.100.100", have, gone, nil), gone},
+		"gone, nothing to follow")
+}
+
+// CloseConnections drops the connections of every client built from the
+// config, the election's (a copy) included: a request stuck on a dead
+// connection comes back at once, retried by client-go on a new one.
+func TestCloseConnections(t *testing.T) {
+	var hung atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hung.Add(1) <= 2 { // the first request of each client
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	cfg := &rest.Config{Host: srv.URL}
+	c := &Client{conns: rotatingDialer(cfg)}
+	main, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+	election, err := kubernetes.NewForConfig(rest.CopyConfig(cfg))
+	require.NoError(t, err)
+
+	errs := make(chan error, 2)
+	for _, cs := range []kubernetes.Interface{main, election} {
+		go func(cs kubernetes.Interface) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			errs <- cs.CoreV1().RESTClient().Get().AbsPath("/lease").Do(ctx).Error()
+		}(cs)
+	}
+	require.Eventually(t, func() bool { return hung.Load() == 2 }, 5*time.Second, 10*time.Millisecond, "both requests stuck")
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, errs, "nothing returns while the connections are up")
+	start := time.Now()
+	c.CloseConnections()
+	for i := 0; i < 2; i++ {
+		assert.NoError(t, <-errs, "retried on a new connection")
+	}
+	assert.Less(t, time.Since(start), 5*time.Second, "at once, not at the 10 s deadline")
+	assert.Equal(t, int32(4), hung.Load(), "each request dialled again")
 }

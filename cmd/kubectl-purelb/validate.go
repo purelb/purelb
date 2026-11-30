@@ -325,6 +325,24 @@ func runValidate(ctx context.Context, c *clients, format outputFormat, strict, l
 		}
 	}
 
+	// ========== Calico node addresses ==========
+	if nodeList != nil {
+		owned := purelbAddresses{addrs: map[string]string{}}
+		for _, e := range allRanges {
+			owned.ranges = append(owned.ranges, namedRange{name: "ServiceGroup " + e.sg + " pool " + e.pool, r: e.ipr})
+		}
+		if svcs, err := c.core.CoreV1().Services("").List(ctx, metav1.ListOptions{ResourceVersion: "0"}); err == nil {
+			addServiceAddresses(owned.addrs, svcs.Items)
+		}
+		if l, err := c.dynamic.Resource(gvrEgresses).Namespace("").List(ctx, metav1.ListOptions{ResourceVersion: "0"}); err == nil {
+			addEgressAddresses(owned.addrs, "Egress", l.Items)
+		}
+		if l, err := c.dynamic.Resource(gvrClusterEgresses).List(ctx, metav1.ListOptions{ResourceVersion: "0"}); err == nil {
+			addEgressAddresses(owned.addrs, "ClusterEgress", l.Items)
+		}
+		checks = append(checks, calicoNodeAddressChecks(nodeList.Items, owned)...)
+	}
+
 	// ========== LBNodeAgent checks ==========
 	if len(agents) == 0 {
 		checks = append(checks, checkResult{"WARN", "No LBNodeAgent configured"})

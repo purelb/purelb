@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -96,6 +97,9 @@ type holdings struct {
 	unheld map[netip.Addr]string
 	// faults are this node's problems with addresses (addressFaults).
 	faults map[netip.Addr]purelbv2.EgressAddressFault
+	// routed are the routed addresses this node holds (advertises),
+	// whether or not it has read their EgressEndpoints yet.
+	routed map[netip.Addr]bool
 	// pending are the addresses this node holds whose EgressEndpoints it
 	// hasn't read in full yet: the datapath keeps what it has for them, as
 	// an earlier agent left it (D12: compute the desired state, add before
@@ -129,7 +133,7 @@ func (a *Agent) syncHoldings(s *session) holdings {
 	h := holdings{addrs: map[netip.Addr]*datapath.AddressEntries{}, ifaces: map[netip.Addr]int{},
 		pools: map[int]dpPool{}, place: map[netip.Addr]placeWant{}, shared: map[netip.Addr]bool{},
 		unheld: map[netip.Addr]string{}, faults: map[netip.Addr]purelbv2.EgressAddressFault{},
-		pending: map[netip.Addr]bool{}}
+		pending: map[netip.Addr]bool{}, routed: map[netip.Addr]bool{}}
 	d := a.config.Load()
 	if d == nil {
 		return h
@@ -171,6 +175,9 @@ func (a *Agent) syncHoldings(s *session) holdings {
 			continue
 		}
 		x := heldAddr{ea: ea, g: g, addr: addr}
+		if ea.Spec.PoolType == "Routed" {
+			h.routed[addr] = true
+		}
 		if ea.Spec.PoolType == "Routed" && ea.Spec.SharedWith == nil {
 			if !slices.Contains(routedGroups, ea.Spec.ServiceGroup) {
 				routedGroups = append(routedGroups, ea.Spec.ServiceGroup)
@@ -279,6 +286,17 @@ func (a *Agent) syncHoldings(s *session) holdings {
 		a.guarded = guarded
 	}
 	sort.Slice(h.acks, func(i, j int) bool { return h.acks[i].Endpoints < h.acks[j].Endpoints })
+	// Built from maps: in a stable order, or the same holdings compare
+	// unequal and the table they feed is rewritten for nothing.
+	slices.SortFunc(h.services, func(x, y datapath.ServicePort) int {
+		if c := x.Addr.Compare(y.Addr); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.Proto, y.Proto); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.Port, y.Port)
+	})
 	return h
 }
 

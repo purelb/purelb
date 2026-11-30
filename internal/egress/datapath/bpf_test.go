@@ -77,7 +77,7 @@ func newHarness(t *testing.T) *harness {
 	h.config(Config{})
 	require.NoError(t, h.o.SetNode(other, Node{V4: otherV4, V6: otherV6, MAC: otherMAC}))
 	for _, f := range families {
-		require.NoError(t, h.o.SetAddress(f.egress, Address{Held: true, SliceSize: 4096, Base: 1024, Table: 7900}))
+		require.NoError(t, h.o.SetAddress(f.egress, Address{Held: true, Counted: true, SliceSize: 4096, Base: 1024, Table: 7900}))
 		require.NoError(t, h.o.SetSlice(f.egress, sliceIndex, other))
 	}
 	return h
@@ -317,6 +317,13 @@ func TestServiceReservedPerPod(t *testing.T) {
 	h := newHarness(t)
 	for _, f := range families {
 		require.NoError(t, h.o.SetServicePort(f.egress, protoUDP, 5060))
+		require.NoError(t, h.o.SetReserved(f.egress, protoUDP, slicePort, self))
+		// Without the address's flags the programs don't look either up.
+		h.expect(f, reply(f, 5060), tcxDrop, "no_owner")
+		h.expect(f, reply(f, slicePort), tcxRedirect, "to_tunnel")
+		require.NoError(t, h.o.DeleteReserved(f.egress, protoUDP, slicePort))
+		require.NoError(t, h.o.SetAddress(f.egress, Address{Held: true, Counted: true, ServicePorts: true,
+			ReservedPorts: true, SliceSize: 4096, Base: 1024, Table: 7900}))
 		h.expect(f, reply(f, 5060), tcxNext, "service_port")
 		h.expect(f, packet(f, f.server, f.egress, protoTCP, ports(1, 5060)), tcxDrop, "no_owner") // UDP only
 
@@ -394,6 +401,54 @@ func TestFragments(t *testing.T) {
 	h.expect(f, frag(100, false, 10, make([]byte, 64)), tcxDrop, "frag_missing")
 }
 
+// ipv6Ext is a chain of extension headers of these protocol numbers, the last
+// followed by next. Each header is its minimum size: AH 24 bytes (its length
+// counts 4-byte words), the others 8 (8-byte words).
+func ipv6Ext(next uint8, kinds ...uint8) []byte {
+	var b []byte
+	for i, k := range kinds {
+		n := next
+		if i+1 < len(kinds) {
+			n = kinds[i+1]
+		}
+		if k == 51 {
+			b = append(b, append([]byte{n, 4}, make([]byte, 22)...)...)
+			continue
+		}
+		b = append(b, n, 0, 0, 0, 0, 0, 0, 0)
+	}
+	return b
+}
+
+// A reply behind IPv6 extension headers is matched on the ports after them.
+// The walk reads at most 7 headers: past that, or off the end of the packet,
+// the packet can't be matched, so it's dropped rather than passed to the host.
+func TestIPv6ExtensionHeaders(t *testing.T) {
+	const hopByHop, routing, ah, dest = 0, 43, 51, 60
+	h := newHarness(t)
+	f := families[1]
+	pkt := func(payload []byte, kinds ...uint8) []byte {
+		return frame(0x86dd, nil, ipv6(f.server, f.egress, kinds[0], append(ipv6Ext(protoUDP, kinds...), payload...)))
+	}
+	udp := ports(443, slicePort)
+	for _, kinds := range [][]uint8{{hopByHop}, {routing}, {ah}, {dest},
+		{hopByHop, dest, routing, ah, dest}, {dest, dest, dest, dest, dest, dest, dest}} {
+		h.expect(f, pkt(udp, kinds...), tcxRedirect, "to_tunnel")
+	}
+	h.expect(f, pkt(udp, dest, dest, dest, dest, dest, dest, dest, dest), tcxDrop, "malformed")
+
+	tooLong := ipv6Ext(protoUDP, hopByHop)
+	tooLong[1] = 200 // 1,608 bytes, in a packet of 56
+	h.expect(f, frame(0x86dd, nil, ipv6(f.server, f.egress, hopByHop, append(tooLong, udp...))), tcxDrop, "malformed")
+
+	// Neighbour discovery behind a header is still never ours.
+	before := h.total()
+	ns := frame(0x86dd, nil, ipv6(f.server, f.egress, hopByHop, append(ipv6Ext(protoICMPv6, hopByHop), 135, 0, 0, 0, 0, 0, 0, 0)))
+	ret, _, _ := h.run(h.o.PlAnnounceEth, ns)
+	assert.Equal(t, uint32(tcxNext), ret)
+	assert.Equal(t, before, h.total())
+}
+
 // An in-band VLAN tag is parsed and removed before the tunnel; in L2 mode
 // the inner frame is addressed to the owner's tunnel MAC.
 func TestVLANAndL2(t *testing.T) {
@@ -402,6 +457,32 @@ func TestVLANAndL2(t *testing.T) {
 	tagged := frame(0x0800, []uint16{42}, ipv4(f.server, f.egress, protoUDP, v4opts{}, ports(443, slicePort)))
 	out, _ := h.expect(f, tagged, tcxRedirect, "to_tunnel")
 	assert.Equal(t, []byte{0x08, 0x00, 0x45}, out[12:15], "the tag is gone")
+
+	// QinQ: a service tag outside a customer tag. Both go, in either family.
+	// A third is more than the program parses, so it leaves the frame alone
+	// for the guard.
+	for _, f := range families {
+		var l3 []byte
+		inner := uint16(0x0800)
+		if f.v6 {
+			l3, inner = ipv6(f.server, f.egress, protoUDP, ports(443, slicePort)), 0x86dd
+		} else {
+			l3 = ipv4(f.server, f.egress, protoUDP, v4opts{}, ports(443, slicePort))
+		}
+		tag := func(tci, next uint16) []byte {
+			return binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint16(nil, tci), next)
+		}
+		qinq := frame(0x88a8, nil, append(append(tag(42, 0x8100), tag(43, inner)...), l3...))
+		out, _ := h.expect(f, qinq, tcxRedirect, "to_tunnel")
+		assert.Equal(t, binary.BigEndian.AppendUint16(nil, inner), out[12:14], "%s: both tags are gone", f.name)
+		assert.Equal(t, l3[0], out[14], f.name)
+
+		three := frame(0x88a8, nil, append(append(append(tag(42, 0x8100), tag(43, 0x8100)...), tag(44, inner)...), l3...))
+		before := h.total()
+		ret, _, _ := h.run(h.o.PlAnnounceEth, three)
+		assert.Equal(t, uint32(tcxNext), ret, "%s: three tags", f.name)
+		assert.Equal(t, before, h.total(), "%s: not counted as ours", f.name)
+	}
 
 	h.config(Config{L2: true})
 	out, _ = h.expect(f, reply(f, slicePort), tcxRedirect, "to_tunnel")

@@ -34,7 +34,7 @@ import (
 // Dir is the agent's pin directory as its container sees it: the egress
 // install mounts the node's /sys/fs/bpf/purelb over /sys/fs/bpf. It can't
 // mount it at its own path, because the container's /sys is sysfs, where
-// the runtime can't create the mount point (measured on prox-purelb2:
+// the runtime can't create the mount point (measured on a cluster:
 // "mkdirat .../rootfs/sys/fs/bpf/purelb: no such file or directory").
 // Without that mount, /sys/fs/bpf is an empty sysfs directory and Usable
 // is false.

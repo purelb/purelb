@@ -313,7 +313,7 @@ func names(m map[int]netlink.Link) []string {
 
 func loopback(a *netlink.LinkAttrs) { a.Flags |= net.FlagLoopback; a.EncapType = "loopback" }
 
-// The prox-purelb2 inventory, as `ip -d link` reported it on 2026-10-03.
+// A test cluster node's inventory, as `ip -d link` reported it.
 func TestSelectLinksTestCluster(t *testing.T) {
 	links := []netlink.Link{
 		fakeLink("device", 1, "lo", loopback),

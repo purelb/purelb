@@ -204,6 +204,22 @@ func nodeConditionLevel(c metav1.Condition) string {
 	return "FAIL"
 }
 
+// notReadyLevel is how bad a policy that isn't Ready is, from its False
+// conditions ("Type: Reason"). One another outranks does what it was told
+// wherever it isn't outranked, and the warning conditions Ready ignores
+// (UnderlayEncrypted, CNIEgressPolicy) break nothing: with only those it is
+// worth a look, a WARN; anything else is a FAIL.
+func notReadyLevel(why []string) string {
+	broken := func(w string) bool {
+		t, _, _ := strings.Cut(w, ":")
+		return t != "PolicyEffective" && t != "UnderlayEncrypted" && t != "CNIEgressPolicy"
+	}
+	if len(why) > 0 && !slices.ContainsFunc(why, broken) {
+		return "WARN"
+	}
+	return "FAIL"
+}
+
 func egressPolicyChecks(ctx context.Context, c *clients) []checkResult {
 	var checks []checkResult
 	report := func(kind, name string, st purelbv2.EgressStatus) {
@@ -218,13 +234,7 @@ func egressPolicyChecks(ctx context.Context, c *clients) []checkResult {
 				why = append(why, cond.Type+": "+cond.Reason)
 			}
 		}
-		// A policy another outranks does what it was told, wherever it isn't
-		// outranked: worth a look, but nothing is broken.
-		level := "FAIL"
-		if len(why) > 0 && !slices.ContainsFunc(why, func(w string) bool { return !strings.HasPrefix(w, "PolicyEffective:") }) {
-			level = "WARN"
-		}
-		checks = append(checks, checkResult{level, fmt.Sprintf("%s %s: not Ready (%s)", kind, name, strings.Join(why, ", "))})
+		checks = append(checks, checkResult{notReadyLevel(why), fmt.Sprintf("%s %s: not Ready (%s)", kind, name, strings.Join(why, ", "))})
 	}
 	es, err := listTyped[purelbv2.Egress](ctx, c, gvrEgresses, "")
 	if err != nil {

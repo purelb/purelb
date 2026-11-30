@@ -32,6 +32,25 @@ sudo sysctl --system
 > [!WARNING]
 > Without this change, all nodes may respond to locally allocated addresses, producing the same effect as duplicate IP addresses on the subnet.
 
+## Calico Node Addresses
+
+Calico records one address per family as each node's own. Its `interface` and `firstFound` autodetection methods can pick an address PureLB placed on the node's interface. PureLB places its local-pool IPv6 addresses deprecated, but those methods don't skip deprecated addresses. When the address then moves to another node, two nodes claim it. On Calico's eBPF dataplane Felix has been seen to restart for about a minute until it detects the node's address again, and no new pod gets networking meanwhile.
+
+Set Calico's IPv6 autodetection to a method that skips PureLB's addresses. `canReach` uses the kernel's own source address toward a destination, which is never a deprecated address. Point it at the nodes' IPv6 gateway:
+
+```yaml
+apiVersion: operator.tigera.io/v1
+kind: Installation
+metadata:
+  name: default
+spec:
+  calicoNetwork:
+    nodeAddressAutodetectionV6:
+      canReach: "<the nodes' IPv6 gateway>"
+```
+
+`cidrs` listing the node subnet's addresses outside PureLB's pools also works. `kubectl purelb validate` fails when a node's Calico address is a PureLB address.
+
 ## BGP Port Requirements
 
 If you plan to use BGP routing (the default installation includes the k8gobgp sidecar):

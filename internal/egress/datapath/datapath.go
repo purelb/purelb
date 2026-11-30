@@ -42,7 +42,7 @@ var Reasons = []string{
 	"probe_reflected", "probe_reply", "source_check", "fail_closed",
 	"nat_out", "nat_new", "nat_reply", "nat_icmp_error", "nat_miss", "nat_insert_failed", "nat_midstream",
 	"nat_no_slot", "frag_untracked", "pod_syn", "pod_out_syn", "tunnel_port", "pod_gone", "ptb_limited",
-	"inbound_recorded", "inbound_reply",
+	"inbound_recorded", "inbound_reply", "broadcast",
 }
 
 // droppingReasons are the counter reasons whose packet the programs drop,
@@ -53,6 +53,7 @@ var droppingReasons = map[string]bool{
 	"forged_inner_destination": true, "ttl_expired": true, "no_route": true, "no_holder": true,
 	"source_check": true, "fail_closed": true, "nat_miss": true, "nat_insert_failed": true, "nat_no_slot": true,
 	"frag_untracked": true, "tunnel_port": true, "pod_gone": true, "ptb_limited": true,
+	"broadcast": true,
 }
 
 // ReasonAction is what the programs do with a packet counted under reason:
@@ -83,7 +84,7 @@ func Load(pinDir string) (*Objects, error) {
 	opts := &ebpf.CollectionOptions{}
 	if pinDir != "" {
 		for name, m := range spec.Maps {
-			if name != "egress_scratch" && name != "inbound_scr" && name != "ptb_budgets" && name != ".rodata" && name != ".bss" {
+			if pinned(name) {
 				m.Pinning = ebpf.PinByName
 			}
 		}
@@ -112,6 +113,16 @@ func Load(pinDir string) (*Objects, error) {
 		return nil, fmt.Errorf("loading the egress programs: %w", err)
 	}
 	return o, nil
+}
+
+// pinned reports whether map name is pinned: every map but the per-CPU
+// scratch, the rate limiter's state and the constants.
+func pinned(name string) bool {
+	switch name {
+	case "egress_scratch", "inbound_scr", "ptb_budgets", ".rodata", ".bss":
+		return false
+	}
+	return true
 }
 
 // NodeID is a node's id in the programs' maps: a 64-bit FNV-1a hash of its

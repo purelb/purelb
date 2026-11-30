@@ -95,6 +95,11 @@ func dropAndExec(caps string, args []string) {
 	if err := unix.Capset(&hdr, &data[0]); err != nil {
 		fail("capset: %v", err)
 	}
+	// A pod's descriptor limit, as containerd sets it, not PID 1's 4,096:
+	// the agent holds a descriptor per pinned link.
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 1 << 20, Max: 1 << 20}); err != nil {
+		fail("raising the descriptor limit: %v", err)
+	}
 	if err := syscall.Exec(args[0], args, os.Environ()); err != nil {
 		fail("exec %s: %v", args[0], err)
 	}

@@ -19,23 +19,25 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/containernetworking/cni/pkg/types"
+	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 
 	"purelb.io/internal/egress/cnisock"
 )
 
-// probePayload marks the datagram for anyone who captures it.
-var probePayload = []byte("purelb egress stage probe")
+const probeGap = 50 * time.Millisecond
 
-const (
-	probeDatagrams = 3
-	probeGap       = 50 * time.Millisecond
-)
-
-// sendProbe sends probeDatagrams probe datagrams from each of ips, inside the network
+// sendProbe sends cnisock.ProbeDatagrams probe datagrams from each of ips, inside the network
 // namespace at netnsPath, and returns the addresses it sent from.
 func sendProbe(netnsPath string, ips []string) ([]string, error) {
 	target, err := netns.GetFromPath(netnsPath)
@@ -78,11 +80,11 @@ func sendProbe(netnsPath string, ips []string) ([]string, error) {
 			// A few, apart: "never forwarded" switches the node to the eBPF
 			// stage, so one datagram lost mustn't say so (user decision
 			// 2026-11-03).
-			for i := range probeDatagrams {
+			for i := range cnisock.ProbeDatagrams {
 				if i > 0 {
 					time.Sleep(probeGap)
 				}
-				if _, werr := conn.Write(probePayload); werr != nil {
+				if _, werr := conn.Write(cnisock.ProbePayload); werr != nil {
 					err = werr
 				}
 			}
@@ -95,4 +97,79 @@ func sendProbe(netnsPath string, ips []string) ([]string, error) {
 		sent = append(sent, s)
 	}
 	return sent, errors.Join(errs...)
+}
+
+// hostDevice is the host-side index of the pod's interface ifName in the
+// network namespace at netnsPath: its veth's or netkit's peer (IFLA_LINK),
+// 0 when it is neither, its peer is in the same namespace, or it can't be
+// read. The agent reads that device's peer for the pod's addresses, so a
+// wrong index costs it one read, nothing more.
+func hostDevice(netnsPath, ifName string) int {
+	ns, err := netns.GetFromPath(netnsPath)
+	if err != nil {
+		return 0
+	}
+	defer ns.Close()
+	h, err := netlink.NewHandleAt(ns, unix.NETLINK_ROUTE)
+	if err != nil {
+		return 0
+	}
+	defer h.Close()
+	l, err := h.LinkByName(ifName)
+	if err != nil {
+		return 0
+	}
+	if t := l.Type(); t != "veth" && t != "netkit" {
+		return 0
+	}
+	if a := l.Attrs(); a.NetNsID >= 0 {
+		return a.ParentIndex
+	}
+	return 0
+}
+
+// sysNet is where sysfs lists the host's network devices (tests use their
+// own).
+var sysNet = "/sys/class/net"
+
+// fromResult picks, from the primary's result, the pod's host-side device
+// and the MAC of the pod's own interface (ifName), without netlink (each
+// read takes RTNL, which a burst of pods contends for): the host side is
+// an entry with no sandbox whose device links to another one, as a veth or
+// netkit links to its peer (sysfs iflink differs from ifindex; a bridge's
+// doesn't), its index read from sysfs; the MAC is the pod interface's
+// entry's. 0 and a zero MAC when the result doesn't say (Cilium's lists
+// only the pod's interface): the device is then read from the pod's
+// namespace (hostDevice), and the agent reads the MAC.
+func fromResult(prev types.Result, ifName string) (int, [6]byte) {
+	var mac [6]byte
+	r, err := current.NewResultFromResult(prev)
+	if err != nil {
+		return 0, mac
+	}
+	host := 0
+	for _, i := range r.Interfaces {
+		switch {
+		case i.Sandbox != "" && i.Name == ifName:
+			if hw, err := net.ParseMAC(i.Mac); err == nil && len(hw) == 6 {
+				copy(mac[:], hw)
+			}
+		case i.Sandbox == "" && host == 0 && i.Name != "" && !strings.Contains(i.Name, "/"):
+			idx, err1 := sysInt(i.Name, "ifindex")
+			link, err2 := sysInt(i.Name, "iflink")
+			if err1 == nil && err2 == nil && idx > 0 && link != idx {
+				host = idx
+			}
+		}
+	}
+	return host, mac
+}
+
+// sysInt reads device dev's integer attribute attr from sysfs.
+func sysInt(dev, attr string) (int, error) {
+	b, err := os.ReadFile(filepath.Join(sysNet, dev, attr))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
 }

@@ -1,6 +1,6 @@
 # Egress allocator API load: results (Phase 3)
 
-Run 2026-10-23 on `t2-kwok` (Proxmox VM 130: 16 vCPU, 31 GiB, Debian 13,
+Run 2026-10-23 on a VM (16 vCPU, 31 GiB, Debian 13,
 Docker 26.1.5), kwok v0.8.0 with Kubernetes v1.35.9 and etcd 3.6.10, a new
 cluster per run. Harness and method: [README.md](README.md).
 

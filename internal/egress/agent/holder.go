@@ -34,8 +34,14 @@ type Elector interface {
 	// SteeringWinner is the same election as this pod node sees it,
 	// keeping the last good membership while its lease is unhealthy (D1).
 	SteeringWinner(key string, eligible func(node string) bool, preferred []string) string
-	// SteeringLive is the live nodes in the steering view.
+	// SteeringLive is the live nodes in the steering view; SteeringReady
+	// those of them whose lease says their routed egress addresses are in
+	// place, set on this node's lease by SetEgressReady. OnSteeringChange
+	// sets what is called when another node's readiness changes alone.
 	SteeringLive() []string
+	SteeringReady() []string
+	SetEgressReady(ready bool)
+	OnSteeringChange(f func())
 	// LastRenewal is when this node's lease was last written, the zero
 	// time before the first write; LeaseDuration how long a lease lasts.
 	LastRenewal() time.Time
@@ -45,6 +51,8 @@ type Elector interface {
 // SetElection gives egress the node's election. Call it before Start.
 func (a *Agent) SetElection(e Elector) {
 	a.elect = e
+	// Another advertiser ready or no longer: steer again.
+	e.OnSteeringChange(func() { a.add(keyDatapath, false) })
 }
 
 // eligibility is group g's local-pool eligibility test (§5.5) in this

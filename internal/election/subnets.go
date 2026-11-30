@@ -58,6 +58,13 @@ var lastSubnets logThrottle
 // recreation where an old pod might delete a new pod's lease.
 const InstanceAnnotation = "purelb.io/instance"
 
+// EgressReadyAnnotation ("true") on a node's lease says its routed egress
+// addresses are in place: placed with their slice tables installed. Pod
+// nodes steer routed egress only to advertisers whose lease carries it,
+// so a restarted advertiser isn't sent traffic before it can forward it.
+// The LB election doesn't read it.
+const EgressReadyAnnotation = "purelb.io/egress-ready"
+
 // GetLocalSubnets returns all subnets from the specified interfaces.
 // If includeDefault is true, the interface with the default route is
 // also included. The returned subnets are in CIDR notation (e.g.,

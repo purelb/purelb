@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery"
@@ -55,6 +56,43 @@ func addressIndex(obj interface{}) ([]string, error) {
 		return []string{ep.Spec.Address}, nil
 	}
 	return nil, nil
+}
+
+// addressTaken reports whether something else claims ep's address, which
+// only an external IPAM can cause: another policy's object for it, or, in an
+// external group, a Service's address that isn't this policy's serviceRef.
+// Two policies sharing one Service's address are not a duplicate.
+func (r *Reconciler) addressTaken(ep *purelbv2.EgressEndpoints) bool {
+	objs, _ := r.endpointsIdx.ByIndex(idxAddress, ep.Spec.Address)
+	for _, o := range objs {
+		other := o.(*purelbv2.EgressEndpoints)
+		if other.Name != ep.Name && other.Spec.State != stateQuarantined &&
+			(other.Spec.SharedWith == nil || ep.Spec.SharedWith == nil) {
+			return true
+		}
+	}
+	if ep.Spec.SharedWith != nil || !r.alloc.PoolIsExternal(ep.Spec.ServiceGroup) {
+		return false
+	}
+	for _, o := range r.services.List() {
+		for _, ing := range o.(*corev1.Service).Status.LoadBalancer.Ingress {
+			if ing.IP == ep.Spec.Address {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// addressOwners are the keys of the policies with an EgressEndpoints for
+// address: one's change can make the others' AddressUnique change.
+func (r *Reconciler) addressOwners(address string) []string {
+	objs, _ := r.endpointsIdx.ByIndex(idxAddress, address)
+	var keys []string
+	for _, o := range objs {
+		keys = append(keys, r.ownerOf(o)...)
+	}
+	return keys
 }
 
 // cniEgressKinds are the CNI egress-gateway kinds whose policies may
@@ -156,6 +194,9 @@ func (r *Reconciler) nodeConditions(run *run, eps map[string]*purelbv2.EgressEnd
 	for _, name := range slices.Sorted(maps.Keys(eps)) {
 		ep := eps[name]
 		addr := ep.Spec.Address
+		if r.addressTaken(ep) {
+			add(condAddressUnique, reasonAddressInUse, addr, "")
+		}
 		for _, n := range sliceNodes(ep) {
 			if natConflicts[n] {
 				add(condDatapathCompatible, reasonNATOutgoingRequired, addr, n)
@@ -228,6 +269,8 @@ func (r *Reconciler) nodeConditions(run *run, eps map[string]*purelbv2.EgressEnd
 		f := found[k]
 		msg := strings.Join(slices.Sorted(maps.Keys(f.addrs)), ", ")
 		switch {
+		case f.reason == reasonAddressInUse:
+			msg += ": something else was given it too; check the external IPAM"
 		case f.reason == "TunnelModeMismatch":
 			msg += ": its nodes' tunnels use different encapsulations"
 		case f.reason == reasonNATOutgoingRequired && hide:
@@ -241,6 +284,15 @@ func (r *Reconciler) nodeConditions(run *run, eps map[string]*purelbv2.EgressEnd
 			msg += ": nodes " + strings.Join(slices.Sorted(maps.Keys(f.nodes)), ", ")
 		}
 		run.conds.fail(f.cond, f.reason, "%s", msg)
+	}
+	if f := found[condAddressUnique+"/"+reasonAddressInUse]; f != nil {
+		if c := apimeta.FindStatusCondition(run.p.status.Conditions, condAddressUnique); c == nil || c.Reason != reasonAddressInUse {
+			addrs := strings.Join(slices.Sorted(maps.Keys(f.addrs)), ", ")
+			logging.Info(r.logger, "op", "egressAddressInUse", "policy", run.p.ref.String(), "addresses", addrs,
+				"msg", "the external IPAM gave these addresses to something else too")
+			r.event(run.p.ref, nil, run.group, false, true, reasonAddressInUse,
+				"%s: something else was given it too; check the external IPAM", addrs)
+		}
 	}
 	if kinds := r.cniEgress.Load(); kinds != nil && len(*kinds) > 0 {
 		run.conds.fail(condCNIEgressPolicy, "CNIEgressPolicy",

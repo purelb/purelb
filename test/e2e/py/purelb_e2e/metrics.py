@@ -29,6 +29,7 @@ Two bugs from the bash suite are designed out here rather than fixed:
 
 from __future__ import annotations
 
+import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -199,6 +200,13 @@ def check_health_via_apiserver(core, namespace: str, pod: str, port: int, path: 
 def scrape_node(node_ip: str, port: int = METRICS_PORT) -> Snapshot:
     """Scrape an lbnodeagent, which serves on a hostPort."""
     return scrape_url(f"http://{_hostport(node_ip, port)}/metrics")
+
+
+def scrape_apiserver(context: str) -> Snapshot:
+    """Scrape the API server's own metrics (`kubectl get --raw /metrics`)."""
+    out = subprocess.run(["kubectl", "--context", context, "get", "--raw", "/metrics"],
+                         capture_output=True, text=True, check=True, timeout=60).stdout
+    return Snapshot.parse(out, "kube-apiserver")
 
 
 def scrape_pod_via_apiserver(core, namespace: str, pod: str, port: int = METRICS_PORT) -> Snapshot:

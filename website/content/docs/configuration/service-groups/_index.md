@@ -53,11 +53,11 @@ spec:
   namespaces: [tenant-a, tenant-a-staging]
   local:
     v4pools:
-    - subnet: 172.30.250.0/24
-      pool: 172.30.250.100-172.30.250.150
+    - subnet: 192.0.2.0/24
+      pool: 192.0.2.100-192.0.2.150
     v6pools:
-    - subnet: 2001:470:b8f3:250::/64
-      pool: 2001:470:b8f3:250::100-2001:470:b8f3:250::150
+    - subnet: 2001:db8:250::/64
+      pool: 2001:db8:250::100-2001:db8:250::150
 ```
 
 **By itself this is a default, not a boundary.** An annotation still overrides it in both directions: a Service in `tenant-a` may ask for another ServiceGroup, and a Service elsewhere may ask for this one. Adding `namespaces` to a live cluster therefore changes nothing that already works.

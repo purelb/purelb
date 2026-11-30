@@ -328,7 +328,7 @@ def test_vip_on_the_second_subnet_announces_on_that_nic(
     The announcer is forced with a pinned backend plus node-affinity,
     because the second subnet's OWN nodes are equally valid winners --
     my first version asserted the dual-homed node had won and failed
-    against purelb2-1, which was correct behaviour and the wrong
+    against a subnet-A node, which was correct behaviour and the wrong
     expectation.
     """
     node = dual_homed.node

@@ -209,8 +209,18 @@ func (p plugin) add(args *skel.CmdArgs) error {
 			"msg", "the sandbox names no Kubernetes pod; passed")
 		return result()
 	}
+	// The host-side device and the pod's MAC from the primary's result,
+	// else the device read from the pod's namespace.
+	host, mac := fromResult(c.conf.PrevResult, args.IfName)
+	if host == 0 {
+		host = hostDevice(args.Netns, args.IfName)
+	}
+	c.req.HostIfindex = host
+	if mac != ([6]byte{}) {
+		c.req.MAC = net.HardwareAddr(mac[:]).String()
+	}
 	logging.Debug(c.logger, "op", "cniAdd", "pod", c.pod(), "uid", c.req.UID, "container", args.ContainerID,
-		"ips", strings.Join(c.req.IPs, ","), "msg", "asking the agent")
+		"ips", strings.Join(c.req.IPs, ","), "hostIfindex", c.req.HostIfindex, "msg", "asking the agent")
 	if c.system() {
 		// Always passes (D35); the agent records the sandbox if it is
 		// there, and applies policies once it knows the pod.

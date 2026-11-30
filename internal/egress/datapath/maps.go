@@ -22,8 +22,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // Config is the node-wide part of the programs' configuration.
@@ -66,11 +68,21 @@ func (o *Objects) SetConfig(c Config) error {
 
 // Address is what a node knows of one egress address.
 type Address struct {
-	Held       bool   // this node announces or advertises it
-	WholeOwner uint64 // PerPod: the NodeID owning every port; 0: sliced
-	SliceSize  uint32 // a power of two; 0 when not held and not known
-	Base       uint16 // first slice port
-	Table      uint32 // the pool interface's routing table, for transit
+	Held bool // this node announces or advertises it
+	// Counted: the address has traffic counters. Only an address this node
+	// holds, or owns a slice of, is ever counted here; the counters are per
+	// CPU, so the others would cost possible CPUs x 64 bytes each for nothing.
+	Counted bool
+	// ServicePorts and ReservedPorts: the address has entries in svc_ports or
+	// reserved, so the programs look there; without them they skip both
+	// lookups. Set before the first entry is added, cleared only after the
+	// last is removed.
+	ServicePorts  bool
+	ReservedPorts bool
+	WholeOwner    uint64 // PerPod: the NodeID owning every port; 0: sliced
+	SliceSize     uint32 // a power of two; 0 when not held and not known
+	Base          uint16 // first slice port
+	Table         uint32 // the pool interface's routing table, for transit
 }
 
 // SetAddress installs or updates a.
@@ -79,15 +91,40 @@ func (o *Objects) SetAddress(a netip.Addr, v Address) error {
 	if !unknown && (v.SliceSize == 0 || v.SliceSize&(v.SliceSize-1) != 0 || v.SliceSize > 1<<15) {
 		return fmt.Errorf("slice size %d is not a power of two up to 32768", v.SliceSize)
 	}
-	e := egressAddrEntry{Held: b2u(v.Held), WholeOwner: v.WholeOwner, Base: v.Base, Table: v.Table}
+	e := egressAddrEntry{Flags: addrFlags(v), WholeOwner: v.WholeOwner, Base: v.Base, Table: v.Table}
 	if !unknown {
 		e.Shift = uint8(bits.TrailingZeros32(v.SliceSize))
 	}
 	k := addrKey(a)
-	if err := o.EnsureTraffic(a); err != nil {
+	if v.Counted {
+		if err := o.EnsureTraffic(a); err != nil {
+			return err
+		}
+	} else if err := ignoreNotExist(o.EgressTraffic.Delete(&k)); err != nil {
 		return err
 	}
 	return o.AddrCfg.Put(&k, &e)
+}
+
+// addr_entry flags (egress.c AF_*).
+const (
+	afHeld          = 0x01
+	afServicePorts  = 0x02
+	afReservedPorts = 0x04
+)
+
+func addrFlags(v Address) uint8 {
+	var f uint8
+	if v.Held {
+		f |= afHeld
+	}
+	if v.ServicePorts {
+		f |= afServicePorts
+	}
+	if v.ReservedPorts {
+		f |= afReservedPorts
+	}
+	return f
 }
 
 // EnsureTraffic adds a's traffic counters unless it has them. The programs
@@ -95,9 +132,23 @@ func (o *Objects) SetAddress(a netip.Addr, v Address) error {
 func (o *Objects) EnsureTraffic(a netip.Addr) error {
 	k := addrKey(a)
 	zero := make([]egressTraffic, ebpf.MustPossibleCPU())
-	err := o.EgressTraffic.Update(&k, zero, ebpf.UpdateNoExist)
+	err := percpuRetry(func() error { return o.EgressTraffic.Update(&k, zero, ebpf.UpdateNoExist) })
 	if errors.Is(err, ebpf.ErrKeyExist) {
 		return nil
+	}
+	return err
+}
+
+// percpuRetry runs update until it doesn't fail with ENOMEM, for at most
+// about 100 ms. A per-CPU map element is allocated without sleeping, from
+// per-CPU memory the kernel populates in the background, so adding
+// thousands in a row (a first apply's counters) can outrun it for a moment
+// (seen on 6.6 and 6.18 at the stated maximum scale).
+func percpuRetry(update func() error) error {
+	err := update()
+	for i := 0; errors.Is(err, unix.ENOMEM) && i < 100; i++ {
+		time.Sleep(time.Millisecond)
+		err = update()
 	}
 	return err
 }
@@ -137,13 +188,24 @@ func (o *Objects) RecoverAddresses() (map[netip.Addr]*AddressEntries, error) {
 	it := o.AddrCfg.Iterate()
 	for it.Next(&ak, &av) {
 		e := get(ak.Addr, ak.Family)
-		e.Address = Address{Held: av.Held != 0, WholeOwner: av.WholeOwner, Base: av.Base, Table: av.Table,
+		e.Address = Address{Held: av.Flags&afHeld != 0, ServicePorts: av.Flags&afServicePorts != 0,
+			ReservedPorts: av.Flags&afReservedPorts != 0, WholeOwner: av.WholeOwner, Base: av.Base, Table: av.Table,
 			SliceSize: 1 << av.Shift}
-		if av.Shift == 0 && av.Held == 0 && av.WholeOwner == 0 {
+		if av.Shift == 0 && av.Flags&afHeld == 0 && av.WholeOwner == 0 {
 			e.SliceSize = 0
 		}
 	}
 	if err := it.Err(); err != nil {
+		return nil, err
+	}
+	// Counters with no addr_cfg entry come back too, so they are pruned.
+	var tk egressAddrKey
+	var per []egressTraffic
+	ti := o.EgressTraffic.Iterate()
+	for ti.Next(&tk, &per) {
+		get(tk.Addr, tk.Family).Counted = true
+	}
+	if err := ti.Err(); err != nil {
 		return nil, err
 	}
 	var sk egressSliceKey
@@ -259,6 +321,58 @@ func (o *Objects) DeleteNode(id uint64, n Node) error {
 		}
 	}
 	return ignoreNotExist(o.Nodes.Delete(id))
+}
+
+// SyncNodes makes the maps hold want, given have (what they hold now), and
+// returns what they hold afterwards and whether any node changed. A node
+// whose write failed is left as it was in the result, so the next call
+// retries it. When any node changed, every node in want is written again:
+// two Nodes that swap addresses are updated one at a time, so for a while
+// both name the same address and only one of them can own it; writing
+// every node once the second update is in gives each address back to the
+// node that now has it.
+func (o *Objects) SyncNodes(have, want map[uint64]Node) (map[uint64]Node, bool, error) {
+	changed := len(have) != len(want)
+	for id, n := range have {
+		if w, ok := want[id]; !ok || !sameNode(n, w) {
+			changed = true
+		}
+	}
+	if !changed {
+		return have, false, nil
+	}
+	got := make(map[uint64]Node, len(have))
+	var errs []error
+	for id, n := range have {
+		if w, ok := want[id]; ok && sameNode(n, w) {
+			got[id] = n
+			continue
+		}
+		if err := o.DeleteNode(id, n); err != nil {
+			errs = append(errs, err)
+			got[id] = n
+		}
+	}
+	for id, n := range want {
+		if g, ok := got[id]; ok && !sameNode(g, n) {
+			continue // its delete failed
+		}
+		if err := o.SetNode(id, n); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		got[id] = n
+	}
+	// Past the map's size every further write fails alike: say why once.
+	if max := int(o.Nodes.MaxEntries()); len(want) > max && len(errs) > 0 {
+		errs = []error{fmt.Errorf("%d peer nodes, the node map holds %d: egress supports at most %d nodes; %d not written: %w",
+			len(want), max, max, len(want)-len(got), errs[0])}
+	}
+	return got, true, errors.Join(errs...)
+}
+
+func sameNode(a, b Node) bool {
+	return a.V4 == b.V4 && a.V6 == b.V6 && a.MAC.String() == b.MAC.String()
 }
 
 // ReadNodes reads the nodes, changing nothing.
@@ -422,6 +536,16 @@ func (o *Objects) MarkShift() (uint8, error) {
 		return 0, err
 	}
 	return v.MarkShift, nil
+}
+
+// PodBySrc reports whether the configuration has pl_pod_out find pods by
+// source address (netkit pods).
+func (o *Objects) PodBySrc() (bool, error) {
+	var v egressEgressConfig
+	if err := o.EgressCfg.Lookup(uint32(0), &v); err != nil {
+		return false, err
+	}
+	return v.PodBySrc != 0, nil
 }
 
 // PinnedMarkShift reads the mark field's byte from the configuration

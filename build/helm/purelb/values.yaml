@@ -330,7 +330,7 @@ egress:
   cni:
     confDir: /etc/cni/net.d
     binDir: /opt/cni/bin
-    # Measured resident 36-38 MiB on prox-purelb2.
+    # Measured resident 36-38 MiB on a flannel cluster.
     resources:
       limits:
         memory: 64Mi

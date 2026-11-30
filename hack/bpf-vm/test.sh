@@ -23,7 +23,9 @@
 # kernel tests only one of them. Run it before pushing a change to the BPF
 # program or the attacher: make bpf-vm-test.
 #
-#   BPF_VM_KERNELS  the kernels (names as kernels.sh takes them)
+#   BPF_VM_KERNELS  the kernels (names as kernels.sh takes them). 6.6.15 is the
+#                   verifier floor; 6.6.159 runs the tunnel tests on a 6.6 with
+#                   CVE-2025-40183 fixed, as egress requires
 #   BPF_VM_CACHE    where kernels are cached
 #   BPF_VM_LOGS     where each kernel's full console log is kept
 #
@@ -33,7 +35,7 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 HERE=hack/bpf-vm
-KERNELS=${BPF_VM_KERNELS:-debian-6.6.15 debian-6.12.111 debian-6.18.12-bpo ubuntu-6.8.0-146-generic ubuntu-6.17.0-1022-azure}
+KERNELS=${BPF_VM_KERNELS:-debian-6.6.15 mainline-6.6.159 debian-6.12.111 debian-6.18.12-bpo ubuntu-6.8.0-146-generic ubuntu-6.17.0-1022-azure}
 
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
@@ -78,7 +80,8 @@ for k in $KERNELS; do
 		TestPodTagSourceCheck TestPodTagNeighbourDiscovery TestPodTagHold TestNetnsPodDevices \
 		TestNetnsApplyDatapathPods TestIntervals TestNetnsPodStage TestNetnsPodStageHelper TestNetnsOutSrc \
 		TestNetnsSyncTargets TestNetnsSyncRules TestNetnsSrcValidMark TestSyncSteer TestNetnsWatchRules TestNetnsConntrack \
-		TestNetnsForeignMarks TestNetnsCtEvents TestNetnsFlowLog; do
+		TestNetnsForeignMarks TestNetnsCtEvents TestNetnsFlowLog \
+		TestVLANAndL2 TestIPv6ExtensionHeaders TestPodOutExtensionHeaders TestNetnsSlotRouting TestNetnsExternalRemote; do
 		if ! grep -q -- "--- PASS: $t" "$log"; then
 			result=FAIL
 		fi

@@ -138,7 +138,7 @@ func (r *Reconciler) handleEndpoints(inf cache.SharedIndexInformer) {
 	changed := func(oldObj, newObj interface{}) {
 		o, _ := unwrap(oldObj).(*purelbv2.EgressEndpoints)
 		n, _ := unwrap(newObj).(*purelbv2.EgressEndpoints)
-		for _, k := range r.ownerOf(firstNonNil(n, o)) {
+		for _, k := range r.endpointsOwners(firstNonNil(n, o)) {
 			r.enqueue(k, false)
 		}
 		if e, _ := firstNonNil(n, o).(*purelbv2.EgressEndpoints); e != nil {

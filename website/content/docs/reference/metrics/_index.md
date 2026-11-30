@@ -101,10 +101,13 @@ Metric | Type | Labels | Description
 `purelb_egress_packets_total` | Counter | `ip`, `direction`, `role` | Packets of an address on this node. `direction`: `out` or `return`. `role`: `pod_node` or `announcer`. Addresses of `Redacted` groups are left out. Read from the kernel every reconcile, so up to about 30 s old
 `purelb_egress_bytes_total` | Counter | `ip`, `direction`, `role` | The same, in bytes
 `purelb_egress_datapath_packets_total` | Counter | `reason`, `action`, `family` | Packets the egress programs handled. `action`: `pass` or `drop`
+`purelb_egress_hardening_drops_total` | Counter | `chain`, `family` | Packets the host hardening chains dropped. `chain`: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_in` (a non-node to this node's tunnel port)
 `purelb_egress_tunnel_peers_down` | Gauge | | Tunnel peers not answering this node's probes
 `purelb_egress_orphan_pins` | Gauge | | Objects still pinned after egress was turned off and removed
 `purelb_egress_nat_insert_failed_total` | Counter | `family` | eBPF stage: new flows dropped with no free port or a full table
+`purelb_egress_conntrack_insert_failed_total` | Counter | | Netfilter stage, while the pod stage runs: new connections conntrack refused (the kernel's `insert_failed`), as when a slice has no free port. Node-wide, not only egress
 `purelb_egress_nat_flows` | Gauge | | eBPF stage: NAT flows
+`purelb_egress_nat_gc_skipped_total` | Counter | | eBPF stage: idle flows the NAT cleanup kept because a packet used them after its scan (the same source port opened again)
 `purelb_egress_chain_reattached_total` | Counter | | eBPF stage: attached again at a chain's head after another program went ahead of it
 `purelb_egress_forward_blocked` | Gauge | `family` | 1 while new flows are marked but none reaches its SNAT
 `purelb_egress_mark_conflict` | Gauge | | 1 while another rule uses the mark byte and egress can't move
@@ -113,6 +116,12 @@ Metric | Type | Labels | Description
 `purelb_egress_conntrack_deleted_total` | Counter | `reason` | Conntrack entries deleted: `slotRetired`, `podDeleted`, `markMoved`, `teardown`
 `purelb_egress_cni_requests_total` | Counter | `op`, `result` | CNI plugin requests answered
 `purelb_egress_cni_add_duration_seconds` | Histogram | | How long a CNI ADD waited
+`purelb_egress_cni_add_waited_full_total` | Counter | | Selected pods' CNI ADDs that arrived while a full datapath apply ran, and waited for it
+`purelb_egress_datapath_run_duration_seconds` | Histogram | `kind` | How long each datapath run took. `kind`: `full` (a full apply) or `pod` (a pod pass: only what new or gone pods need)
+`purelb_egress_datapath_full_causes_total` | Counter | `cause` | Why full applies ran, each cause counted once per run: `start`, `spec` (the plan changed beyond its pods), `tunnel`, `rules`, `nft`, `addrs`, `links`, `search` (a pod whose device only a search finds), `fallback` (a pod pass fell short), `routes`, `marks`, `reconcile`, `retry`
+`purelb_egress_pods_tagged_total` | Counter | `by` | Pod devices tagged, by the kind of run: `pod` or `full`
+`purelb_egress_pod_pass_fallbacks_total` | Counter | `reason` | Pods a pod pass left to a full apply: `device` (the device the ADD named doesn't hold the pod's address, or is gone), `families` (not every address there yet), `error`
+`purelb_egress_pod_repairs_total` | Counter | `what` | What a full apply changed for a pod a pod pass had tagged: `entry`, `link` (both should stay 0); `pod_src`: stale source-address entries it removed; and `overtaken`: a program another went ahead of, attached again (a CNI attaching late)
 `purelb_egress_cni_snapshot_age_seconds` | Gauge | | Time since this agent wrote the CNI snapshot
 `purelb_egress_cni_unrecorded_pods` | Gauge | | Pods with no plugin record
 `purelb_egress_flow_log_events_total` | Counter | `event` | Flow log events

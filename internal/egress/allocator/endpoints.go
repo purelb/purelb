@@ -157,6 +157,7 @@ func (r *Reconciler) syncEndpoints(run *run, addrs []address) map[string]*purelb
 				Spec:       spec,
 			}
 			out[name] = want
+			r.creating[name] = want
 			r.write(owner, "EgressEndpoints/"+name, len(spec.Slices) > 0, func(ctx context.Context) error {
 				out, err := client.Create(ctx, want, metav1.CreateOptions{})
 				r.wrote(want.Name, out, err)
@@ -325,22 +326,45 @@ func reserveSlices(run *run) int {
 
 // Replay records egress's addresses in the pools after a rebuild, after
 // the Services: each Active address and tombstone under its owner key, a
-// shared address as a reference hold (D16).
+// shared address as a reference hold (D16). Each EgressEndpoints as the
+// allocator last left it: the informer can lag its own writes, and an
+// address it hasn't shown yet would otherwise look free and be given again.
 func (r *Reconciler) Replay(record func(pool, key string, ips []net.IP, reference bool) error) {
 	if !r.enabled {
 		return
 	}
-	eps, _ := r.endpoints.EgressEndpointses(r.namespace).List(labels.Everything())
-	for _, ep := range eps {
+	replay := func(ep *purelbv2.EgressEndpoints) {
 		if ep.Spec.State != stateActive && ep.Spec.State != stateQuarantined {
-			continue
+			return
 		}
 		ref := egress.PolicyRef{Kind: ep.Labels[egress.LabelKind], Namespace: ep.Labels[egress.LabelNamespace], Name: ep.Labels[egress.LabelName]}
 		ip := net.ParseIP(ep.Spec.Address)
 		if ip == nil || ref.Name == "" {
-			continue
+			return
 		}
 		_ = record(ep.Spec.ServiceGroup, egress.SidecarKey(ref, ep.Spec.Identity), []net.IP{ip}, ep.Spec.SharedWith != nil)
+	}
+	seen := map[string]bool{}
+	eps, _ := r.endpoints.EgressEndpointses(r.namespace).List(labels.Everything())
+	for _, ep := range eps {
+		seen[ep.Name] = true
+		if latest, ok := r.latestEndpoints(ep.Name); ok {
+			replay(latest)
+		}
+	}
+	// Written, not in the informer yet.
+	r.written.Range(func(k, v any) bool {
+		if name := k.(string); !seen[name] {
+			seen[name] = true
+			replay(v.(*purelbv2.EgressEndpoints))
+		}
+		return true
+	})
+	// Still being created.
+	for name, ep := range r.creating {
+		if !seen[name] {
+			replay(ep)
+		}
 	}
 }
 

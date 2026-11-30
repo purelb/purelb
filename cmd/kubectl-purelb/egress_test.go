@@ -230,3 +230,24 @@ func TestNodeConditionLevel(t *testing.T) {
 	assert.Equal(t, "FAIL", nodeConditionLevel(cond("DatapathReady", "ApplyFailed")))
 	assert.Equal(t, "FAIL", nodeConditionLevel(cond("DatapathCompatible", "ChainMissing")))
 }
+
+// A policy not Ready only because another outranks it, or with a warning
+// condition Ready ignores, is a WARN; anything else is a FAIL.
+func TestNotReadyLevel(t *testing.T) {
+	assert.Equal(t, "WARN", notReadyLevel([]string{"PolicyEffective: PartiallyOutranked"}))
+	assert.Equal(t, "WARN", notReadyLevel([]string{"PolicyEffective: PartiallyOutranked", "CNIEgressPolicy: CNIEgressPolicy"}))
+	assert.Equal(t, "WARN", notReadyLevel([]string{"PolicyEffective: Outranked", "UnderlayEncrypted: UnderlayUnencrypted"}))
+	assert.Equal(t, "FAIL", notReadyLevel([]string{"CNIEgressPolicy: CNIEgressPolicy", "Announced: NoAnnouncer"}))
+	assert.Equal(t, "FAIL", notReadyLevel([]string{"DatapathReady: Pending"}))
+	assert.Equal(t, "FAIL", notReadyLevel(nil))
+}
+
+// The warning egress-cleanup logged, from its JSON log lines.
+func TestCleanupWarning(t *testing.T) {
+	logs := []byte(`{"level":"info","msg":"Starting"}
+{"level":"info","op":"egressCleanup","node":"n1","warning":"the CNI's own configuration chains the plugin: remove it there"}
+{"level":"info","op":"egressCleanup","node":"n1","msg":"egress removed from this node"}
+`)
+	assert.Equal(t, "the CNI's own configuration chains the plugin: remove it there", cleanupWarning(logs))
+	assert.Empty(t, cleanupWarning([]byte(`{"msg":"egress removed from this node"}`+"\nnot json\n")))
+}

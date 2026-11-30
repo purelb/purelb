@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -125,6 +126,53 @@ func TestNetnsSyncTargets(t *testing.T) {
 	require.NoError(t, SyncTargets(h.nl, Targets{}))
 	for _, table := range []int{TunnelTable, ProhibitTable, ReplyTable} {
 		assert.Empty(t, targetDump(t, h, table), "table %d", table)
+	}
+}
+
+// What the kernel does with the rules and tables together, in both families
+// (ip route get): a slot's mark leaves by the tunnel, a thrown destination by
+// the underlay, and that includes the outer packet, whose destination is
+// another node: routed back into the tunnel it would loop. A slot with no
+// holder is refused.
+func TestNetnsSlotRouting(t *testing.T) {
+	netnsOrSkip(t)
+	h := newHost(t, "node")
+	for _, name := range []string{"tun", "eth0"} {
+		require.NoError(t, h.nl.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}))
+		require.NoError(t, h.nl.LinkSetUp(h.link(t, name)))
+	}
+	tun, eth0 := h.link(t, "tun").Attrs().Index, h.link(t, "eth0").Attrs().Index
+	h.addr(t, "eth0", "10.0.0.1/24")
+	h.addr(t, "eth0", "fd00::1/64")
+	h.addr(t, "tun", "192.0.2.1/32")
+	h.addr(t, "tun", "2001:db8::1/128")
+	h.route(t, &netlink.Route{Dst: cidr("0.0.0.0/0"), LinkIndex: eth0, Gw: net.ParseIP("10.0.0.254")})
+	h.route(t, &netlink.Route{Dst: cidr("::/0"), LinkIndex: eth0, Gw: net.ParseIP("fd00::fe")})
+	require.NoError(t, SyncTargets(h.nl, Targets{Tunnel: tun, MTU4: 1400, MTU6: 1380, Throws: []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.2/32"), netip.MustParsePrefix("fd00::2/128")}}))
+	const tunnelSlot, heldSlot = 3, 4
+	require.NoError(t, SyncRules(h.nl, 8, []MarkRule{{PrefSlot, tunnelSlot, TunnelTable}, {PrefSlot, heldSlot, ProhibitTable}}))
+
+	for _, c := range []struct{ server, node string }{{"203.0.113.9", "10.0.0.2"}, {"2001:db8:1::9", "fd00::2"}} {
+		get := func(dst string, slot uint32) (int, error) {
+			routes, err := h.nl.RouteGetWithOptions(net.ParseIP(dst), &netlink.RouteGetOptions{Mark: slot << 8})
+			if err != nil {
+				return 0, err
+			}
+			require.Len(t, routes, 1)
+			return routes[0].LinkIndex, nil
+		}
+		dev, err := get(c.server, 0)
+		require.NoError(t, err)
+		assert.Equal(t, eth0, dev, "%s unmarked: main", c.server)
+		dev, err = get(c.server, tunnelSlot)
+		require.NoError(t, err)
+		assert.Equal(t, tun, dev, "%s on a slot: the tunnel", c.server)
+		dev, err = get(c.node, tunnelSlot)
+		require.NoError(t, err)
+		assert.Equal(t, eth0, dev, "%s, the outer packet on a slot: the underlay, never back into the tunnel", c.node)
+		_, err = get(c.server, heldSlot)
+		assert.Error(t, err, "%s with no holder: refused", c.server)
 	}
 }
 
@@ -248,9 +296,10 @@ func TestSyncSteer(t *testing.T) {
 	assert.Equal(t, []uint64{2}, get(3))
 }
 
-// CtFlows lists only the entries of one mark field value, both families,
-// each with its original source; CtDelete removes one, CtFlush the rest,
-// and entries of other values, or outside the field, stay.
+// CtFlows lists only the default zone's entries of one mark field value,
+// both families, each with its original source; CtDelete removes one,
+// CtDeleteFlows the rest, and entries of other values, outside the field,
+// or in another zone (Antrea's OVS marks its own, zone 65520) stay.
 func TestNetnsConntrack(t *testing.T) {
 	netnsOrSkip(t)
 	h := newHost(t, "node")
@@ -279,11 +328,59 @@ func TestNetnsConntrack(t *testing.T) {
 		sort.Strings(out)
 		return out
 	}
+	// zoned is a UDP entry of mark 0x0300 in zone 65520, or, with dir, in
+	// zone 7 for that direction only (the library creates no zone).
+	zoned := func(src string, sport uint16, dir uint16) error {
+		tuple := func(typ int, s, d string, sp, dp uint16, zone bool) *nl.RtAttr {
+			t := nl.NewRtAttr(typ|unix.NLA_F_NESTED, nil)
+			ip := t.AddRtAttr(nl.CTA_TUPLE_IP|unix.NLA_F_NESTED, nil)
+			ip.AddRtAttr(nl.CTA_IP_V4_SRC, net.ParseIP(s).To4())
+			ip.AddRtAttr(nl.CTA_IP_V4_DST, net.ParseIP(d).To4())
+			pr := t.AddRtAttr(nl.CTA_TUPLE_PROTO|unix.NLA_F_NESTED, nil)
+			pr.AddRtAttr(nl.CTA_PROTO_NUM, []byte{unix.IPPROTO_UDP})
+			pr.AddRtAttr(nl.CTA_PROTO_SRC_PORT, nl.BEUint16Attr(sp))
+			pr.AddRtAttr(nl.CTA_PROTO_DST_PORT, nl.BEUint16Attr(dp))
+			if zone {
+				t.AddRtAttr(ctaTupleZone, nl.BEUint16Attr(7))
+			}
+			return t
+		}
+		req := ctRequest(nl.IPCTNL_MSG_CT_NEW, unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK, unix.AF_INET)
+		req.AddData(tuple(nl.CTA_TUPLE_ORIG, src, "192.0.2.1", sport, 53, dir == nl.CTA_TUPLE_ORIG))
+		req.AddData(tuple(nl.CTA_TUPLE_REPLY, "192.0.2.1", src, 53, sport, dir == nl.CTA_TUPLE_REPLY))
+		req.AddData(nl.NewRtAttr(nl.CTA_TIMEOUT, nl.BEUint32Attr(300)))
+		req.AddData(nl.NewRtAttr(nl.CTA_MARK, nl.BEUint32Attr(0x0300)))
+		if dir == 0 {
+			req.AddData(nl.NewRtAttr(nl.CTA_ZONE, nl.BEUint16Attr(65520)))
+		}
+		_, err := req.Execute(unix.NETLINK_NETFILTER, 0)
+		return err
+	}
 	require.NoError(t, h.in(func() error {
 		return errors.Join(flow("10.0.0.5", "192.0.2.1", 1000, 0x0300), flow("10.0.0.6", "192.0.2.1", 1001, 0x0300),
 			flow("fd00::5", "2001:db8::1", 1002, 0x0300), flow("10.0.0.7", "192.0.2.1", 1003, 0x0400),
-			flow("10.0.0.8", "192.0.2.1", 1004, 0x0003), flow("10.0.0.9", "192.0.2.1", 1005, 0x10300))
+			flow("10.0.0.8", "192.0.2.1", 1004, 0x0003), flow("10.0.0.9", "192.0.2.1", 1005, 0x10300),
+			zoned("10.0.0.20", 1006, 0), zoned("10.0.0.21", 1007, nl.CTA_TUPLE_ORIG),
+			zoned("10.0.0.22", 1008, nl.CTA_TUPLE_REPLY))
 	}))
+	zones := func() []string { // every entry of mark 0x0300, any zone
+		var out []string
+		require.NoError(t, h.in(func() error {
+			fs, err := netlink.ConntrackTableList(netlink.ConntrackTable, unix.AF_INET)
+			for _, f := range fs {
+				if f.Mark == 0x0300 && f.Forward.SrcIP.Equal(net.ParseIP("10.0.0.20")) {
+					out = append(out, fmt.Sprintf("%s zone %d", f.Forward.SrcIP, f.Zone))
+				}
+				if f.Mark == 0x0300 && (f.Forward.SrcIP.Equal(net.ParseIP("10.0.0.21")) || f.Forward.SrcIP.Equal(net.ParseIP("10.0.0.22"))) {
+					out = append(out, f.Forward.SrcIP.String())
+				}
+			}
+			return err
+		}))
+		sort.Strings(out)
+		return out
+	}
+	require.Equal(t, []string{"10.0.0.20 zone 65520", "10.0.0.21", "10.0.0.22"}, zones(), "the zoned entries exist")
 
 	assert.Equal(t, []string{"10.0.0.5", "10.0.0.6", "10.0.0.9", "fd00::5"}, srcs(8, 3),
 		"the field's value 3, whatever is outside the field")
@@ -298,8 +395,17 @@ func TestNetnsConntrack(t *testing.T) {
 		return err
 	}), "a second delete of the same entry is no error")
 	assert.Equal(t, []string{"10.0.0.5", "10.0.0.6", "10.0.0.9"}, srcs(8, 3))
-	require.NoError(t, h.in(func() error { return errors.Join(CtFlush(8, 3), CtFlush(8, 3)) }))
+	require.NoError(t, h.in(func() error {
+		fs, err := CtFlows(8, 3)
+		n, derr := CtDeleteFlows(fs)
+		if err == nil && n != 3 {
+			err = fmt.Errorf("deleted %d, want the 3 left in zone 0", n)
+		}
+		_, again := CtDeleteFlows(fs)
+		return errors.Join(err, derr, again)
+	}), "the rest; deleting them again is no error")
 	assert.Empty(t, srcs(8, 3))
 	assert.Equal(t, []string{"10.0.0.7"}, srcs(8, 4), "another value stays")
 	assert.Equal(t, []string{"10.0.0.8"}, srcs(0, 3))
+	assert.Equal(t, []string{"10.0.0.20 zone 65520", "10.0.0.21", "10.0.0.22"}, zones(), "another zone's entries stay")
 }
