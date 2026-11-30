@@ -73,15 +73,19 @@ func TestWatchDADAnnouncesAfterPass(t *testing.T) {
 func TestWatchDADFailure(t *testing.T) {
 	ip := net.ParseIP("2001:db8::11")
 	key := renewalKey("ns/svc", ip.String())
+	yes, no := true, false
 	for _, tc := range []struct {
 		name    string
 		states  []dadState
+		deleted []bool // the deletions seen; nil: no subscription
 		ours    bool
 		failure bool
 	}{
-		{"deleted by the kernel while announced", []dadState{dadTentative, dadGone}, true, true},
-		{"permanent, flagged failed", []dadState{dadTentative, dadFailedState}, true, true},
-		{"withdrawn here", []dadState{dadTentative, dadGone}, false, false},
+		{"deleted by the kernel's DAD while announced", []dadState{dadTentative, dadGone}, []bool{yes}, true, true},
+		{"gone, no subscription", []dadState{dadTentative, dadGone}, nil, true, true},
+		{"gone, no deletion seen", []dadState{dadTentative, dadGone}, []bool{}, true, true},
+		{"permanent, flagged failed", []dadState{dadTentative, dadFailedState}, []bool{}, true, true},
+		{"withdrawn here", []dadState{dadTentative, dadGone}, []bool{no}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sc := &syncCounter{}
@@ -89,6 +93,7 @@ func TestWatchDADFailure(t *testing.T) {
 			if tc.ours {
 				a.announced.Store(key, struct{}{})
 			}
+			a.dadDeletes = deletesSeen(tc.deleted)
 			before := ptu.ToFloat64(dadFailures)
 			a.dadState = dadSequence(tc.states...)
 			var sent atomic.Int32
@@ -121,6 +126,48 @@ func TestWatchDADFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deletesSeen answers addrDeletes with the deletions given; nil: no
+// subscription.
+func deletesSeen(deleted []bool) func(netlink.Link, net.IP, <-chan struct{}) <-chan bool {
+	return func(netlink.Link, net.IP, <-chan struct{}) <-chan bool {
+		if deleted == nil {
+			return nil
+		}
+		ch := make(chan bool, len(deleted))
+		for _, d := range deleted {
+			ch <- d
+		}
+		return ch
+	}
+}
+
+// A tentative address another program removed (netplan apply, a network
+// manager) failed no DAD: no backoff, no failure counted, and every
+// Service is synced again at once, which adds it back.
+func TestWatchDADRemovedByAnotherProgram(t *testing.T) {
+	ip := net.ParseIP("2001:db8::14")
+	key := renewalKey("ns/svc", ip.String())
+	sc := &syncCounter{}
+	a := &announcer{logger: log.NewNopLogger(), client: sc}
+	a.announced.Store(key, struct{}{})
+	a.dadState = dadSequence(dadTentative, dadGone)
+	a.dadDeletes = deletesSeen([]bool{false})
+	before := ptu.ToFloat64(dadFailures)
+	var sent atomic.Int32
+	a.watchDAD(nil, ip, key, func() { sent.Add(1) })
+	require.Eventually(t, func() bool {
+		_, busy := a.dadWatching.Load(ip.String())
+		return !busy
+	}, 5*time.Second, 10*time.Millisecond)
+	_, failed := a.dadFailed.Load(ip.String())
+	assert.False(t, failed, "not a DAD failure")
+	waiting, _ := a.inDADBackoff(ip)
+	assert.False(t, waiting)
+	assert.Equal(t, before, ptu.ToFloat64(dadFailures))
+	assert.Equal(t, int32(1), sc.n.Load(), "synced at once to add it back")
+	assert.Zero(t, sent.Load(), "never announced")
 }
 
 // An election move is the common failure: the new winner adds the
@@ -208,9 +255,11 @@ func TestAnnounceLocalWithdrawsDuringDADBackoff(t *testing.T) {
 
 // On the kernel: a veth pair, one end owning an address, the other adding
 // it with DAD. A finite-lifetime address that fails is deleted by the
-// kernel; a permanent one keeps IFA_F_DADFAILED; both are recorded as
-// failures and never announced. An address no one else has is announced
-// once it leaves tentative. Needs CAP_NET_ADMIN.
+// kernel, its deletion flagged IFA_F_DADFAILED; a permanent one keeps
+// the flag; both are recorded as failures and never announced. An
+// address no one else has is announced once it leaves tentative. One
+// removed while tentative by another program is no failure and is added
+// back by the sync that follows. Needs CAP_NET_ADMIN.
 func TestDADOnTheKernel(t *testing.T) {
 	a1, b1 := dadVeth(t, "purelb-dada", "purelb-dadb")
 
@@ -218,43 +267,80 @@ func TestDADOnTheKernel(t *testing.T) {
 		require.NoError(t, addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
 			AddressOptions{SkipDAD: true}))
 	}
-	watch := func(ip string, opts AddressOptions) (*announcer, *atomic.Int32) {
+	// watch adds ip with DAD and follows it, removing it at once (as
+	// netplan apply would) when remove is set. deleted is what a second
+	// subscription saw of its deletion: nil none, else whether it carried
+	// IFA_F_DADFAILED.
+	type watched struct {
+		a       *announcer
+		sent    *atomic.Int32
+		deleted *bool
+	}
+	watch := func(ip string, opts AddressOptions, remove bool) watched {
 		a := &announcer{logger: log.NewNopLogger(), client: &syncCounter{}}
 		key := renewalKey("ns/svc", ip)
 		a.announced.Store(key, struct{}{})
-		require.NoError(t, addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, a1, opts))
+		done := make(chan struct{})
+		defer close(done)
+		seen := addrDeletes(a1, net.ParseIP(ip), done)
+		require.NotNil(t, seen, "subscribed")
+		ipNet := net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}
+		require.NoError(t, addNetworkWithOptions(ipNet, a1, opts))
 		require.Equal(t, dadTentative, addrDADState(a1, net.ParseIP(ip)), "%s: tentative after the add", ip)
 		var sent atomic.Int32
 		a.watchDAD(a1, net.ParseIP(ip), key, func() { sent.Add(1) })
+		if remove {
+			require.NoError(t, netlink.AddrDel(a1, &netlink.Addr{IPNet: &ipNet}))
+		}
 		require.Eventually(t, func() bool {
 			_, busy := a.dadWatching.Load(ip)
 			return !busy
 		}, dadWait+time.Second, 50*time.Millisecond)
-		return a, &sent
+		w := watched{a: a, sent: &sent}
+		select {
+		case d := <-seen:
+			w.deleted = &d
+		case <-time.After(time.Second):
+		}
+		return w
 	}
 
+	finite := AddressOptions{ValidLft: 300, PreferedLft: 300}
 	t.Run("finite lifetime, duplicate", func(t *testing.T) {
 		owner("2001:db8:dad::1")
-		a, sent := watch("2001:db8:dad::1", AddressOptions{ValidLft: 300, PreferedLft: 300})
-		_, failed := a.dadFailed.Load("2001:db8:dad::1")
+		w := watch("2001:db8:dad::1", finite, false)
+		_, failed := w.a.dadFailed.Load("2001:db8:dad::1")
 		assert.True(t, failed)
-		assert.Zero(t, sent.Load())
+		assert.Zero(t, w.sent.Load())
 		assert.Equal(t, dadGone, addrDADState(a1, net.ParseIP("2001:db8:dad::1")), "the kernel deleted it")
+		require.NotNil(t, w.deleted, "the deletion was seen")
+		assert.True(t, *w.deleted, "the kernel's DAD deletion carries IFA_F_DADFAILED")
 	})
 	t.Run("permanent, duplicate", func(t *testing.T) {
 		owner("2001:db8:dad::2")
-		a, sent := watch("2001:db8:dad::2", AddressOptions{})
-		_, failed := a.dadFailed.Load("2001:db8:dad::2")
+		w := watch("2001:db8:dad::2", AddressOptions{}, false)
+		_, failed := w.a.dadFailed.Load("2001:db8:dad::2")
 		assert.True(t, failed)
-		assert.Zero(t, sent.Load())
+		assert.Zero(t, w.sent.Load())
 		assert.Equal(t, dadFailedState, addrDADState(a1, net.ParseIP("2001:db8:dad::2")))
 	})
 	t.Run("unique", func(t *testing.T) {
-		a, sent := watch("2001:db8:dad::3", AddressOptions{ValidLft: 300, PreferedLft: 300})
-		_, failed := a.dadFailed.Load("2001:db8:dad::3")
+		w := watch("2001:db8:dad::3", finite, false)
+		_, failed := w.a.dadFailed.Load("2001:db8:dad::3")
 		assert.False(t, failed)
-		assert.Equal(t, int32(1), sent.Load(), "announced after DAD")
+		assert.Equal(t, int32(1), w.sent.Load(), "announced after DAD")
 		assert.Equal(t, dadPassed, addrDADState(a1, net.ParseIP("2001:db8:dad::3")))
+	})
+	t.Run("removed while tentative", func(t *testing.T) {
+		before := ptu.ToFloat64(dadFailures)
+		w := watch("2001:db8:dad::4", finite, true)
+		require.NotNil(t, w.deleted, "the deletion was seen")
+		assert.False(t, *w.deleted, "a removal carries no IFA_F_DADFAILED")
+		_, failed := w.a.dadFailed.Load("2001:db8:dad::4")
+		assert.False(t, failed, "not a DAD failure")
+		assert.Equal(t, before, ptu.ToFloat64(dadFailures))
+		assert.Equal(t, int32(1), w.a.client.(*syncCounter).n.Load(), "synced at once to add it back")
+		assert.Zero(t, w.sent.Load())
 	})
 }
 

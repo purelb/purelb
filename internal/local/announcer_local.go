@@ -168,6 +168,8 @@ type announcer struct {
 	dadWatching sync.Map // map[string]struct{}
 	// dadState replaces addrDADState in tests.
 	dadState func(netlink.Link, net.IP) dadState
+	// dadDeletes replaces addrDeletes in tests.
+	dadDeletes func(netlink.Link, net.IP, <-chan struct{}) <-chan bool
 }
 
 // addressRenewal holds the state needed to periodically refresh an address
