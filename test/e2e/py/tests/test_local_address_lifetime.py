@@ -45,6 +45,7 @@ at 150s, so a short wait passes whether or not the timer was cancelled.
 from __future__ import annotations
 
 import ipaddress
+import threading
 import time
 from typing import Dict, List
 
@@ -274,6 +275,43 @@ def test_ipv6_dad_failure_withdraws_and_retries(
                                                          "purelb.io/announcing-IPv6") or "") or None,
             timeout=30, description="the winner's announcing slot to return")
         assert nodes.echo_json(topo.node_ips, vip)["pod"], f"{vip} announced but not serving"
+
+        # Removed while tentative by another program (netplan apply, a
+        # network manager): no DAD failure. Only the kernel's own DAD
+        # deletion carries IFA_F_DADFAILED; the winner adds the address
+        # back at once, with no backoff, event or count. A loop on the
+        # winner deletes it the moment it shows up tentative.
+        placed = nodes.address_detail(topo.node_ips[winner], vip)
+        assert placed is not None, f"{vip} not on {winner}"
+        cluster.delete_service(NAMESPACE, "echo-lb-dad-conflict")
+        wait_until(lambda: not nodes.nodes_with_address(topo.node_ips, vip) or None,
+                   timeout=45, description=f"{vip} to be withdrawn")
+        failed = agent_metrics(winner).counter(DAD_FAILURES)
+        removed: List[str] = []
+        remover = threading.Thread(target=lambda: removed.append(nodes.ssh(
+            topo.node_ips[winner],
+            f"timeout 30 sh -c 'until ip -6 -o addr show dev {placed.interface} to {vip}/128 | grep -q tentative; "
+            f"do sleep 0.02; done; sudo ip -6 addr del {placed.cidr} dev {placed.interface} && echo removed-tentative'",
+            timeout=40, check=False)))
+        remover.start()
+        lb_service("echo-lb-dad-removed", ["IPv6"], annotations=pin)
+        remover.join(45)
+        assert removed and "removed-tentative" in removed[0], f"the address was never removed while tentative: {removed}"
+        holder, _ = wait_until(lambda: nodes.announcing_node(topo.node_ips, vip),
+                               timeout=15, interval=0.5, description=f"{vip} added back and announced")
+        assert holder == winner, f"{vip} moved to {holder}"
+        assert nodes.echo_json(topo.node_ips, vip)["pod"], f"{vip} announced but not serving"
+        assert agent_metrics(winner).counter(DAD_FAILURES) == failed, "a removal counted as a DAD failure"
+        uid = cluster.core.read_namespaced_service("echo-lb-dad-removed", NAMESPACE).metadata.uid
+        assert not [e for e in cluster.core.list_namespaced_event(
+            NAMESPACE, field_selector=f"involvedObject.uid={uid}").items
+            if e.reason == "DADFailed"], "DADFailed raised for an address another program removed"
+        text = cluster.pod_logs(
+            cluster.purelb_namespace,
+            cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", winner).metadata.name,
+            log_window, container="lbnodeagent")
+        assert any("removed while tentative by something other than DAD" in line and vip in line
+                   for line in text.splitlines()), f"{winner} didn't log the removal of {vip}"
     finally:
         if conflict:
             nodes.ssh(host, f"sudo ip netns del {CONFLICT_NS}", check=False)
