@@ -1,0 +1,75 @@
+---
+title: "Uninstall"
+description: "Remove PureLB from a cluster, and the few things it leaves on each node."
+weight: 50
+---
+
+LoadBalancer Services keep their addresses in their status after PureLB is removed, but no node announces them any more. Delete them, or move them to another load balancer, first.
+
+## Before you uninstall
+
+Do these in order, whichever way PureLB was installed.
+
+1. **Egress.** If any LBNodeAgent enables [egress]({{< relref "/docs/configuration/egress" >}}), delete your Egress and ClusterEgress policies, then set `spec.egress.enabled: false` on every LBNodeAgent. Wait until no node reports egress programmed (the `PROGRAMMED` column is empty on every row):
+
+   ```sh
+   kubectl get egressnodestates -o custom-columns=NODE:.metadata.name,PROGRAMMED:.status.programmed
+   ```
+
+   The Helm chart's pre-delete hook does the disabling and the waiting for you, but not the policy deletion.
+
+2. **BGP.** Delete your BGPConfigurations while k8gobgp is still running:
+
+   ```sh
+   kubectl delete bgpconfig --all -A
+   ```
+
+   k8gobgp holds a finalizer on each one and removes it when the object is deleted. If k8gobgp is gone first, the object, its CRD and the `purelb-system` namespace stay `Terminating` until the finalizer is removed by hand.
+
+## Manifest install
+
+Delete the manifest you installed. It contains the CRDs, so they go too, and with them every ServiceGroup and LBNodeAgent:
+
+```sh
+VERSION=v0.17.0   # the release you installed
+kubectl delete --ignore-not-found \
+    -f https://github.com/purelb/purelb/releases/download/${VERSION}/install-${VERSION}.yaml
+```
+
+Use the `-noegress` or `-nobgp` file if that is what you installed. `--ignore-not-found` is needed because the manifest deletes the CRDs before the default LBNodeAgent, which goes with its CRD.
+
+## Helm install
+
+```sh
+helm uninstall purelb --namespace purelb-system --wait
+```
+
+Helm never deletes the CRDs it installed, and leaves the namespace. Remove them:
+
+```sh
+VERSION=v0.17.0   # the chart's release
+kubectl delete --ignore-not-found \
+    -f https://github.com/purelb/purelb/releases/download/${VERSION}/install-crds-${VERSION}.yaml
+kubectl delete namespace purelb-system
+```
+
+## What stays on each node
+
+Kubernetes never removes host directories that pods mounted, and the node agent doesn't remove its dummy interface when it stops. After an uninstall each node keeps:
+
+| Left on the node | From | Install methods |
+|---|---|---|
+| The dummy interface (`kube-lb0`, or the LBNodeAgent's `dummyInterface`), with no addresses | node agent | all |
+| `/run/purelb/cni-status.json` and `/run/purelb` | egress's `purelb-cni` | everything |
+| `/var/lib/purelb`, empty | egress | everything |
+| `/sys/fs/bpf/purelb`, empty | egress | everything |
+
+None of them affects the node. `/run` and the BPF filesystem are cleared at reboot. To remove them now, run on each node:
+
+```sh
+sudo ip link delete kube-lb0
+sudo rm -f /run/purelb/cni-status.json
+sudo rmdir /run/purelb /var/lib/purelb /sys/fs/bpf/purelb
+```
+
+`rmdir` removes only empty directories. If it reports one isn't empty, egress wasn't turned off on that node before the uninstall, and the node may still have egress's programs, CNI chain entry and plugin. `kubectl purelb egress cleanup --node <node>` removes them, but it runs the installed agent's image, so it needs PureLB installed: reinstall the same release, run it, then uninstall again.

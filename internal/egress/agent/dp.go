@@ -86,6 +86,8 @@ type dpWant struct {
 	leaving bool
 	// ebpf: the node runs the eBPF pod stage (design 6.1, 6.4).
 	ebpf bool
+	// session is the egress session the plan is of (session.seq).
+	session uint64
 }
 
 // dpPool is one pool interface and the families placed on it.
@@ -104,8 +106,6 @@ type dpNode struct {
 // tunnel and the links attached to it.
 type dpState struct {
 	nl *netlink.Handle
-	// trafficEnsured are the addresses whose traffic counters exist.
-	trafficEnsured map[netip.Addr]bool
 	// pinRoot is where links and maps are pinned when it is a bpffs
 	// (bpfpin.Dir; tests use their own); pinDir is pinRoot once it was.
 	pinRoot string
@@ -116,6 +116,11 @@ type dpState struct {
 	tun     netlink.Link
 	links   map[string]link.Link
 	linkIfs map[string]int // each link's interface
+	// podDevs is what was read of the pod devices' peers; linkAt is when
+	// each pl_pod_tag link was attached here, which decides whether an
+	// apply checks it is still at its chain's head (headWatch).
+	podDevs datapath.PodDevCache
+	linkAt  map[string]time.Time
 	// unparsed are the uplinks pl_announce can't parse, as last logged.
 	unparsed map[string]bool
 	// encryption is the node-to-node encryption last found (D30).
@@ -141,17 +146,52 @@ type dpState struct {
 	// tagged are the pod devices last installed whole, entry and program,
 	// by pod address: what a CNI ADD may count on (§8.1).
 	tagged map[netip.Addr]datapath.PodDev
+	// tagDevs are those pods' devices, by pod address; tagSeq the device
+	// reads they rest on (PodDevCache.Seq).
+	tagDevs map[netip.Addr]datapath.PodDevice
+	tagSeq  map[netip.Addr]uint64
+	// disproved are devices CNI ADDs named whose peers didn't hold the
+	// pod's addresses when read: left to a full apply's search.
+	disproved map[int]bool
+	// lastPodPass is when a pod pass last tagged or removed a pod.
+	lastPodPass time.Time
+	// linkChecks are how many of headCheckAt each pod link has had;
+	// checkTimer pokes the datapath when the next is due (armChecks).
+	linkChecks map[string]int
+	checkTimer *time.Timer
+	// byPass are the pod devices a pod pass tagged, with the entry last
+	// written for each (a later full apply's plan may change it); repairing
+	// is set for a full apply that may count what it repairs of theirs (not
+	// a session's first, nor one a fallback, a search or another's table
+	// change owed), and repairs what it did (podRepairs).
+	byPass    map[int]datapath.PodDev
+	repairing bool
+	repairs   []string
+	// retry is the datapath retry's last backoff (retryAfter), 0 once a
+	// full apply left nothing waiting.
+	retry time.Duration
+	// flowsOwed: pods went since the flows were last synced (gone pods'
+	// flows deleted, drains counted), at most once a second
+	// (flowsEvery); flowsAt is when they were last.
+	flowsOwed  bool
+	flowsAt    time.Time
+	flowsTimer bool
+	// reconcileHeld is since when the reconcile's full apply has been held
+	// for pods (holdReconcile); zero when it isn't.
+	reconcileHeld time.Time
+	// tableGen counts the table's writes (a pod pass's elements aren't
+	// one): the forward check's windows follow it.
+	tableGen uint64
 	// podIPs are the pods' addresses last applied; gone those of pods
 	// since gone whose flows aren't deleted yet.
 	podIPs map[netip.Addr]bool
 	gone   map[netip.Addr]bool
 	// shift is the mark byte in use (D18), from the pins until the
 	// pod-node state is planned; movedFrom the one it left, whose flows
-	// aren't reset yet; marks the other rules' mark uses as last read, and
-	// markConflict their conflict with it.
+	// aren't reset yet; markConflict the other rules' conflict with it
+	// (their uses: Agent.foreignMarks).
 	shift        uint8
 	movedFrom    *uint8
-	marks        *markRead
 	markConflict string
 	// prohibited are the slots routed to prohibit; fwd each family's
 	// flow window, IPv4 then IPv6, and forwardBlocked the families
@@ -170,6 +210,10 @@ type dpState struct {
 	// portlessRead that this session has read pod_portless once.
 	insertFailed [2]uint64
 	portlessRead bool
+	// ctInsertFailed is conntrack's insert_failed at the last read,
+	// ctInsertRead that this pod stage has read it once (netfilter stage).
+	ctInsertFailed uint64
+	ctInsertRead   bool
 	// applied is the desired state last applied whole, and cluster its
 	// cluster networks; repointed the slots a leaving apply sent to the
 	// tunnel, with their holders.
@@ -192,13 +236,14 @@ func (a *Agent) syncDatapath() {
 	if s == nil || !s.synced.Load() {
 		return
 	}
-	w := dpWant{spec: s.spec, self: a.node, hold: a.syncHoldings(s)}
+	w := dpWant{spec: s.spec, self: a.node, hold: a.syncHoldings(s), session: s.seq}
 	if r := a.stage.Load(); r != nil && r.stage == cnisock.StageBypassed {
 		w.ebpf = true
 	}
 	w.pools = w.hold.pools
 	a.shared = w.hold.shared
 	a.syncPlacement(w.hold)
+	a.markEgressReady(s, w.hold)
 	if !maps.Equal(a.faults, w.hold.faults) {
 		a.faults = w.hold.faults
 		a.add(keyNode, false)
@@ -237,37 +282,135 @@ func (a *Agent) syncDatapath() {
 		}
 		return 0
 	})
-	a.runner.submit(func() {
-		c, err := a.apply(w)
-		h := health(a.dp, w, err)
-		h.unreachable, h.probed = a.unreachable(a.dp)
-		a.health.Store(h)
-		a.publishMetrics(a.dp, w.hold.redacted, len(h.unreachable))
-		if err != nil {
-			logging.Info(a.logger, "op", "egressDatapath", "node", a.node, "error", err,
-				"msg", "the egress datapath is not ready; retrying")
-			time.AfterFunc(datapathRetry, func() { a.add(keyDatapath, false) })
-		} else {
-			// Installed: the generations it covers may be acked, and the
-			// addresses it holds placed.
-			acks := slices.Clone(w.hold.acks)
-			for i := range acks {
-				acks[i].MTU = int32(holderMTU(a.dp, acks[i].Address))
-			}
-			a.acks.Store(&acks)
-			if w.specGen != 0 {
-				a.specAck.Store(w.specGen)
-			}
-			a.installedHeld(w)
-			if w.podsKnown {
-				tagged := maps.Clone(a.dp.tagged)
-				a.tagged.Store(&tagged)
-				a.add(keyCNI, false)
+	a.runner.submit(func() { a.run(s, w) })
+}
+
+// run applies w on the datapath goroutine and publishes what it
+// installed.
+func (a *Agent) run(s *session, w dpWant) {
+	owed := a.owed.Swap(0)
+	pods, search, gone := a.podWork(a.dp, &w)
+	if search {
+		owed |= oweSearch
+	}
+	owed = a.deferReconcile(owed)
+	kind, causes := decide(a.dp.applied, &w, owed, len(pods) > 0 || gone || a.dp.flowsOwed)
+	if kind == runPod {
+		a.runPodPass(w, pods, gone, owed)
+		return
+	}
+	if a.holdReconcile(owed, causes) {
+		return
+	}
+	a.fullReads(owed)
+	logging.Debug(a.logger, "op", "egressDatapath", "node", a.node, "causes", causes, "msg", "full apply")
+	for _, c := range causes {
+		fullCauses.WithLabelValues(c).Inc()
+	}
+	st := a.dp
+	st.repairing = !slices.ContainsFunc(causes, func(c string) bool {
+		return c == "start" || c == "fallback" || c == "search" || c == "nft" || c == "links"
+	})
+	start := time.Now()
+	a.fullRunning.Store(true)
+	c, err := a.apply(w)
+	a.fullRunning.Store(false)
+	runSeconds.WithLabelValues(runFull.String()).Observe(time.Since(start).Seconds())
+	if len(st.repairs) > 0 {
+		logging.Info(a.logger, "op", "egressPods", "node", a.node, "repairs", len(st.repairs),
+			"devices", st.repairs[:min(len(st.repairs), 5)], "msg", "a full apply repaired pod devices a pod pass had tagged")
+		st.repairs = nil
+	}
+	c = keptCapability(a.capability.Load(), c, err)
+	h := health(a.dp, w, err)
+	h.unreachable, h.probed = a.unreachable(a.dp)
+	a.health.Store(h)
+	a.publishMetrics(a.dp, w.hold.redacted, len(h.unreachable))
+	if err != nil {
+		logging.Info(a.logger, "op", "egressDatapath", "node", a.node, "error", err,
+			"msg", "the egress datapath is not ready; retrying")
+		a.owed.Or(owed) // what this run was owed is owed still
+		a.retryAfter()
+	} else {
+		// Installed: the generations it covers may be acked, and the
+		// addresses it holds placed.
+		acks := slices.Clone(w.hold.acks)
+		for i := range acks {
+			acks[i].MTU = int32(holderMTU(a.dp, acks[i].Address))
+		}
+		a.acks.Store(&acks)
+		if w.specGen != 0 {
+			a.specAck.Store(w.specGen)
+		}
+		a.installedHeld(w)
+		if w.podsKnown {
+			a.publishTags(a.dp)
+			if s.converged.CompareAndSwap(false, true) {
+				logging.Info(a.logger, "op", "egressDatapath", "node", a.node,
+					"converged", time.Since(s.syncedAt).String(), "msg", "datapath converged since the caches synced")
 			}
 		}
-		a.capability.Store(c)
-		a.add(keyNode, false)
+	}
+	if err == nil {
+		// A pod whose ADD waits, not tagged by this apply (its device not
+		// wired yet): tried again soon, not at the reconcile.
+		if a.untaggedWaiter() {
+			a.retryAfter()
+		} else {
+			a.dp.retry = 0
+		}
+		a.dp.flowsOwed, a.dp.flowsAt, a.dp.flowsTimer = false, a.now(), false // the full apply synced the flows
+	}
+	a.capability.Store(c)
+	a.add(keyNode, false)
+}
+
+// retryFirst and retryMax bound the backoff of a datapath retry.
+const (
+	retryFirst = 250 * time.Millisecond
+	retryMax   = datapathRetry
+)
+
+// retryAfter owes a full apply after a backoff: 250 ms, doubling to 30 s,
+// until a full apply leaves nothing waiting (a failed apply, or a waiting
+// ADD's pod it couldn't tag). The 30 s reconcile is longer than an ADD's
+// hold. Datapath goroutine only.
+func (a *Agent) retryAfter() {
+	st := a.dp
+	st.retry = min(max(st.retry*2, retryFirst), retryMax)
+	time.AfterFunc(st.retry, a.owe(oweRetry))
+}
+
+// untaggedWaiter reports whether an ADD waits for a pod address the
+// datapath hasn't tagged, or has tagged from a device read begun before
+// the ADD arrived, which can't answer it (tagView.ready). Datapath
+// goroutine only.
+func (a *Agent) untaggedWaiter() bool {
+	found := false
+	a.waiters.Range(func(_, v any) bool {
+		wt := v.(*waiter)
+		for _, ip := range wt.ips {
+			if _, ok := a.dp.tagged[ip]; !ok || a.dp.tagSeq[ip] <= wt.seq {
+				found = true
+				return false
+			}
+		}
+		return true
 	})
+	return found
+}
+
+// keptCapability is the capability to publish after an apply: a failed
+// apply on a node already capable keeps that capability (DatapathReady
+// reports the failure). The node's datapath is up and keeps running; one
+// failed apply (a netlink dump interrupted during a burst of new pods)
+// mustn't take the node out of egress, which would move its slices away
+// and answer its pods' ADDs as an incapable node's (D29).
+func keptCapability(prev, c *purelbv2.EgressCapability, err error) *purelbv2.EgressCapability {
+	if err != nil && prev != nil && prev.EgressCapable {
+		return prev
+	}
+	return c
 }
 
 // applyDatapath brings the kernel in line with w and reports this node's
@@ -322,8 +465,18 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 			return c, fmt.Errorf("reading the mark byte: %w", err)
 		}
 		st.shift = shift
+		// And whether its stage finds pods by source address: until the
+		// pods are planned (syncPodDevs) the configuration written keeps it,
+		// or a netkit pod's packets leave untranslated meanwhile (D12).
+		bySrc, err := objs.PodBySrc()
+		if err != nil {
+			_ = objs.Close()
+			return c, fmt.Errorf("reading the pod lookup by source: %w", err)
+		}
+		st.podBySrc = bySrc
 		st.objs, st.links, st.nodes, st.pools, st.addrs = objs, map[string]link.Link{}, nodes, pools, addrs
 		st.linkIfs = map[string]int{}
+		st.podDevs, st.linkAt = datapath.PodDevCache{Seq: &a.readSeq, PerFamily: perFamilyDumps()}, map[string]time.Time{}
 		st.reports = map[int]poolReport{}
 		// And its pods' addresses: a pod gone while no agent ran still has
 		// its flows deleted.
@@ -351,7 +504,18 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 	if err != nil {
 		return c, fmt.Errorf("reading the routes: %w", err)
 	}
+	routes = datapath.WithoutCoveredBy(routes, w.cluster)
 	cluster := append(slices.Clone(w.cluster), routes...)
+	// This node's directed broadcasts, before transit or the stage can
+	// forward to one.
+	bcasts, err := datapath.Broadcasts(st.nl)
+	if err != nil {
+		return c, fmt.Errorf("reading the broadcast routes: %w", err)
+	}
+	if err := st.objs.SyncBroadcasts(bcasts); err != nil {
+		return c, fmt.Errorf("writing the broadcast addresses: %w", err)
+	}
+	logging.Debug(a.logger, "op", "egressDatapath", "node", a.node, "broadcasts", len(bcasts), "msg", "directed broadcasts written")
 	if w.podsKnown {
 		a.unflushLive(w)
 	}
@@ -396,8 +560,9 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 	}
 	for name, l := range st.links {
 		// Detached by something else: attached again below. The cgroup's link
-		// has no device on either side (0).
-		if info, err := l.Info(); err != nil || linkIfindex(info) != st.linkIfs[name] {
+		// has no device on either side (0); a netkit peer link names the
+		// pod-side device (LinkDevice).
+		if info, err := l.Info(); err != nil || linkIfindex(info) != datapath.LinkDevice(st.nl, st.linkIfs[name], info) {
 			if _, err := st.nl.LinkByIndex(st.linkIfs[name]); err != nil {
 				// Its device is gone: a pod's, once its sandbox is torn
 				// down while the pod is still known.
@@ -432,26 +597,15 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 		}
 	}
 	var errs []error
-	for id, n := range st.nodes {
-		if _, ok := want[id]; !ok || !sameNode(n, want[id]) {
-			// Kept on failure, so the next apply retries the delete.
-			if err := st.objs.DeleteNode(id, n); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			delete(st.nodes, id)
-		}
+	nodes, changed, err := st.objs.SyncNodes(st.nodes, want)
+	if err != nil {
+		errs = append(errs, err)
 	}
-	for id, n := range want {
-		if _, ok := st.nodes[id]; ok {
-			continue
-		}
-		if err := st.objs.SetNode(id, n); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		st.nodes[id] = n
+	if changed {
+		logging.Info(a.logger, "op", "egressDatapath", "node", a.node, "nodes", len(nodes),
+			"msg", "tunnel peers changed; node map rewritten")
 	}
+	st.nodes = nodes
 	st.encryption = underlayEncryption(st.nl)
 	errs = append(errs, a.syncPools(st, w, cluster))
 	// A local address forwards transit in its pool interface's table.
@@ -473,7 +627,7 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 			addrs[addr] = e
 		}
 	}
-	errs = append(errs, syncAddresses(st, addrs))
+	errs = append(errs, syncAddresses(st, addrs, datapath.NodeID(w.self)))
 
 	st.config = datapath.Config{Self: self, TunIfindex: tun.Attrs().Index,
 		TunMTU: uint32(datapath.TunnelMTU(st.nl, mode, peers6)), TunMAC: datapath.TunnelMAC(self),
@@ -530,9 +684,11 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 			a.syncConntrack(st, w)
 			a.resetMoved(st)
 			a.syncForward(st)
+			a.syncInsertFailed(st)
 		}
 	}
 	st.applied, st.cluster = &w, cluster
+	a.clusterNets.Store(&cluster)
 	// What a FailClosed pod's ADD waits for on this stage.
 	a.ebpfApplied.Store(w.ebpf && w.podsKnown)
 	c.EgressCapable = true
@@ -574,21 +730,48 @@ const portlessWindow = 10 * time.Minute
 // sysModule is where loaded kernel modules are listed.
 var sysModule = "/sys/module"
 
+// openNft opens the datapath goroutine's nftables connection once, lasting,
+// so its requests don't each dial a socket (most of an apply's netlink cost
+// on a busy node, measured).
+// Its port ID is published for the nftables watch (Agent.nftPort).
+func (a *Agent) openNft(st *dpState) error {
+	if st.nft != nil {
+		return nil
+	}
+	var port uint32
+	c, err := datapath.NftConn(nftables.AsLasting(), datapath.NftPort(&port))
+	if err != nil {
+		return fmt.Errorf("opening an nftables connection: %w", err)
+	}
+	st.nft = c
+	a.nftPort.Store(port)
+	return nil
+}
+
+// dropNft closes the connection after a failed request, which may leave
+// replies on its socket; the next request opens another. The port ID is
+// withdrawn first: once closed, the ID is free for another socket.
+func (a *Agent) dropNft(st *dpState) {
+	if st.nft != nil {
+		a.nftPort.Store(0)
+		_ = st.nft.CloseLasting()
+		st.nft = nil
+	}
+}
+
 // syncTable writes egress's table: the hardening chains (design 6.12) and,
 // once the pod-node state is planned, the pod-node stage (design 6.3),
 // with each slot's MSS from the tunnel's path MTU in mode (D13) and only
 // the helpers the kernel can run (D23). The table is rewritten when what
 // is wanted changed, or when something else changed the kernel's (another
-// firewall flushing the ruleset), which is logged. Until the pod-node
+// firewall flushing the ruleset), which is logged; the kernel's is read
+// back only when the nftables watch or the periodic reconcile asks
+// (Agent.checkTable). Until the pod-node
 // state is planned (an agent restart), a table the kernel holds is kept
 // (D12).
 func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, cluster []netip.Prefix) error {
-	if st.nft == nil {
-		c, err := datapath.NftConn()
-		if err != nil {
-			return fmt.Errorf("opening an nftables connection: %w", err)
-		}
-		st.nft = c
+	if err := a.openNft(st); err != nil {
+		return err
 	}
 	if st.table != nil && st.table.Pods != nil {
 		if err := a.readPortless(st, *st.table.Pods); err != nil {
@@ -625,9 +808,12 @@ func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, clust
 	}
 
 	write := st.table == nil || !reflect.DeepEqual(*st.table, t)
-	if !write {
+	// Read back only when asked (Agent.checkTable): a rewrite needs no check.
+	if check := a.checkTable.Swap(false); !write && check {
 		intact, err := datapath.TableIntact(st.nft, t)
 		if err != nil {
+			a.checkTable.Store(true) // the retry checks again
+			a.dropNft(st)
 			return fmt.Errorf("reading the egress table: %w", err)
 		}
 		if !intact {
@@ -644,12 +830,17 @@ func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, clust
 			sync = datapath.SyncTable
 		}
 		if err := sync(st.nft, t); err != nil {
+			a.dropNft(st)
 			return fmt.Errorf("writing the egress table: %w", err)
 		}
 		st.table = &t
+		st.tableGen++
 		logging.Debug(a.logger, "op", "egressTable", "node", a.node, "podStage", t.Pods != nil, "first", first, "msg", "egress table written")
 	}
 	st.tableMode = mode
+	if t.Pods != nil && !t.Pods.SourceIP && len(t.Pods.Backstop) > 0 {
+		a.checkUntagged(st)
+	}
 
 	// ProtocolUnsupported while an address's port-less count rose in the
 	// last portlessWindow; addresses no longer in the stage are forgotten.
@@ -716,6 +907,14 @@ func (a *Agent) tableStage(st *dpState, w dpWant, mode string, cluster []netip.P
 	stage := *w.stage
 	stage.Cluster = cluster
 	stage.MarkShift = st.shift
+	if !stage.SourceIP {
+		// Only source-address classification puts the pods' addresses in
+		// the table; kept here they rewrote it at each selected pod's start.
+		// The FailClosed pods' stay (Backstop).
+		stage.Pods = nil
+	} else {
+		stage.Backstop = nil // every pod is classified by source address
+	}
 	mtu4, mtu6 := pathMTU(st, w, mode)
 	if st.helpers == nil {
 		st.helpers = map[helperKey]bool{}
@@ -894,8 +1093,10 @@ func (a *Agent) syncPools(st *dpState, w dpWant, cluster []netip.Prefix) error {
 // its slices, reserved and Service ports, added or changed before the
 // stale ones are removed; an address no longer wanted loses its entries
 // before its addr_cfg entry. An entry that fails stays as it was in
-// st.addrs, so the next apply tries it again.
-func syncAddresses(st *dpState, want map[netip.Addr]*datapath.AddressEntries) error {
+// st.addrs, so the next apply tries it again. An address gets traffic
+// counters only while self holds it or owns a slice of it, the only
+// addresses this node's programs count.
+func syncAddresses(st *dpState, want map[netip.Addr]*datapath.AddressEntries, self uint64) error {
 	var errs []error
 	o := st.objs
 	for addr, w := range want {
@@ -906,23 +1107,19 @@ func syncAddresses(st *dpState, want map[netip.Addr]*datapath.AddressEntries) er
 			st.addrs[addr] = have
 			have.SliceSize = ^uint32(0) // never equal: written below
 		}
-		// An address recovered from the pins may predate its counters.
-		if !st.trafficEnsured[addr] {
-			if err := o.EnsureTraffic(addr); err != nil {
+		wa := w.Address
+		wa.Counted = counted(self, w)
+		// The lookup flags cover what is installed and what is about to be:
+		// set before the first entry goes in, cleared below once the last
+		// is out.
+		wa.ServicePorts = len(w.Services) > 0 || len(have.Services) > 0
+		wa.ReservedPorts = len(w.Reserved) > 0 || len(have.Reserved) > 0
+		if have.Address != wa {
+			if err := o.SetAddress(addr, wa); err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", addr, err))
 				continue
 			}
-			if st.trafficEnsured == nil {
-				st.trafficEnsured = map[netip.Addr]bool{}
-			}
-			st.trafficEnsured[addr] = true
-		}
-		if have.Address != w.Address {
-			if err := o.SetAddress(addr, w.Address); err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", addr, err))
-				continue
-			}
-			have.Address = w.Address
+			have.Address = wa
 		}
 		for idx, owner := range w.Slices {
 			if have.Slices[idx] != owner {
@@ -952,6 +1149,16 @@ func syncAddresses(st *dpState, want map[netip.Addr]*datapath.AddressEntries) er
 			}
 		}
 		errs = append(errs, pruneEntries(o, addr, have, w))
+		if have.Address.ServicePorts && len(have.Services) == 0 || have.Address.ReservedPorts && len(have.Reserved) == 0 {
+			fa := have.Address
+			fa.ServicePorts = len(have.Services) > 0
+			fa.ReservedPorts = len(have.Reserved) > 0
+			if err := o.SetAddress(addr, fa); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", addr, err))
+			} else {
+				have.Address = fa
+			}
+		}
 	}
 	for addr, have := range st.addrs {
 		if _, ok := want[addr]; ok {
@@ -966,9 +1173,23 @@ func syncAddresses(st *dpState, want map[netip.Addr]*datapath.AddressEntries) er
 			continue
 		}
 		delete(st.addrs, addr)
-		delete(st.trafficEnsured, addr)
 	}
 	return errors.Join(errs...)
+}
+
+// counted reports whether self's programs can count traffic of the address
+// e describes: it holds the address, owns all of it (PerPod), or owns one of
+// its slices (a pod node's own).
+func counted(self uint64, e *datapath.AddressEntries) bool {
+	if e.Held || e.WholeOwner == self {
+		return true
+	}
+	for _, owner := range e.Slices {
+		if owner == self {
+			return true
+		}
+	}
+	return false
 }
 
 // pruneEntries removes have's slices, reserved and Service ports that w
@@ -1003,8 +1224,4 @@ func pruneEntries(o *datapath.Objects, addr netip.Addr, have, w *datapath.Addres
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func sameNode(a, b datapath.Node) bool {
-	return a.V4 == b.V4 && a.V6 == b.V6 && a.MAC.String() == b.MAC.String()
 }

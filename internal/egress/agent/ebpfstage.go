@@ -55,10 +55,14 @@ var (
 		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "nat_flows",
 		Help: "Flows in the eBPF pod stage's NAT table.",
 	})
+	natGCSkipped = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "nat_gc_skipped_total",
+		Help: "Idle NAT flows the eBPF stage's cleanup kept because a packet used them after its scan (the same tuple opened again).",
+	})
 )
 
 func init() {
-	prometheus.MustRegister(chainReattached, natInsertFailed, natFlows)
+	prometheus.MustRegister(chainReattached, natInsertFailed, natFlows, natGCSkipped)
 }
 
 // linkIfindex is the device a tcx or netkit link is attached to, 0 when it is
@@ -107,7 +111,7 @@ func stageUplinks(h *netlink.Handle, pools map[int]dpPool) ([]int, error) {
 	for _, i := range idxs {
 		set[i] = true
 	}
-	links, err := h.LinkList()
+	links, err := datapath.Dump(h.LinkList)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +125,7 @@ func stageUplinks(h *netlink.Handle, pools map[int]dpPool) ([]int, error) {
 		if a.Flags&unix.IFF_UP == 0 || a.Flags&unix.IFF_LOOPBACK != 0 {
 			continue
 		}
-		addrs, err := h.AddrList(l, netlink.FAMILY_ALL)
+		addrs, err := datapath.Dump(func() ([]netlink.Addr, error) { return h.AddrList(l, netlink.FAMILY_ALL) })
 		if err != nil {
 			return nil, err
 		}
@@ -226,9 +230,14 @@ func (a *Agent) syncNat(st *dpState, w dpWant) {
 	var errs []error
 	now, err := datapath.MonotonicNow()
 	if err == nil {
-		var n int
-		if n, err = st.objs.NatGC(now); err == nil && n > 0 {
+		var n, kept int
+		n, kept, err = st.objs.NatGC(now)
+		if n > 0 {
 			logging.Debug(a.logger, "op", "egressNat", "node", a.node, "flows", n, "msg", "expired idle flows")
+		}
+		if kept > 0 {
+			natGCSkipped.Add(float64(kept))
+			logging.Debug(a.logger, "op", "egressNat", "node", a.node, "flows", kept, "msg", "kept idle flows used again since the scan")
 		}
 	}
 	errs = append(errs, err)
@@ -351,7 +360,7 @@ func (a *Agent) syncStageSeen(st *dpState) {
 	var blocked []string
 	for i, fam := range []string{"IPv4", "IPv6"} {
 		f := datapath.SlotFlows{Marked: c["pod_syn"][i], Translated: c["pod_out_syn"][i]}
-		if stepForward(&st.fwd[i], st.table, now, f) {
+		if stepForward(&st.fwd[i], st.tableGen, now, f) {
 			logging.Debug(a.logger, "op", "egressStage", "node", a.node, "family", fam, "blocked", st.fwd[i].blocked, "msg", "stage window")
 		}
 		if st.fwd[i].blocked >= forwardWindows {

@@ -223,8 +223,8 @@ def test_etp_local_is_overridden_for_a_local_pool(
     # Deliberately NOT asserting that the source was SNAT'd. It is, but it
     # cannot be observed from here: the request originates on a node, so
     # SNAT rewrites the source to that node's own address and the result
-    # is identical to no SNAT at all. Measured -- curling from purelb2-1
-    # yields tcp_peer_src 172.30.250.104, which is exactly what an
+    # is identical to no SNAT at all. Measured -- curling from a node
+    # yields its own address as tcp_peer_src, which is exactly what an
     # un-SNAT'd request from that node would show. Proving the SNAT half
     # needs a client whose address is not already a node's, i.e. a pod or
     # something off-cluster; test_a_pod_can_reach_a_vip has the client for

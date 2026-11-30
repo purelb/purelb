@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from purelb_e2e import metrics
-from purelb_e2e.wait import wait_until
 
 # Set from --address-guard by conftest; None means the suite runs without it.
 _SESSION: Optional[Dict[str, Any]] = None
@@ -102,13 +101,8 @@ def restart_required(snap: metrics.Snapshot) -> bool:
 
 
 def restart_agents(cluster, node_names: Iterable[str]) -> None:
-    """Roll the lbnodeagent DaemonSet and wait for every node's agent."""
-    count = len(list(node_names))
-    cluster.restart_daemonset(cluster.purelb_namespace, "lbnodeagent")
-    wait_until(
-        lambda: cluster.daemonset_ready(cluster.purelb_namespace, "lbnodeagent", expect_nodes=count),
-        timeout=900, interval=5.0, description="the lbnodeagent rollout",
-    )
+    """Restart every node's lbnodeagent at once and wait for them all."""
+    cluster.restart_lbnodeagents(len(list(node_names)))
 
 
 # Built by `make plugin` into the repo root, as test_plugin_validate uses it.

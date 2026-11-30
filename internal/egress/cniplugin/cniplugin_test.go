@@ -117,6 +117,8 @@ func TestAdd(t *testing.T) {
 	}{
 		{"ready 0.3.1", cnisock.Response{Result: cnisock.ResultReady}, "0.3.1", prev031, []string{"10.244.1.7", "fd00:244:1::7"}, ""},
 		{"held 1.0.0", cnisock.Response{Result: cnisock.ResultHeld}, "1.0.0", prev100, []string{"10.244.2.9", "fd00:244:2::9"}, ""},
+		{"ready 0.3.0", cnisock.Response{Result: cnisock.ResultReady}, "0.3.0", prev031, []string{"10.244.1.7", "fd00:244:1::7"}, ""},
+		{"ready 1.1.0", cnisock.Response{Result: cnisock.ResultReady}, "1.1.0", prev100, []string{"10.244.2.9", "fd00:244:2::9"}, ""},
 		{"pass 0.4.0", cnisock.Response{Result: cnisock.ResultPass}, "0.4.0", prev031, []string{"10.244.1.7", "fd00:244:1::7"}, ""},
 		{"agent error", cnisock.Response{Error: "the pod's egress isn't in place yet; kubelet retries"}, "1.0.0", prev100, []string{"10.244.2.9", "fd00:244:2::9"}, "isn't in place yet"},
 		{"unknown result", cnisock.Response{Result: "maybe"}, "1.0.0", prev100, []string{"10.244.2.9", "fd00:244:2::9"}, `answered "maybe"`},

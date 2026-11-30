@@ -244,10 +244,10 @@ def test_announcing_is_keyed_by_ip():
 
 
 def test_announcing_has_node_is_entry_wise():
-    """Substring matching cannot tell purelb2-1 from purelb2-10."""
-    value = "purelb2-10,eth0,192.0.2.10"
-    assert announcing.has_node(value, "purelb2-10")
-    assert not announcing.has_node(value, "purelb2-1")
+    """Substring matching cannot tell node-1 from node-10."""
+    value = "node-10,eth0,192.0.2.10"
+    assert announcing.has_node(value, "node-10")
+    assert not announcing.has_node(value, "node-1")
 
 
 def test_announcing_normalises_ipv6():

@@ -211,4 +211,92 @@ func TestNetnsPodDevices(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond, "got %v", devs)
 	want := PodDevice{Ifindex: vpod.Attrs().Index, Name: "vpod0", Kind: "veth", MAC: [6]byte(eth0.Attrs().HardwareAddr)}
 	assert.Equal(t, map[netip.Addr]PodDevice{pod4: want, pod6: want}, devs)
+
+	// The cache (user decision 2026-11-21) reads a peer once, again only
+	// when told to, while it has no address, or when full; a device gone
+	// is dropped.
+	var c PodDevCache
+	refresh := func(r PodDevRead) (map[netip.Addr]PodDevice, int) {
+		var devs map[netip.Addr]PodDevice
+		var read int
+		require.NoError(t, node.in(func() (err error) {
+			devs, read, err = c.Refresh(node.nl, r)
+			return err
+		}))
+		return devs, read
+	}
+	search := PodDevRead{Search: true}
+	got, read := refresh(search)
+	assert.Equal(t, map[netip.Addr]PodDevice{pod4: want, pod6: want}, got)
+	assert.Equal(t, 1, read)
+	got, read = refresh(search)
+	assert.Equal(t, map[netip.Addr]PodDevice{pod4: want, pod6: want}, got, "from the cache")
+	assert.Zero(t, read)
+	later, err := netlink.ParseAddr("10.244.1.6/24")
+	require.NoError(t, err)
+	require.NoError(t, pod.nl.AddrAdd(eth0, later))
+	got, read = refresh(search)
+	assert.NotContains(t, got, netip.MustParseAddr("10.244.1.6"), "not read again unasked")
+	assert.Zero(t, read)
+	got, read = refresh(PodDevRead{Search: true, Again: map[int]bool{want.Ifindex: true}})
+	assert.Equal(t, want, got[netip.MustParseAddr("10.244.1.6")], "read again when asked")
+	assert.Equal(t, 1, read)
+
+	// A device moved before its address: a search reads it until it has
+	// one.
+	pod2 := newHost(t, "pod2")
+	require.NoError(t, node.nl.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vpod1"}, PeerName: "eth0",
+		PeerNamespace: netlink.NsFd(pod2.ns)}))
+	_, read = refresh(search)
+	assert.Equal(t, 1, read, "the new one")
+	_, read = refresh(search)
+	assert.Equal(t, 1, read, "still no address")
+	eth2, err := pod2.nl.LinkByName("eth0")
+	require.NoError(t, err)
+	addr2, err := netlink.ParseAddr("10.244.1.9/24")
+	require.NoError(t, err)
+	require.NoError(t, pod2.nl.AddrAdd(eth2, addr2))
+	got, read = refresh(search)
+	assert.Equal(t, "vpod1", got[netip.MustParseAddr("10.244.1.9")].Name)
+	assert.Equal(t, 1, read)
+	_, read = refresh(search)
+	assert.Zero(t, read, "done once it has one")
+
+	// Named by an ADD (user decision 2026-11-22): without a search a new
+	// device is read only once named, then until it has an address it was
+	// named for; others stay as cached.
+	pod3 := newHost(t, "pod3")
+	require.NoError(t, node.nl.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vpod2"}, PeerName: "eth0",
+		PeerNamespace: netlink.NsFd(pod3.ns)}))
+	v2, err := node.nl.LinkByName("vpod2")
+	require.NoError(t, err)
+	pod3IP := netip.MustParseAddr("10.244.1.11")
+	got, read = refresh(PodDevRead{})
+	assert.Zero(t, read, "new but no ADD named it")
+	assert.Equal(t, "vpod1", got[netip.MustParseAddr("10.244.1.9")].Name, "the cached ones stay")
+	named := PodDevRead{Named: map[int][]netip.Addr{v2.Attrs().Index: {pod3IP}}}
+	_, read = refresh(named)
+	assert.Equal(t, 1, read, "named, no address yet")
+	_, read = refresh(named)
+	assert.Equal(t, 1, read, "named, still without it")
+	eth3, err := pod3.nl.LinkByName("eth0")
+	require.NoError(t, err)
+	addr3, err := netlink.ParseAddr(pod3IP.String() + "/24")
+	require.NoError(t, err)
+	require.NoError(t, pod3.nl.AddrAdd(eth3, addr3))
+	got, read = refresh(named)
+	assert.Equal(t, "vpod2", got[pod3IP].Name)
+	assert.Equal(t, 1, read)
+	_, read = refresh(named)
+	assert.Zero(t, read, "has the address it was named for")
+
+	// Gone, and a full pass.
+	v1, err := node.nl.LinkByName("vpod1")
+	require.NoError(t, err)
+	require.NoError(t, node.nl.LinkDel(v1))
+	got, read = refresh(search)
+	assert.NotContains(t, got, netip.MustParseAddr("10.244.1.9"))
+	assert.Zero(t, read)
+	_, read = refresh(PodDevRead{Full: true})
+	assert.Equal(t, 2, read, "full: every device")
 }

@@ -15,6 +15,7 @@
 package allocator
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -400,4 +401,64 @@ purelb_egress_node_conditions_false{condition="DatapathCompatible",reason="Chain
 # TYPE purelb_egress_policy_conditions_false gauge
 purelb_egress_policy_conditions_false{condition="AddressUnique",reason="SplitBrain"} 2
 `)))
+}
+
+// An address something else was given too (an external IPAM's doing) makes
+// AddressUnique False, with an event and log once, naming no other tenant's
+// object; a quarantined object for it, or two policies sharing a Service's
+// address, don't count. Its change queues every policy with that address.
+func TestAddressGivenOutTwice(t *testing.T) {
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil),
+		node("n1", true), liveLease("n1", t0), egressObj("voice", "sip", nil))
+	g.reconcile(t, "egress/voice/sip")
+	ep := g.ep(t)
+	addr := ep.Spec.Address
+	g.events()
+
+	ctx := context.Background()
+	eps := g.purelb.PurelbV2().EgressEndpointses(ep.Namespace)
+	dup := &purelbv2.EgressEndpoints{ObjectMeta: metav1.ObjectMeta{Name: "e-other", Namespace: ep.Namespace,
+		Labels: map[string]string{egress.LabelKind: egress.KindEgress, egress.LabelNamespace: "tenant", egress.LabelName: "other"}},
+		Spec: purelbv2.EgressEndpointsSpec{State: stateActive, Address: addr, ServiceGroup: "default"}}
+	dup, err := eps.Create(ctx, dup, metav1.CreateOptions{})
+	require.NoError(t, err)
+	g.settle(t)
+	assert.ElementsMatch(t, []string{"egress/tenant/other", "egress/tenant/other", "egress/voice/sip"}, g.r.endpointsOwners(dup))
+
+	g.reconcile(t, "egress/voice/sip")
+	e := g.egress(t, "voice", "sip")
+	c := condition(t, e, condAddressUnique)
+	assert.Equal(t, metav1.ConditionFalse, c.Status)
+	assert.Equal(t, reasonAddressInUse, c.Reason)
+	assert.Contains(t, c.Message, addr)
+	assert.NotContains(t, c.Message, "tenant")
+	assert.Equal(t, metav1.ConditionFalse, condition(t, e, condReady).Status)
+	evs := g.events()
+	assert.True(t, hasEvent(evs, reasonAddressInUse, addr), "%v", evs)
+	g.reconcile(t, "egress/voice/sip")
+	assert.False(t, hasEvent(g.events(), reasonAddressInUse, ""), "the event once")
+
+	// A tombstone of it is not a claim.
+	dup.Spec.State = stateQuarantined
+	dup, err = eps.Update(ctx, dup, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	g.settle(t)
+	g.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, metav1.ConditionTrue, condition(t, g.egress(t, "voice", "sip"), condAddressUnique).Status)
+
+	// One side shared with a Service and the other dedicated still collide;
+	// both shared don't.
+	dup.Spec.State, dup.Spec.SharedWith = stateActive, &purelbv2.EgressServiceRef{Name: "web"}
+	_, err = eps.Update(ctx, dup, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	g.settle(t)
+	assert.True(t, g.r.addressTaken(ep))
+	shared := ep.DeepCopy()
+	shared.Spec.SharedWith = &purelbv2.EgressServiceRef{Name: "web"}
+	assert.False(t, g.r.addressTaken(shared))
+
+	require.NoError(t, eps.Delete(ctx, dup.Name, metav1.DeleteOptions{}))
+	g.settle(t)
+	g.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, metav1.ConditionTrue, condition(t, g.egress(t, "voice", "sip"), condAddressUnique).Status)
 }

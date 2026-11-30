@@ -251,13 +251,16 @@ func TestPlaceFailedNotAcked(t *testing.T) {
 // A routed address goes on the dummy interface with its pool's prefix;
 // the advertiser withdraws when its guard stands down and when its lease
 // has gone unrenewed for 3 lease durations, at that moment without another
-// event, and advertises again once neither holds (design 6.10, 8.8).
+// event, and advertises again once neither holds (design 6.10, 8.8). Its
+// lease is marked ready only after the address is placed
+// (markEgressReady), unmarked while it is withdrawn and when egress is
+// disabled.
 func TestPlaceRouted(t *testing.T) {
 	r1 := netip.MustParseAddr("198.51.100.5")
-	w := &winners{}
-	w.set(map[string]string{})
 	g := &fakeGuard{calls: make(chan string, 100)}
 	p := &fakePlacer{calls: make(chan string, 200)}
+	w := &winners{calls: p.calls}
+	w.set(map[string]string{})
 	var fail atomic.Bool
 	node := testNodeObj.DeepCopy()
 	node.Labels = map[string]string{purelbv2.EgressCapableLabel: "true"}
@@ -266,16 +269,21 @@ func TestPlaceRouted(t *testing.T) {
 	f := holdingWith(t, w, g, p, recordApplies(p, r1, &fail), node, ea,
 		endpoints("er1", "198.51.100.5", "Routed", 7, purelbv2.EgressSlice{Index: 8, Node: "n3", State: "Active"}))
 	placeR1 := "place egress/uid-r1 198.51.100.5 routed=true 198.51.100.0/24/32 skipDAD=false"
-	assert.Equal(t, placeR1, last(p.await(t, "place")))
+	seen := p.await(t, "place")
+	assert.Equal(t, placeR1, last(seen))
+	assert.NotContains(t, seen, "lease ready=true", "not marked before the address is placed")
+	assert.Equal(t, "lease ready=true", last(p.await(t, "lease")), "marked once it is")
 
 	g.down.Store(true)
 	f.a.add(keyDatapath, false)
-	seen := p.await(t, "apply 198.51.100.5 held=false")
+	seen = p.await(t, "apply 198.51.100.5 held=false")
 	assert.Contains(t, seen, "withdraw egress/uid-r1 198.51.100.5", "the guard stood down")
+	assert.Contains(t, seen, "lease ready=false", "and unmarked")
 	eventually(t, "198.51.100.5 GuardStandingDown", func() string { return strings.Join(f.faults(), ",") }, "Guarded")
 	g.down.Store(false)
 	f.a.add(keyDatapath, false)
 	assert.Equal(t, placeR1, last(p.await(t, "place")))
+	assert.Equal(t, "lease ready=true", last(p.await(t, "lease")))
 
 	// Unrenewed for just under 3 lease durations: the sync it arms
 	// withdraws without another event.
@@ -284,9 +292,16 @@ func TestPlaceRouted(t *testing.T) {
 	p.await(t, "apply 198.51.100.5 held=true")
 	seen = p.await(t, "apply 198.51.100.5 held=false")
 	assert.Contains(t, seen, "withdraw egress/uid-r1 198.51.100.5", "partitioned")
+	assert.Contains(t, seen, "lease ready=false")
 	w.renewed.Store(0) // renewed
 	f.a.add(keyDatapath, false)
-	assert.Equal(t, placeR1, last(p.await(t, "place")))
+	seen = p.await(t, "place")
+	assert.Equal(t, placeR1, last(seen))
+	assert.NotContains(t, seen, "lease ready=true")
+	assert.Equal(t, "lease ready=true", last(p.await(t, "lease")))
+
+	f.a.Configure(agentWith(&purelbv2.LBNodeAgentEgressSpec{Enabled: false}))
+	assert.Equal(t, "lease ready=false", last(p.await(t, "lease")), "egress disabled")
 }
 
 // A dedicated address on the node that it no longer holds, placed before
@@ -371,3 +386,24 @@ func TestPlaceDisableWithdraws(t *testing.T) {
 func last(s []string) string { return s[len(s)-1] }
 
 func ptrTo[T any](v T) *T { return &v }
+
+// A routed address in an external group is placed as a host route, there
+// being no pool to take a prefix from; a group with neither fails, reported as
+// AddressAddFailed.
+func TestPlacingExternalRemote(t *testing.T) {
+	a := &Agent{}
+	ea := &purelbv2.EgressAddress{Spec: purelbv2.EgressAddressSpec{PoolType: "Routed"}}
+	ea.Name = "x"
+	g := &purelbv2.ServiceGroup{Spec: purelbv2.ServiceGroupSpec{
+		External: &purelbv2.ServiceGroupExternalSpec{Provider: "p", Announce: purelbv2.PoolTypeRemote}}}
+	for addr, subnet := range map[string]string{"198.51.100.5": "198.51.100.5/32", "2001:db8::5": "2001:db8::5/128"} {
+		_, w, err := a.placing(nil, ea, g, netip.MustParseAddr(addr))
+		require.NoError(t, err)
+		assert.True(t, w.routed && w.p.Routed, addr)
+		assert.Equal(t, subnet, w.p.Subnet)
+		assert.Empty(t, w.p.Aggregation, "the subnet's own mask")
+	}
+	g.Spec.External.Announce = purelbv2.PoolTypeLocal
+	_, _, err := a.placing(nil, ea, g, netip.MustParseAddr("198.51.100.5"))
+	assert.Error(t, err)
+}

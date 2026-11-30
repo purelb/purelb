@@ -71,6 +71,10 @@ type podState struct {
 	// failClosed: one of those is FailClosed, which the snapshot tells the
 	// plugin (D35).
 	failClosed bool
+	// dev is the host-side device its sandbox's ADD named, 0 for none;
+	// mac the pod interface's MAC it gave, zero for none.
+	dev int
+	mac [6]byte
 }
 
 // podNode is the pod-node stage's desired state: slots and pod-set ids
@@ -97,6 +101,9 @@ type podNode struct {
 	// failClosedNS are the namespaces a FailClosed policy covers: a pod
 	// there that isn't known yet may be one it selects (§8.1).
 	failClosedNS map[string]bool
+	// policyNS are the namespaces any policy covers: an ADD there for a
+	// pod not known yet waits a moment for the pod watch (cniUnseenWait).
+	policyNS map[string]bool
 }
 
 // used is how many mark values the node holds.
@@ -160,6 +167,15 @@ type pnInput struct {
 	// namespace/name.
 	ips   map[string][]netip.Addr
 	ended map[string]bool
+	// devs are what pods' newest live sandboxes' ADDs said of their
+	// host-side devices.
+	devs map[string]podHint
+	// unstaged: the node has no stage yet; netkit are the addresses of
+	// pods on netkit devices; probing are the pods with an ADD waiting or
+	// a probe out (namespace/name).
+	unstaged bool
+	netkit   map[netip.Addr]bool
+	probing  map[string]bool
 }
 
 // planPodNode computes the pod-node state from in, keeping prev's ids for
@@ -168,7 +184,7 @@ type pnInput struct {
 func planPodNode(in pnInput, prev *podNode) *podNode {
 	pn := &podNode{slots: map[uint8]slot{}, slotIDs: map[slotKey]uint8{}, sets: map[uint8]podSet{},
 		setIDs: map[string]uint8{}, pods: map[string]podState{}, retired: map[uint8]bool{}, generation: in.generation,
-		failClosedNS: map[string]bool{}}
+		failClosedNS: map[string]bool{}, policyNS: map[string]bool{}}
 	if prev == nil {
 		prev = &podNode{}
 	}
@@ -204,7 +220,7 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 		if !onNode(pod) || pod.Spec.HostNetwork || in.ended[name] {
 			continue
 		}
-		st := podState{ips: podIPs(pod)}
+		st := podState{ips: podIPs(pod), dev: in.devs[name].dev, mac: in.devs[name].mac}
 		if ips, ok := in.ips[name]; ok {
 			st.ips = ips
 		}
@@ -353,16 +369,19 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 				pn.claims = append(pn.claims, egress.EndpointsName(p.ref, addr))
 			}
 		}
-		if !p.failClosed() {
-			continue
+		cover := func(ns string) {
+			pn.policyNS[ns] = true
+			if p.failClosed() {
+				pn.failClosedNS[ns] = true
+			}
 		}
 		if p.ref.Kind != egress.KindClusterEgress {
-			pn.failClosedNS[p.ref.Namespace] = true
+			cover(p.ref.Namespace)
 			continue
 		}
 		for name, ns := range in.namespaces {
 			if p.coversNamespace(ns, in) {
-				pn.failClosedNS[name] = true
+				cover(name)
 			}
 		}
 	}
@@ -373,6 +392,14 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 		// Without a pod-set id its traffic isn't classified at all: held,
 		// if a FailClosed policy selects it.
 		if st.podSet == 0 && slices.ContainsFunc(wantSets[key].policies, func(r egress.PolicyRef) bool { return failClosed[r] }) {
+			st.hold = true
+		}
+		// Until the node has a stage it runs the netfilter stage, which a
+		// netkit peer's programs can route around, and a netkit pod can't
+		// be probed as it runs (the agent's frames skip those programs): a
+		// FailClosed one is held until a starting pod's ADD probes (user
+		// decision 2026-11-21). Not that pod, nor one whose ADD waits.
+		if in.unstaged && st.failClosed && !in.probing[name] && slices.ContainsFunc(st.ips, func(ip netip.Addr) bool { return in.netkit[ip] }) {
 			st.hold = true
 		}
 		pn.pods[name] = st

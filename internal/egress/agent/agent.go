@@ -172,6 +172,50 @@ type Agent struct {
 	flows    *flowLog
 	flowView atomic.Pointer[flowView]
 	markByte atomic.Uint32
+	// checkTable asks the next apply to read the egress table back from
+	// the kernel (datapath.TableIntact): set by the nftables watch when the
+	// table loses something and by the periodic reconcile (for element
+	// deletions, which no event names), taken by the datapath goroutine.
+	// Reading the whole table back on every apply was most of its cost.
+	checkTable atomic.Bool
+	// rescanDevs asks the next apply to read every pod device's peer and
+	// check every pl_pod_tag link's place in its chain: set by the periodic
+	// reconcile and when the link watch (re)subscribes, for what no event
+	// names; taken by the datapath goroutine. Between them an apply reads
+	// only new or changed devices (datapath.PodDevCache).
+	rescanDevs atomic.Bool
+	// nftPort is the netlink port ID of the datapath goroutine's nftables
+	// connection while it is open, 0 otherwise: written by that goroutine
+	// (openNft, dropNft), read by the nftables watch, which ignores the
+	// deletions its own table rewrites make. Each rewrite deletes and
+	// re-adds the table's objects, and kicking on those was half of a pod
+	// burst's datapath applies (measured).
+	nftPort atomic.Uint32
+	// devFacts are the pod devices' link events' facts, by ifindex
+	// (datapath.LinkFacts), for a pod pass to read a device without
+	// reading it; goneDevs the pod devices deleted since the datapath last
+	// looked. Written by the link watch, read by the datapath goroutine.
+	devFacts sync.Map
+	goneDevs sync.Map
+	// clusterNets are the cluster networks the datapath last applied, for
+	// the route watch (watchRoutes). Written by the datapath goroutine.
+	clusterNets atomic.Pointer[[]netip.Prefix]
+	// fullRunning is set while the datapath goroutine runs a full apply:
+	// an ADD arriving then waits for it (addWaitedFull).
+	fullRunning atomic.Bool
+	// startingUntil is until when (Unix nanoseconds) this node has a pod
+	// starting (trackStarting), 0 for none: the reconcile's full apply
+	// waits while it does. Written by the queue goroutine, read by the
+	// datapath goroutine (holdReconcile).
+	startingUntil atomic.Int64
+	// owed are the causes a full apply is owed for (runkind.go): set by
+	// the watchers, the reconcile and retries, taken by the datapath
+	// goroutine at each run's start.
+	owed atomic.Uint32
+	// foreignMarks are the other netfilter rules' mark uses as last read
+	// (refreshMarks): written by watchMarks and by a session's first
+	// apply, read by the datapath goroutine; nil at a session's start.
+	foreignMarks atomic.Pointer[markRead]
 
 	// faults are this node's address problems, conds its conditions and
 	// claimed its claims, as last reported. Queue goroutine only.
@@ -189,7 +233,8 @@ type Agent struct {
 	// sockPath is the CNI plugin's socket, snapPath its snapshot (D35),
 	// recordDir its sandbox records (design 8.1), desiredPath and
 	// statusPath the files the agent and the purelb-cni installer tell
-	// each other by (D34), cniHold ADD's longest wait, and unchainWait
+	// each other by (D34), cniHold ADD's longest wait, cniUnseen its wait
+	// for a pod not seen yet (cniUnseenWait), and unchainWait
 	// teardown's for the installer (tests use their own);
 	// sandboxes are the pod sandboxes the plugin reported, over the socket
 	// or in its records, by container id, and waiters its ADDs waiting for
@@ -201,12 +246,17 @@ type Agent struct {
 	desiredPath string
 	statusPath  string
 	cniHold     time.Duration
+	cniUnseen   time.Duration
 	unchainWait time.Duration
 	sandboxes   sync.Map // string: *cniSandbox
 	waiters     sync.Map // string: *waiter
-	// tagged are the pod devices the datapath last installed, by pod
-	// address. Written by the datapath goroutine.
-	tagged atomic.Pointer[map[netip.Addr]datapath.PodDev]
+	// tags are the pods the datapath last tagged (tagView), published
+	// whole by the datapath goroutine.
+	tags atomic.Pointer[tagView]
+	// readSeq numbers the datapath's pod device reads (PodDevCache.Seq):
+	// an ADD notes it on arrival, and is answered only from a read
+	// numbered after.
+	readSeq atomic.Uint64
 	// installer is the purelb-cni installer's last status. Written by its
 	// poller.
 	installer atomic.Pointer[cnisock.InstallerStatus]
@@ -220,6 +270,10 @@ type Agent struct {
 	ebpfApplied atomic.Bool
 	prober      atomic.Pointer[probeTicket]
 	probeCounts func() (map[string]datapath.ProbeCount, error)
+	// injectProbe sends the probe as a running pod's (datapath.InjectProbe);
+	// injectAfter is when the next may be (queue goroutine only).
+	injectProbe func(datapath.PodDevice, []netip.Addr) error
+	injectAfter time.Time
 
 	// events records events on pods; nil until Start.
 	events record.EventRecorder
@@ -240,11 +294,22 @@ type delivery struct {
 
 // session is what runs while egress is enabled on this node.
 type session struct {
-	stop       chan struct{}
-	spec       purelbv2.LBNodeAgentEgressSpec
-	synced     atomic.Bool
-	nodeStates listers.EgressNodeStateLister
-	nodes      cache.Indexer
+	// seq numbers the session (sessionSeq).
+	seq    uint64
+	stop   chan struct{}
+	spec   purelbv2.LBNodeAgentEgressSpec
+	synced atomic.Bool
+	// started is when the session started; syncedAt when its caches
+	// synced (written before synced is set, read after it is seen set);
+	// converged is set by the datapath goroutine at its first full apply
+	// (the restart convergence, Verification 4).
+	started, syncedAt time.Time
+	converged         atomic.Bool
+	// egressReady is that this node's lease says its routed egress
+	// addresses are in place (markEgressReady). Queue goroutine only.
+	egressReady bool
+	nodeStates  listers.EgressNodeStateLister
+	nodes       cache.Indexer
 	// addresses are every egress address (EgressAddress); watches the
 	// scoped EgressEndpoints watches (D6). Queue goroutine only.
 	addresses listers.EgressAddressNamespaceLister
@@ -254,6 +319,9 @@ type session struct {
 	// (syncRecords). Queue goroutine only.
 	snap     *snapshotWriter
 	reported map[types.UID]bool
+	// firstSeen is when each pod still starting was first seen without
+	// an address (trackStarting). Queue goroutine only.
+	firstSeen map[types.UID]time.Time
 	// For the pod-node stage: this node's pods, the policies, namespaces
 	// and Services (serviceRef selectors).
 	pods            cache.Indexer
@@ -281,8 +349,10 @@ func New(logger log.Logger, node, namespace string) *Agent {
 		placed:     map[netip.Addr]placement{}, dadFailed: map[netip.Addr]*dadBackoff{}, addrFlags: listAddrFlags,
 		sendProbe: sendUDPProbe, tableSlots: tableSlots, sockPath: cnisock.DefaultPath, snapPath: cnisock.SnapshotPath,
 		recordDir: cnisock.RecordDir, desiredPath: cnisock.DesiredPath, statusPath: cnisock.StatusPath, probeCounts: readProbeCounts,
-		cniHold: cniHold, unchainWait: unchainWait}
+		injectProbe: datapath.InjectProbe,
+		cniHold:     cniHold, cniUnseen: cniUnseenWait, unchainWait: unchainWait}
 	a.apply, a.tear = a.applyDatapath, a.teardown
+	a.runner.idle = a.runIdle
 	return a
 }
 
@@ -427,7 +497,8 @@ func (a *Agent) syncConfig() {
 
 // startSession starts egress's informers and its first capability probe.
 func (a *Agent) startSession(spec purelbv2.LBNodeAgentEgressSpec) {
-	s := &session{stop: make(chan struct{}), spec: spec, watches: map[string]*eeWatch{}, reported: map[types.UID]bool{},
+	s := &session{seq: sessionSeq.Add(1), stop: make(chan struct{}), spec: spec, watches: map[string]*eeWatch{}, reported: map[types.UID]bool{},
+		firstSeen: map[types.UID]time.Time{}, started: time.Now(),
 		snap: newSnapshotWriter(a.logger, a.node, a.snapPath, a.desiredPath,
 			cnisock.PluginEntry(a.namespace, logging.GetLevel().String()))}
 	a.restoreStage()
@@ -508,17 +579,39 @@ func (a *Agent) startSession(spec purelbv2.LBNodeAgentEgressSpec) {
 	for _, start := range podInformers.start {
 		start(s.stop)
 	}
-	kick := func() { a.add(keyDatapath, false) }
-	go watchRoutes(a.logger, s.stop, a.poolSet, kick)
-	go watchTunnel(a.logger, s.stop, kick)
-	go watchNft(a.logger, s.stop, kick)
-	go watchRules(a.logger, s.stop, kick)
-	go watchAddrs(a.logger, s.stop, a.placedAddrs, func(addr netip.Addr) { a.dadLost.Store(addr, true) }, kick)
+	// Each watcher's events, and its resubscriptions (for what it missed),
+	// owe a full apply for its cause (runkind.go); pod devices' events
+	// owe none (podDevEvent).
+	// The table is checked against the kernel only when something may
+	// have changed it: a deletion the nftables watch sees (or a
+	// resubscription, for what it missed), and each periodic reconcile.
+	nftKick := a.owe(oweNft)
+	a.foreignMarks.Store(nil) // the session's first apply reads them
+	go a.watchMarks(s.stop, a.owe(oweMarks))
+	go watchRoutes(a.logger, s.stop, a.poolSet, func() []netip.Prefix {
+		if p := a.clusterNets.Load(); p != nil {
+			return *p
+		}
+		return nil
+	}, a.owe(oweRoutes))
+	linksKick := a.owe(oweLinks)
+	go watchTunnel(a.logger, s.stop, a.owe(oweTunnel), a.podDevEvent, func() {
+		a.devFacts.Clear() // what was missed is read again
+		a.rescanDevs.Store(true)
+		linksKick()
+	})
+	go watchNft(a.logger, s.stop, func(p uint32) bool { return p != 0 && p == a.nftPort.Load() }, func() {
+		a.checkTable.Store(true)
+		nftKick()
+	})
+	go watchRules(a.logger, s.stop, a.owe(oweRules))
+	go watchAddrs(a.logger, s.stop, a.placedAddrs, func(addr netip.Addr) { a.dadLost.Store(addr, true) }, a.owe(oweAddrs))
 	go a.runProbes(s)
 	go a.serveCNI(s)
 	snapshots.Store(s.snap)
 	go s.snap.run(s.stop)
 	go a.pollInstaller(s.stop)
+	reconcile := a.owe(oweReconcile)
 	go func() {
 		t := time.NewTicker(reconcileInterval)
 		defer t.Stop()
@@ -527,7 +620,7 @@ func (a *Agent) startSession(spec purelbv2.LBNodeAgentEgressSpec) {
 			case <-s.stop:
 				return
 			case <-t.C:
-				kick()
+				reconcile() // the full apply that runs it reads every device and the table (run)
 			}
 		}
 	}()
@@ -537,6 +630,9 @@ func (a *Agent) startSession(spec purelbv2.LBNodeAgentEgressSpec) {
 		if !cache.WaitForCacheSync(s.stop, synced...) {
 			return
 		}
+		s.syncedAt = time.Now()
+		logging.Info(a.logger, "op", "egressStart", "node", a.node, "sync", s.syncedAt.Sub(s.started).String(),
+			"msg", "egress caches synced")
 		s.synced.Store(true)
 		a.add(keyDatapath, false)
 		a.add(keyPods, false)
@@ -581,7 +677,11 @@ func (a *Agent) stopSession() {
 	}
 	close(a.on.stop)
 	snapshots.CompareAndSwap(a.on.snap, nil)
+	if a.on.egressReady {
+		a.elect.SetEgressReady(false)
+	}
 	a.on = nil
+	a.startingUntil.Store(0)
 	a.syncFlowLog()
 	a.flowView.Store(nil)
 	if a.guard != nil {
@@ -595,11 +695,12 @@ func (a *Agent) stopSession() {
 	a.withdrawPlaced("egress disabled")
 	a.shared, a.faults, a.conds, a.podnode, a.podsWant, a.stageWant, a.claimed = nil, nil, nil, nil, nil, nil, nil
 	a.installed.Store(nil)
-	a.tagged.Store(nil)
+	a.tags.Store(nil)
 	a.installer.Store(nil)
 	a.stage.Store(nil)
 	a.ebpfApplied.Store(false)
 	a.prober.Store(nil)
+	a.injectAfter = time.Time{}
 	a.probing.Store(nil)
 	cniUnrecorded.Set(0)
 	a.acks.Store(nil)

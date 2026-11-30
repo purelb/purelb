@@ -43,6 +43,15 @@ func TestPoolRoute(t *testing.T) {
 	assert.False(t, poolRoute(netlink.Route{Table: 100, LinkIndex: 2}, nil))
 }
 
+// The local table's broadcast routes are this node's directed broadcasts,
+// which transit is dropped to; its other routes aren't.
+func TestBroadcastRoute(t *testing.T) {
+	local := unix.RT_TABLE_LOCAL
+	assert.True(t, broadcastRoute(netlink.Route{Table: local, Type: unix.RTN_BROADCAST}))
+	assert.False(t, broadcastRoute(netlink.Route{Table: local, Type: unix.RTN_LOCAL}))
+	assert.False(t, broadcastRoute(netlink.Route{Table: unix.RT_TABLE_MAIN, Type: unix.RTN_BROADCAST}))
+}
+
 // The agent's own tables are 7700, 7799 and 7900-7963.
 func TestOwnTable(t *testing.T) {
 	for _, table := range []int{7700, 7799, 7900, 7963} {

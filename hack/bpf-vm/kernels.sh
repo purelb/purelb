@@ -28,6 +28,8 @@
 #
 #   debian-6.6.15                  Debian's last 6.6 (the egress and address
 #                                  guard kernel floor; no netkit before 6.7)
+#   mainline-6.6.159               6.6 with CVE-2025-40183 fixed (egress
+#                                  requires it)
 #   debian-6.12.111                Debian 13's kernel
 #   debian-6.18.12-bpo             Debian 13 backports; 6.18 before 6.18.14
 #                                  has the speculation-barrier verifier bug
@@ -88,8 +90,8 @@ ubuntu-6.8.0-146-generic)
 	fetch $LAUNCHPAD/linux-modules-6.8.0-146-generic_6.8.0-146.146_amd64.deb 9287a0b722a7dd0c94a412eda8e27de4742a7925fdf2d08375b2f608516e6ab4
 	;;
 mainline-6.6.159)
-	# Not in the default matrix: Ubuntu's mainline build of the latest 6.6.y,
-	# for checking 6.6.15 findings against a current 6.6 stable kernel.
+	# Ubuntu's mainline build of a 6.6.y with CVE-2025-40183 fixed: the tunnel
+	# tests and the soak run here, since 6.6.15 leaks on the tunnel path.
 	REL=6.6.159-0606159-generic
 	MAINLINE=https://kernel.ubuntu.com/mainline/v6.6.159/amd64
 	fetch $MAINLINE/linux-image-unsigned-6.6.159-0606159-generic_6.6.159-0606159.202610151308_amd64.deb d094764fbfb698dbe47ac9560b250a419faf8bd8d842bcea5e3b673f7aa90979

@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,7 +173,7 @@ func markProg(t *testing.T, slot uint32) *ebpf.Program {
 	return p
 }
 
-type tunCase struct{ inner6, under6, l2 bool }
+type tunCase struct{ inner6, under6, l2, foreignMAC bool }
 
 func (c tunCase) String() string {
 	pick := func(b bool, y, n string) string {
@@ -181,7 +182,8 @@ func (c tunCase) String() string {
 		}
 		return n
 	}
-	return fmt.Sprintf("inner%s/underlay%s/%s", pick(c.inner6, "6", "4"), pick(c.under6, "6", "4"), pick(c.l2, "L2", "L3"))
+	return fmt.Sprintf("inner%s/underlay%s/%s%s", pick(c.inner6, "6", "4"), pick(c.under6, "6", "4"), pick(c.l2, "L2", "L3"),
+		pick(c.foreignMAC, "/foreignMAC", ""))
 }
 
 // TestNetnsTunnelEndToEnd drives the decided path with real traffic (D3):
@@ -199,10 +201,15 @@ func TestNetnsTunnelEndToEnd(t *testing.T) {
 	for _, inner6 := range []bool{false, true} {
 		for _, under6 := range []bool{false, true} {
 			for _, l2 := range []bool{false, true} {
-				c := tunCase{inner6, under6, l2}
+				c := tunCase{inner6: inner6, under6: under6, l2: l2}
 				t.Run(c.String(), func(t *testing.T) { tunnelCase(t, c) })
 			}
 		}
+		// The reply's destination MAC isn't the pod node's tunnel MAC, so the
+		// frame arrives PACKET_OTHERHOST, which the stack drops: pl_announce_tun
+		// makes it the node's own.
+		c := tunCase{inner6: inner6, l2: true, foreignMAC: true}
+		t.Run(c.String(), func(t *testing.T) { tunnelCase(t, c) })
 	}
 }
 
@@ -306,6 +313,9 @@ func tunnelCase(t *testing.T, c tunCase) {
 	require.NoError(t, objB.SetConfig(Config{Self: nodeB, TunIfindex: tunB.Attrs().Index, L2: c.l2,
 		TunMAC: TunnelMAC(nodeB), Underlay4: !c.under6, Underlay6: c.under6, Self4: underB.V4, Self6: underB.V6}))
 	require.NoError(t, objA.SetNode(nodeB, underB))
+	if c.foreignMAC {
+		underA.MAC = TunnelMAC(nodeB + 1)
+	}
 	require.NoError(t, objB.SetNode(nodeA, underA))
 	require.NoError(t, objA.SetSteer(slot, []uint64{nodeB}))
 	require.NoError(t, objB.SetPoolInterface(b.link(t, "pool").Attrs().Index, 0))
@@ -370,6 +380,48 @@ func tunnelCase(t *testing.T, c tunCase) {
 	assert.NotZero(t, cb["to_tunnel"][fam], "B tunnelled the replies")
 	assert.NotZero(t, ca["reply_local"][fam], "A admitted the replies")
 
+	// A directed broadcast of B's pool subnet is an ordinary address on A,
+	// so it is steered into the tunnel; B, whose local table makes it a
+	// broadcast, drops it rather than send it out as a broadcast frame.
+	if !c.inner6 {
+		bcasts, err := Broadcasts(b.nl)
+		require.NoError(t, err)
+		require.Contains(t, bcasts, netip.MustParseAddr("172.30.10.255"), "B's broadcast routes")
+		require.NoError(t, objB.SyncBroadcasts(bcasts))
+		heard := listenUDP(t, srv, 5353)
+		sendUDPFrom(t, pod, netip.MustParseAddrPort(fmt.Sprintf("%s:%d", egress4, slicePort)), netip.MustParseAddrPort("172.30.10.255:5353"), 5)
+		require.Eventually(t, func() bool {
+			cb, _ := objB.Counts()
+			return cb["broadcast"][0] == 5
+		}, 5*time.Second, 50*time.Millisecond, "%s: B dropped the 5 broadcasts", c)
+		time.Sleep(300 * time.Millisecond)
+		assert.Zero(t, heard(), "%s: the server heard a broadcast from the egress address", c)
+	}
+
+	// Transit from a port A doesn't own (a slice of B's) is forged, whole or
+	// fragmented: B drops each datagram and each fragment, the first by its
+	// port's owner, the later ones by the owner the first recorded (never
+	// the sender), and nothing reaches the server. The pod's MTU is lowered
+	// so its own fragments fit the tunnel in every mode.
+	forged := netip.AddrPortFrom(netip.MustParseAddr(egress), (sliceIndex+1)*4096+7)
+	for _, e := range []string{egress4, egress6} {
+		require.NoError(t, objB.SetSlice(netip.MustParseAddr(e), sliceIndex+1, nodeB))
+	}
+	require.NoError(t, pod.nl.LinkSetMTU(pod.link(t, "eth0"), 1280))
+	heardForged := listenUDPNet(t, srv, "udp", 5354)
+	before := cb["forged_inner"][fam]
+	dst := netip.AddrPortFrom(netip.MustParseAddr(server), 5354)
+	sendUDPPayload(t, pod, forged, dst, 3, []byte("whole"))
+	sendUDPPayload(t, pod, forged, dst, 2, make([]byte, 2000)) // two fragments each
+	require.Eventually(t, func() bool {
+		cb, _ := objB.Counts()
+		return cb["forged_inner"][fam]-before == 3+2*2
+	}, 5*time.Second, 50*time.Millisecond, "%s: B dropped 3 datagrams and 4 fragments as forged", c)
+	time.Sleep(300 * time.Millisecond)
+	cb, _ = objB.Counts()
+	assert.Equal(t, uint64(3+2*2), cb["forged_inner"][fam]-before, "%s: and nothing more", c)
+	assert.Zero(t, heardForged(), "%s: the server heard forged transit", c)
+
 	// A probes B (design 6.8): a Geneve datagram from A's underlay address
 	// to B's tunnel port; B reflects it, A records the reply.
 	selfU, peerU := underA.V4, underB.V4
@@ -401,6 +453,61 @@ func tunnelCase(t *testing.T, c tunCase) {
 	}
 	assert.NotZero(t, cb["probe_reflected"][pfam], "B reflected the probe")
 	assert.NotZero(t, ca["probe_reply"][pfam], "A recorded the reply")
+}
+
+// listenUDP counts the IPv4 datagrams h receives on port, broadcasts
+// included.
+func listenUDP(t *testing.T, h *host, port int) func() int32 {
+	t.Helper()
+	return listenUDPNet(t, h, "udp4", port)
+}
+
+// listenUDPNet counts the datagrams h receives on port on network ("udp4",
+// "udp": both families).
+func listenUDPNet(t *testing.T, h *host, network string, port int) func() int32 {
+	t.Helper()
+	var conn *net.UDPConn
+	require.NoError(t, h.in(func() error {
+		var err error
+		conn, err = net.ListenUDP(network, &net.UDPAddr{Port: port})
+		return err
+	}))
+	t.Cleanup(func() { _ = conn.Close() })
+	var n atomic.Int32
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, err := conn.ReadFrom(buf); err != nil {
+				return
+			}
+			n.Add(1)
+		}
+	}()
+	return n.Load
+}
+
+// sendUDPFrom sends count datagrams from h, from src to dst.
+func sendUDPFrom(t *testing.T, h *host, src, dst netip.AddrPort, count int) {
+	t.Helper()
+	sendUDPPayload(t, h, src, dst, count, []byte("bcast"))
+}
+
+// sendUDPPayload sends count datagrams of payload from h, from src to dst.
+func sendUDPPayload(t *testing.T, h *host, src, dst netip.AddrPort, count int, payload []byte) {
+	t.Helper()
+	require.NoError(t, h.in(func() error {
+		conn, err := net.DialUDP("udp", net.UDPAddrFromAddrPort(src), net.UDPAddrFromAddrPort(dst))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		for i := 0; i < count; i++ {
+			if _, err := conn.Write(payload); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
 }
 
 func nonzero(c map[string][2]uint64) map[string][2]uint64 {

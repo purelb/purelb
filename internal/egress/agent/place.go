@@ -70,6 +70,11 @@ func (a *Agent) placing(s *session, ea *purelbv2.EgressAddress, g *purelbv2.Serv
 		if ea.Spec.SharedWith != nil {
 			return 0, w, nil
 		}
+		if g.Spec.External != nil && g.Spec.External.Announce == purelbv2.PoolTypeRemote {
+			// No pools to take a prefix from: a host route, as for a Service's.
+			w.p = egresshook.EgressPlacement{Routed: true, Subnet: purelbv2.HostSubnet(addr.AsSlice())}
+			return 0, w, nil
+		}
 		if g.Spec.Remote == nil {
 			return 0, w, fmt.Errorf("group %s has no routed pools", g.Name)
 		}
@@ -229,6 +234,46 @@ func (a *Agent) syncPlacement(h holdings) {
 	}
 }
 
+// markEgressReady marks this node's lease once its routed addresses are in
+// place: each held one read in full and placed (a shared one's placing is
+// the Service path's), or reported as a fault. Pod nodes steer routed
+// egress only to advertisers so marked, so a restarted advertiser gets no
+// traffic before it can forward it. Marked once a session, from the first
+// sync that holds a routed address: a later new address has no Active
+// slice on any pod node until this node acks it (D6), so it never unmarks
+// the node for the others. A node that withdraws its routed addresses,
+// partitioned (design 8.8) or with its guard standing down (6.10),
+// unmarks and earns the mark again. Queue goroutine only.
+func (a *Agent) markEgressReady(s *session, h holdings) {
+	if a.partitioned() || (a.guard != nil && a.guard.StandingDown()) {
+		if s.egressReady {
+			s.egressReady = false
+			a.elect.SetEgressReady(false)
+		}
+		return
+	}
+	if s.egressReady || len(h.routed) == 0 {
+		return
+	}
+	for addr := range h.routed {
+		if h.pending[addr] {
+			return
+		}
+		if _, place := h.place[addr]; !place {
+			continue
+		}
+		if _, placed := a.placed[addr]; !placed {
+			if _, fault := h.faults[addr]; !fault {
+				return
+			}
+		}
+	}
+	s.egressReady = true
+	logging.Info(a.logger, "op", "egressPlace", "node", a.node, "routed", len(h.routed),
+		"converged", time.Since(s.syncedAt).String(), "msg", "routed addresses in place: marking the lease ready")
+	a.elect.SetEgressReady(true)
+}
+
 // publishPlaced publishes placed's addresses for the address watcher.
 func (a *Agent) publishPlaced() {
 	set := make(map[netip.Addr]bool, len(a.placed))
@@ -300,16 +345,22 @@ func (a *Agent) installedHeld(w dpWant) {
 }
 
 // listAddrFlags lists the node's addresses with their IFA flags (the
-// default addrFlags).
+// default addrFlags). One dump per family: on kernels 6.12 and 6.18 those
+// run without RTNL (6.6 takes it either way), while an all-families dump
+// always takes it, and this runs on the
+// queue goroutine every datapath sync (measured: seconds of a pod burst
+// spent waiting for RTNL there, delaying every pod's CNI ADD).
 func listAddrFlags() (map[netip.Addr]int, error) {
-	list, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
-	if err != nil {
-		return nil, err // a partial dump too: no presence verdicts this sync
-	}
-	out := make(map[netip.Addr]int, len(list))
-	for _, l := range list {
-		if ip, ok := netip.AddrFromSlice(l.IP); ok {
-			out[ip.Unmap()] = l.Flags
+	out := map[netip.Addr]int{}
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		list, err := netlink.AddrList(nil, family)
+		if err != nil {
+			return nil, err // a partial dump too: no presence verdicts this sync
+		}
+		for _, l := range list {
+			if ip, ok := netip.AddrFromSlice(l.IP); ok {
+				out[ip.Unmap()] = l.Flags
+			}
 		}
 	}
 	return out, nil

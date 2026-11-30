@@ -82,6 +82,9 @@ func RemovePins(pinDir string) error {
 		return errors.Join(append(errs, err)...)
 	}
 	for name := range spec.Maps {
+		if !pinned(name) {
+			continue
+		}
 		if err := os.Remove(filepath.Join(pinDir, name)); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
@@ -192,7 +195,7 @@ func Pinned(pinDir string) bool {
 
 func isEgressPin(spec *ebpf.CollectionSpec, name string) bool {
 	if _, isMap := spec.Maps[name]; isMap {
-		return true
+		return pinned(name)
 	}
 	for _, prefix := range pinPrefixes {
 		if strings.HasPrefix(name, prefix) {

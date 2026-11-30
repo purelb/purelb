@@ -156,35 +156,46 @@ class Cluster:
             return False
         return expect_nodes is None or desired == expect_nodes
 
-    def restart_daemonset(self, namespace: str, name: str) -> None:
-        """Force a rollout so a changed CR is definitely in effect.
+    def restart_lbnodeagents(self, expect_nodes: int, timeout: float = 300.0) -> None:
+        """Restart every node's lbnodeagent at once and wait for all of them.
 
-        The CR controller pushes new config into a running announcer, but
-        nothing the agent exports says WHICH generation is live. A test
-        that changed an LBNodeAgent and carried straight on would be
-        racing an informer, and would fail in the shape of "the feature
-        does not work" rather than "the config had not landed yet".
-        Restarting replaces that race with a condition that can be waited
-        on -- at the cost of a rollout, which is the right trade for a
-        test whose whole subject is packets sent at announcement time.
+        For a test that only needs the agents to start again with a changed
+        LBNodeAgent: the guard program is loaded only at startup, and for
+        other config nothing the agent exports says WHICH generation is
+        live, so a restart turns an informer race into a condition that
+        can be waited on. Every pod is deleted at once rather than rolled:
+        the DaemonSet's minReadySeconds (30 s) made a roll ~41 s a node,
+        and none of these tests is about traffic through a restart (the
+        rolling-update cases restart the agents their own way).
+
+        Done when every node has a Ready pod that isn't one of the old
+        ones, and no old pod is left: an old pod still terminating holds
+        the hostNetwork metrics port.
         """
-        self.apps.patch_namespaced_daemon_set(
-            name,
-            namespace,
-            {
-                "spec": {
-                    "template": {
-                        "metadata": {
-                            "annotations": {
-                                "purelb.io/e2e-restarted-at": _dt.datetime.now(
-                                    _dt.timezone.utc
-                                ).isoformat()
-                            }
-                        }
-                    }
-                }
-            },
-        )
+        from .wait import wait_until
+
+        ns = self.purelb_namespace
+        old = self.pods(ns, "component=lbnodeagent")
+        gone = {p.metadata.uid for p in old}
+        for p in old:
+            try:
+                self.core.delete_namespaced_pod(p.metadata.name, ns)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+
+        def restarted() -> Optional[bool]:
+            pods = self.pods(ns, "component=lbnodeagent")
+            if len(pods) != expect_nodes or any(p.metadata.uid in gone for p in pods):
+                return None
+            ready = all(
+                any(c.type == "Ready" and c.status == "True" for c in (p.status.conditions or []))
+                for p in pods
+            )
+            return True if ready else None
+
+        wait_until(restarted, timeout=timeout, interval=2.0,
+                   description="every lbnodeagent to restart")
 
     # -------------------------------------------------------------- services
 
@@ -329,8 +340,8 @@ class Cluster:
 
         Uses a field selector rather than matching text. The bash version
         piped `kubectl get pods -o wide` through `grep "$node"`, which also
-        matched the NAME and IP columns and could not tell purelb2-1 from
-        purelb2-10.
+        matched the NAME and IP columns and could not tell node-1 from
+        node-10.
         """
         found = self._pods(namespace, label_selector, field_selector=f"spec.nodeName={node}")
         return found[0] if found else None

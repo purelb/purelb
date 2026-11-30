@@ -384,6 +384,14 @@ def test_address_is_announced_on_a_node_interface(node_ips: Dict[str, str], allo
     assert iface not in ("lo",), f"{allocated[0]} announced on {iface}, which carries no traffic"
 
 
+@pytest.mark.skipif(ANNOUNCE != "remote", reason="local announces on one node's interface")
+def test_address_is_a_host_route_on_every_kube_lb0(node_ips: Dict[str, str], allocated):
+    host = f"{allocated[0]}/{128 if ':' in allocated[0] else 32}"
+    for node, ip in node_ips.items():
+        wait_until(lambda ip=ip: host in nodes.ssh(ip, "ip -o addr show kube-lb0"), timeout=30,
+                   description=f"{host} on {node}'s kube-lb0")
+
+
 @pytest.mark.skipif(ANNOUNCE != "local", reason="reachability is checked from a node on the VIP subnet")
 def test_vip_serves_the_backend(cluster: Cluster, node_ips: Dict[str, str], allocated):
     """HTTP from a node, which is what a client would do.

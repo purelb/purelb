@@ -89,8 +89,8 @@ func (a *Allocator) AllocateEgress(group string, req AllocRequest) ([]net.IP, er
 	if !ok {
 		return nil, fmt.Errorf("%w %q", ErrUnknownPool, group)
 	}
-	a.populateFromExisting(st.pools)
-	if !a.populated.Load() {
+	a.populateFromExisting(st)
+	if !st.populated.Load() {
 		return nil, errors.New("allocator pools not populated yet")
 	}
 	ctx, cancel := a.poolContext()

@@ -128,6 +128,16 @@ grep "k8gobgp:" deployments/install-${NEW}.yaml          # confirms new tag in o
 grep bgpnodestatuses build/build/purelb/templates/gobgp-rbac.yaml  # confirms rule injection
 ```
 
+**Required: the egress slab soak.** It takes about an hour and needs QEMU and
+KVM, so it isn't in CI. Run it on a host with memory to spare, not a workstation:
+
+```bash
+hack/bpf-vm/stage-perf.sh soak    # every line must read PASS, one per kernel
+```
+
+It fails on over 50 MB of slab growth in 10 minutes on any of the direct and
+tunnel paths. A failure names the kernel's console log.
+
 **Required (not "if handy"): clean-cluster smoke test.** Per project
 convention, pre-existing CRDs/state mask real ordering bugs. Until CI has
 an automated end-to-end smoke test, this manual run is the only thing

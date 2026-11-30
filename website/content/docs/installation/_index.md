@@ -10,3 +10,4 @@ PureLB can be installed using kubectl manifests or Helm. Both methods support op
 * [Install with Manifests](manifest) -- Quick installation using kubectl apply.
 * [Install with Helm](helm) -- Recommended for production, with full configuration control.
 * [Your First LoadBalancer Service](first-service) -- End-to-end walkthrough from ServiceGroup creation to a working service.
+* [Uninstall](uninstall) -- Removing PureLB, and what it leaves on each node.

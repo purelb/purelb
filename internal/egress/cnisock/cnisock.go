@@ -62,6 +62,13 @@ var (
 // ProbePort is the probe's UDP destination port (discard).
 const ProbePort = 9
 
+// ProbeDatagrams is how many datagrams a probe sends per family, from the
+// pod (the plugin) or as the pod's (the agent): any forwarded is enough.
+const ProbeDatagrams = 3
+
+// ProbePayload marks a probe datagram for anyone who captures it.
+var ProbePayload = []byte("purelb egress stage probe")
+
 // Stages a probe finds: pl_pod_tag's mark reaches classify (Mark), the
 // packet reaches it without the mark (SourceIP), or it never reaches
 // netfilter (Bypassed: the eBPF stage's case).
@@ -99,6 +106,15 @@ type Request struct {
 	Name        string   `json:"name"`
 	UID         string   `json:"uid,omitempty"`
 	IPs         []string `json:"ips,omitempty"`
+	// HostIfindex, on ADD, is the host-side index of the pod's interface
+	// (its veth's or netkit's peer), 0 when the plugin couldn't tell: the
+	// agent reads that device for the pod instead of searching every new
+	// one (user decision 2026-11-22).
+	HostIfindex int `json:"hostIfindex,omitempty"`
+	// MAC, on ADD, is the pod interface's MAC from the primary's result,
+	// empty when it doesn't say: the agent then reads it. Added without a
+	// version change: an agent that doesn't know it ignores it.
+	MAC string `json:"mac,omitempty"`
 }
 
 // Response is the agent's answer: a Result, or an Error that fails the

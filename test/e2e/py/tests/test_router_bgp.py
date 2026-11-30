@@ -125,17 +125,27 @@ def hop_is_node(topo: topology.Topology, node: str, hop: str, family: str) -> bo
 
 
 @pytest.fixture(scope="module")
-def gobgp_error_baseline(topo: topology.Topology, gobgp_metrics):
+def gobgp_error_baseline(capabilities, topo: topology.Topology, gobgp_metrics):
     """k8gobgp's error counters as the module started, so the last test can
     assert nothing in the module made them move."""
+    # Module fixtures are set up before the per-test capability gate, so
+    # without this a cluster with no k8gobgp errors here instead of
+    # skipping; the gate then skips (or fails under --require).
+    if not capabilities["bgp"]:
+        return {}
     return {node: gobgp_metrics(node) for node in sorted(topo.node_ips)}
 
 
 @pytest.fixture(scope="module")
-def gobgpd_error_baseline(topo: topology.Topology, gobgpd_metrics):
+def gobgpd_error_baseline(capabilities, topo: topology.Topology, gobgpd_metrics):
     """gobgpd's scrape errors as the module started. A RIB family gobgpd
     can't read is reported there (promhttp_metric_handler_errors_total
     {cause="gathering"}), not as a missing series."""
+    # Module fixtures are set up before the per-test capability gate, so
+    # without this a cluster with no k8gobgp errors here instead of
+    # skipping; the gate then skips (or fails under --require).
+    if not capabilities["bgp"]:
+        return {}
     return {node: gobgpd_metrics(node) for node in sorted(topo.node_ips)}
 
 

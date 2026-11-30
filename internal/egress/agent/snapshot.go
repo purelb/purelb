@@ -168,7 +168,7 @@ func snapshotOf(pn *podNode, pods []*corev1.Pod, spec purelbv2.LBNodeAgentEgress
 	s := &cnisock.Snapshot{MaxAgeSeconds: int64(maxAge / time.Second)}
 	for _, pod := range pods {
 		if st, ok := pn.pods[pod.Namespace+"/"+pod.Name]; ok {
-			s.Pods = append(s.Pods, cnisock.SnapshotPod{Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID),
+			s.Pods = append(s.Pods, cnisock.SnapshotPod{Namespace: pod.Namespace, Name: pod.Name, UID: sandboxUID(pod),
 				FailClosed: st.failClosed})
 		}
 	}

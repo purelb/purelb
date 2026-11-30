@@ -104,11 +104,13 @@ func (a *Agent) steeringWithout(s *session, stage *datapath.PodStage, without st
 			byAddr[addr] = ea
 		}
 	}
-	live := a.elect.SteeringLive()
+	// Routed advertisers count once their lease says their addresses are
+	// in place (markEgressReady).
+	ready := a.elect.SteeringReady()
 	for id, sl := range stage.Slots {
 		st := dpSteer{addr: sl.Addr}
 		if ea := byAddr[sl.Addr]; ea != nil && d != nil {
-			st.holders = a.holdersOf(s, ea, d.groups[ea.Spec.ServiceGroup], sl.Addr, live, without)
+			st.holders = a.holdersOf(s, ea, d.groups[ea.Spec.ServiceGroup], sl.Addr, ready, without)
 			st.routed = ea.Spec.PoolType == "Routed"
 			st.mtu = int(ea.Spec.PoolMTU)
 		}
@@ -121,7 +123,8 @@ func (a *Agent) steeringWithout(s *session, stage *datapath.PodStage, without st
 // node's steering view (§5.5, D1): a dedicated local address's election
 // winner; a dedicated routed address's live advertisers (D7); a shared
 // address's nodes as its Services' LB path places it (Inherit). Only
-// egress-capable nodes can hold one, and never node without.
+// egress-capable nodes can hold one, and never node without. Routed ones
+// come from live, the live nodes whose routed addresses are in place.
 func (a *Agent) holdersOf(s *session, ea *purelbv2.EgressAddress, g *purelbv2.ServiceGroup, addr netip.Addr,
 	live []string, without string) []string {
 	capable := func(name string) bool {

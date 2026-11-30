@@ -115,7 +115,7 @@ Announcing a VIP on a NIC that does **not** hold the node's default route works 
 - Reply traffic follows the default route out the *other* NIC (asymmetric routing). With strict reverse-path filtering (`rp_filter=1`, the RHEL-family default) the kernel drops the inbound connection on the VIP's NIC before PureLB's announcement even matters.
 - Fix it with source-based policy routing — route traffic *from* the VIP's subnet via that NIC's gateway — or relax `rp_filter` to loose (`2`) on the announcing NIC. Deployments whose clients are all on the VIP's own subnet are unaffected.
 
-Example (netplan, second NIC `eth2` on `172.30.250.0/24`, gateway `.1`; keeps DHCP and demotes eth2's default route so eth1 stays primary):
+Example (netplan, second NIC `eth2` on `192.0.2.0/24`, gateway `.1`; keeps DHCP and demotes eth2's default route so eth1 stays primary):
 
 ```yaml
 network:
@@ -125,11 +125,11 @@ network:
       dhcp4: true
       dhcp4-overrides: {route-metric: 200, use-dns: false}
       routes:
-      - {to: default, via: 172.30.250.1, table: 250}
+      - {to: default, via: 192.0.2.1, table: 250}
       routing-policy:
-      - {from: 172.30.250.0/24, to: 172.24.0.0/16, table: 254, priority: 990}   # pods stay on main
-      - {from: 172.30.250.0/24, to: 172.30.0.0/16, table: 254, priority: 991}   # cluster nets stay on main
-      - {from: 172.30.250.0/24, table: 250, priority: 1000}                      # everything else via eth2
+      - {from: 192.0.2.0/24, to: 10.244.0.0/16, table: 254, priority: 990}   # pods stay on main
+      - {from: 192.0.2.0/24, to: 198.51.100.0/24, table: 254, priority: 991} # other node subnets stay on main
+      - {from: 192.0.2.0/24, table: 250, priority: 1000}                      # everything else via eth2
 ```
 
 ## Known Limitations

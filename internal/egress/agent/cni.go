@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"net"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -25,7 +26,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"purelb.io/internal/egress/cnisock"
-	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/logging"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
@@ -36,6 +36,13 @@ const keyCNI = "agent:cni"
 // cniHold is the longest an ADD waits for a selected pod's slice and
 // classifier: the measured claim p99 (D17).
 const cniHold = 25 * time.Second
+
+// cniUnseenWait is how long an ADD for a pod the agent's pod watch hasn't
+// shown yet waits for it, in a namespace a FailOpen policy covers, before
+// passing: under a burst kubelet's ADD can beat the watch event, and a
+// selected pod would start unclassified. A FailClosed namespace waits up
+// to cniHold instead; a namespace no policy covers passes at once.
+const cniUnseenWait = 2 * time.Second
 
 var (
 	cniRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -58,7 +65,21 @@ func init() {
 type cniSandbox struct {
 	namespace, name, uid string
 	ips                  []netip.Addr
-	deleted              bool
+	// hostIfindex is the host-side device its ADD named, 0 for none; mac
+	// the pod interface's MAC it gave, zero for none.
+	hostIfindex int
+	mac         [6]byte
+	// added orders the ADDs: a pod's newest names its device.
+	added   time.Time
+	deleted bool
+}
+
+// podHint is what a pod's newest ADD said of its host-side device: its
+// index and the pod interface's MAC (zero: not said).
+type podHint struct {
+	dev int
+	mac [6]byte
+	at  time.Time
 }
 
 // waiter is an ADD waiting for its pod. verdict is the queue goroutine's
@@ -66,9 +87,21 @@ type cniSandbox struct {
 type waiter struct {
 	namespace, name, uid string
 	ips                  []netip.Addr
-	verdict              atomic.Pointer[cniVerdict]
-	closed               atomic.Bool
-	done                 chan struct{}
+	// unseenUntil is when an ADD for a pod not seen yet stops waiting for
+	// it (cniUnseenWait).
+	unseenUntil time.Time
+	// hint is the host-side device the ADD named (0: none); seq the
+	// datapath's device-read number when it arrived: it is answered only
+	// from a read numbered after (tagView.ready).
+	hint int
+	seq  uint64
+	// duringFull: it arrived while a full apply ran; waited: its pod's
+	// tag was waited for (addWaitedFull).
+	duringFull bool
+	waited     atomic.Bool
+	verdict    atomic.Pointer[cniVerdict]
+	closed     atomic.Bool
+	done       chan struct{}
 }
 
 // cniVerdict is what an ADD answers now: a result, or an error that fails
@@ -78,6 +111,8 @@ type cniVerdict struct {
 	final       bool
 	// probe asks the plugin for the stage probe (ADD).
 	probe bool
+	// note, when set, is logged at Info with the answer.
+	note string
 }
 
 func (w *waiter) set(v *cniVerdict) {
@@ -121,7 +156,13 @@ func (a *Agent) handleCNI(req cnisock.Request) cnisock.Response {
 	if req.ContainerID == "" || req.Namespace == "" || req.Name == "" {
 		return a.cniAnswer(req, &cniVerdict{err: "the request names no sandbox or pod"})
 	}
-	sb := &cniSandbox{namespace: req.Namespace, name: req.Name, uid: req.UID, ips: ips}
+	sb := &cniSandbox{namespace: req.Namespace, name: req.Name, uid: req.UID, ips: ips, added: time.Now()}
+	if req.Op == cnisock.OpAdd {
+		sb.hostIfindex = req.HostIfindex
+		if hw, err := net.ParseMAC(req.MAC); err == nil && len(hw) == 6 {
+			copy(sb.mac[:], hw)
+		}
+	}
 	switch req.Op {
 	case cnisock.OpAdd:
 		return a.cniAdd(req, sb)
@@ -154,11 +195,15 @@ func (a *Agent) cniAdd(req cnisock.Request, sb *cniSandbox) cnisock.Response {
 		a.add(keyPods, false)
 		return a.cniAnswer(req, &cniVerdict{result: cnisock.ResultPass})
 	}
-	w := &waiter{namespace: req.Namespace, name: req.Name, uid: req.UID, ips: sb.ips, done: make(chan struct{})}
+	w := &waiter{namespace: req.Namespace, name: req.Name, uid: req.UID, ips: sb.ips, done: make(chan struct{}),
+		unseenUntil: start.Add(a.cniUnseen), hint: req.HostIfindex, seq: a.readSeq.Load(), duringFull: a.fullRunning.Load()}
 	a.waiters.Store(req.ContainerID, w)
 	defer a.waiters.Delete(req.ContainerID)
 	a.add(keyPods, false)
 	a.add(keyCNI, false)
+	// Decided again when an unseen pod's wait ends.
+	unseen := time.AfterFunc(a.cniUnseen, func() { a.add(keyCNI, false) })
+	defer unseen.Stop()
 	t := time.NewTimer(a.cniHold)
 	defer t.Stop()
 	select {
@@ -168,6 +213,9 @@ func (a *Agent) cniAdd(req cnisock.Request, sb *cniSandbox) cnisock.Response {
 	v := w.verdict.Load()
 	if v == nil {
 		v = &cniVerdict{err: "the pod's egress isn't in place yet; kubelet retries"}
+	}
+	if w.duringFull && w.waited.Load() && v.err == "" {
+		addWaitedFull.Inc()
 	}
 	return a.cniAnswer(req, v)
 }
@@ -189,9 +237,12 @@ func (a *Agent) cniAnswer(req cnisock.Request, v *cniVerdict) cnisock.Response {
 		logging.Info(a.logger, append(kv, "msg", "asking the plugin for the stage probe")...)
 		return cnisock.Response{Result: v.result, Probe: true}
 	}
-	if result == cnisock.ResultHeld {
+	switch {
+	case result == cnisock.ResultHeld:
 		logging.Info(a.logger, append(kv, "msg", "its slice isn't ready: its traffic leaving the cluster is dropped until it is")...)
-	} else {
+	case v.note != "":
+		logging.Info(a.logger, append(kv, "msg", v.note)...)
+	default:
 		logging.Debug(a.logger, kv...)
 	}
 	return cnisock.Response{Result: v.result}
@@ -204,10 +255,7 @@ func (a *Agent) syncCNI() {
 	if s == nil || !s.synced.Load() || pn == nil {
 		return
 	}
-	var tagged map[netip.Addr]datapath.PodDev
-	if t := a.tagged.Load(); t != nil {
-		tagged = *t
-	}
+	tv := a.tags.Load()
 	a.syncRecords(s, pn)
 	c := a.capability.Load()
 	a.waiters.Range(func(k, v any) bool {
@@ -216,21 +264,42 @@ func (a *Agent) syncCNI() {
 		if a.stageGated(st, k.(string)) {
 			return true // decided again when the stage is known or installed
 		}
-		w.set(a.askProbe(k.(string), st, cniDecide(s, pn, c, tagged, w)))
+		verdict := cniDecide(s, pn, c, tv, w)
+		if verdict == nil && st.selected {
+			w.waited.Store(true) // for its tag
+		}
+		w.set(a.askProbe(k.(string), st, verdict))
 		return true
 	})
+	a.probeRunning(pn, tv)
+}
+
+// sandboxUID is the UID kubelet gives pod's sandboxes (the CNI's
+// K8S_POD_UID). A static pod's is its manifest hash, which its mirror pod
+// in the API carries in the config.mirror annotation; the mirror pod's
+// own UID is another.
+func sandboxUID(pod *corev1.Pod) string {
+	if h := pod.Annotations[corev1.MirrorPodAnnotationKey]; h != "" {
+		return h
+	}
+	return string(pod.UID)
 }
 
 // cniDecide is w's verdict (§8.1): ready once a selected pod's slot and
 // classifier are installed; held or passed meanwhile, as its policies'
 // failure policy says; nil until its device carries what the plan wants.
-func cniDecide(s *session, pn *podNode, c *purelbv2.EgressCapability, tagged map[netip.Addr]datapath.PodDev,
-	w *waiter) *cniVerdict {
+func cniDecide(s *session, pn *podNode, c *purelbv2.EgressCapability, tv *tagView, w *waiter) *cniVerdict {
 	key := w.namespace + "/" + w.name
 	obj, ok, _ := s.pods.GetByKey(key)
-	if pod, isPod := obj.(*corev1.Pod); !ok || !isPod || (w.uid != "" && string(pod.UID) != w.uid) {
-		if pn.failClosedNS[w.namespace] {
+	if pod, isPod := obj.(*corev1.Pod); !ok || !isPod || (w.uid != "" && sandboxUID(pod) != w.uid) {
+		switch {
+		case pn.failClosedNS[w.namespace]:
 			return nil // not seen yet, and may be one a FailClosed policy selects
+		case pn.policyNS[w.namespace] && time.Now().Before(w.unseenUntil):
+			return nil // not seen yet: a moment for the pod watch
+		case pn.policyNS[w.namespace]:
+			return &cniVerdict{result: cnisock.ResultPass, final: true,
+				note: "the pod watch hasn't shown the pod yet: it starts unclassified, and is classified once it does"}
 		}
 		return &cniVerdict{result: cnisock.ResultPass, final: true}
 	}
@@ -242,13 +311,15 @@ func cniDecide(s *session, pn *podNode, c *purelbv2.EgressCapability, tagged map
 		return nil // the datapath's first probe is still running
 	}
 	if !c.EgressCapable {
-		if st.hold {
+		// Its device isn't tagged here, so a pod a FailClosed policy
+		// selects never starts, whether or not its slot is Active.
+		if st.hold || st.failClosed {
 			return &cniVerdict{err: "this node can't run egress, and a FailClosed policy selects the pod (D29)", final: true}
 		}
 		return &cniVerdict{result: cnisock.ResultPass, final: true}
 	}
 	for _, ip := range w.ips {
-		if d, ok := tagged[ip]; !ok || d.PodSet != st.podSet || d.Hold != st.hold {
+		if !tv.ready(ip, st.podSet, st.hold, w) {
 			return nil
 		}
 	}
@@ -264,17 +335,18 @@ func cniDecide(s *session, pn *podNode, c *purelbv2.EgressCapability, tagged map
 }
 
 // sandboxInput is what the plugin reported, for planPodNode: the
-// addresses of pods with a live sandbox, and the pods whose sandboxes were
-// all deleted, each matched to its pod by UID (a pod recreated under the
+// addresses of pods with a live sandbox, the pods whose sandboxes were
+// all deleted, and the host-side device a live sandbox's ADD named, each
+// matched to its pod by UID (a pod recreated under the
 // same name is another). Records of deleted sandboxes whose addresses
 // their pod no longer has, or of pods the API no longer has, are dropped.
 // Queue goroutine only.
-func (a *Agent) sandboxInput(pods []*corev1.Pod) (map[string][]netip.Addr, map[string]bool) {
+func (a *Agent) sandboxInput(pods []*corev1.Pod) (map[string][]netip.Addr, map[string]bool, map[string]podHint) {
 	byUID, byName := map[string]*corev1.Pod{}, map[string]*corev1.Pod{}
 	for _, p := range pods {
-		byUID[string(p.UID)], byName[p.Namespace+"/"+p.Name] = p, p
+		byUID[sandboxUID(p)], byName[p.Namespace+"/"+p.Name] = p, p
 	}
-	ips, ended := map[string][]netip.Addr{}, map[string]bool{}
+	ips, ended, devs := map[string][]netip.Addr{}, map[string]bool{}, map[string]podHint{}
 	a.sandboxes.Range(func(k, v any) bool {
 		sb := v.(*cniSandbox)
 		name := sb.namespace + "/" + sb.name
@@ -296,9 +368,12 @@ func (a *Agent) sandboxInput(pods []*corev1.Pod) (map[string][]netip.Addr, map[s
 			}
 		default:
 			ips[name] = append(ips[name], sb.ips...)
+			if h := devs[name]; sb.hostIfindex > 0 && !sb.added.Before(h.at) {
+				devs[name] = podHint{dev: sb.hostIfindex, mac: sb.mac, at: sb.added}
+			}
 			delete(ended, name)
 		}
 		return true
 	})
-	return ips, ended
+	return ips, ended, devs
 }

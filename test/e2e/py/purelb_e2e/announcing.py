@@ -109,6 +109,6 @@ def has_node(value: Optional[str], node: str) -> bool:
 
     Entry-wise, comparing the node field exactly. The bash helper this
     replaces was written entry-wise for the same reason: a substring test
-    matches "purelb2-1" against a "purelb2-10" entry.
+    matches "node-1" against a "node-10" entry.
     """
     return any(a.node == node for a in parse(value))

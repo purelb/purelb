@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"strings"
@@ -46,6 +47,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/connrotation"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 )
@@ -70,8 +72,12 @@ type Client struct {
 	// restConfig is the configuration client and crClient were built
 	// from, kept to build the election's own clientset and for egress.
 	restConfig *rest.Config
-	events     record.EventRecorder
-	queue      workqueue.TypedRateLimitingInterface[queueItem]
+	// conns dials every connection of the clients built from restConfig
+	// (the election's and egress's included), so CloseConnections can
+	// drop them all.
+	conns  *connrotation.Dialer
+	events record.EventRecorder
+	queue  workqueue.TypedRateLimitingInterface[queueItem]
 
 	// priority is egress's priority lane: keys synced ahead of anything
 	// on queue (the claim path, D-conc). Adding one also adds priorityWake
@@ -389,6 +395,7 @@ func New(cfg *Config) (*Client, error) {
 	if cfg.Burst != 0 {
 		k8sConfig.Burst = cfg.Burst
 	}
+	conns := rotatingDialer(k8sConfig)
 	clientset, err := kubernetes.NewForConfig(k8sConfig)
 	if err != nil {
 		return nil, fmt.Errorf("creating Kubernetes client: %s", err)
@@ -411,6 +418,7 @@ func New(cfg *Config) (*Client, error) {
 		client:          clientset,
 		crClient:        crClient,
 		restConfig:      k8sConfig,
+		conns:           conns,
 		events:          recorder,
 		queue:           queue,
 		egress:          cfg.Egress,
@@ -745,6 +753,23 @@ const (
 	electionQPS   = 5
 	electionBurst = 10
 )
+
+// rotatingDialer makes cfg dial through a dialer that can close every
+// connection it made, which clients built from cfg or a copy of it share.
+func rotatingDialer(cfg *rest.Config) *connrotation.Dialer {
+	d := connrotation.NewDialer((&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
+	cfg.Dial = d.DialContext
+	return d
+}
+
+// CloseConnections closes every API connection of this process's clients;
+// each reconnects on its next request, its watches resuming. The node
+// agent calls it when its node's address changes: a connection from the
+// old address stays up, dead, until client-go's health check gives up on
+// it (about 45 s), longer than the node's Lease lasts.
+func (c *Client) CloseConnections() {
+	c.conns.CloseAll()
+}
 
 // ElectionClientset returns a clientset for the election with its own
 // rate limiter, so Lease renewals never queue behind this process's

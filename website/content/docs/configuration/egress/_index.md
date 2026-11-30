@@ -73,6 +73,8 @@ A `ClusterEgress` is the same policy, cluster-scoped, for an administrator. It s
 
 While a selected pod's egress isn't ready, `FailClosed` drops its traffic leaving the cluster and `FailOpen` lets it leave from the pod's own address. The plugin waits up to 25 seconds for the pod's slice before letting it start. A `FailClosed` pod doesn't start at all on a node that can't run egress, or while a node's first selected pods wait for its eBPF stage: the CNI plugin fails its ADD and kubelet retries.
 
+A `serviceRef` policy selects the pods its Service's selector selects. When the Service loses its selector, stops being a LoadBalancer or is deleted, the policy reports why (`Contained=False` with `ServiceHasNoSelector`, `ServiceNotLoadBalancer` or `ServiceNotFound`) and selects no pods, so their traffic leaves as unselected traffic does, under `FailClosed` too. A failure policy covers pods a policy selects; whoever can change the Service can change which pods it selects.
+
 ### Addresses and ports
 
 `affinity.mode` | What pods share
@@ -89,11 +91,15 @@ On a **local** pool, one node holds the address, chosen by the same Lease electi
 
 On a **routed** pool, every live node matching `announcerNodeSelector` advertises the address through BGP and serves its replies. With the pool's `aggregation` shorter than a host route, every one of them advertises the pool's aggregate and serves every address in it. Set `announcerNodeSelector` to the nodes that peer.
 
+Pod nodes send routed traffic only to advertisers that are ready. A node marks its Lease `purelb.io/egress-ready: "true"` once its routed addresses are in place, so an agent that has just restarted gets no traffic until it can forward it. A node whose address guard stands down removes the mark while its routed addresses are withdrawn. A node cut off from the API server comes back unmarked, and is marked again once its addresses are placed.
+
+The mark doesn't wait for BGP. If your router filters by reverse path in strict mode, traffic through a restarted advertiser is dropped from the time it is marked until its BGP session is back, typically a few seconds. This happens only when no other advertiser reaches the router on the same interface. Loose reverse-path filtering doesn't drop it, and neither does a second advertiser on each router interface.
+
 Enable BFD on the BGP neighbors for faster failover on routed pools. Without it, a failed node's route is withdrawn when BGP notices, in about 8 to 9 seconds at the timers tested.
 
 ## CNIs
 
-PureLB finds out how each node's traffic flows with a probe at the first selected pod after the agent starts, and runs one of two stages:
+PureLB finds out how each node's traffic flows with a probe, and runs one of two stages. The CNI plugin sends the probe from the first selected pod to start after the agent does. Where the selected pods were already running when a policy selected them, the agent sends it on a running pod's behalf, so creating an `Egress` for an existing workload works the same way. On netkit devices (Cilium's netkit mode) the agent can't, so a running pod a `FailClosed` policy selects is held until a selected pod starts on that node and probes.
 
 - The **netfilter stage** tags pods in eBPF and translates in nft, where the pod's traffic reaches the host's forward path.
 - The **eBPF stage** translates in eBPF on the NIC with PureLB's own NAT table, where the CNI redirects pod traffic past netfilter.
@@ -115,6 +121,8 @@ Cilium owns its CNI configuration and rewrites it, so `purelb-cni` can't add the
 ### Calico
 
 - On the eBPF dataplane, the selected pods' pools on a node must share `natOutgoing`. A node that can't translate reports `NATOutgoingRequired`.
+- On the eBPF dataplane Calico's own rules use two of the four mark bytes egress can take, and the `portmap` plugin's hostPort rules a third, so only the default `0x000000ff` may be free. If another rule then uses it, the node keeps it and reports `MarkConflict` (its log says no other byte is free).
+- Calico's IPv6 node-address autodetection must not pick PureLB's addresses: see [Calico node addresses](../../installation/prerequisites/#calico-node-addresses).
 - Calico's BGP and k8gobgp both want port 179. Either turn off Calico's BGP and use VXLAN, or don't use PureLB's BGP there (local pools only).
 
 ## What the eBPF stage doesn't do
@@ -154,7 +162,11 @@ Downgrading is refused by the chart while a node reports programmed egress. A ma
 
 ## Known limits
 
+- A node holds at most 1,024 nodes' tunnel addresses, so egress supports clusters of up to 1,024 nodes. Past that, the agent logs which nodes it couldn't add, and their tunnel traffic is refused.
+- The eBPF stage's NAT table holds 32,768 flows per node; a new flow past it is dropped and counted in `purelb_egress_nat_insert_failed_total`.
+- A node holds at most 16,384 Service ports across the egress addresses shared with a Service.
 - At boot a node's CNI can start pods before the plugin is chained. Those pods are reported per pod (`EgressSandboxUnrecorded`, `purelb_egress_cni_unrecorded_pods`) and attached. On Antrea this window measured about 7 seconds.
 - A local-pool address moves off with its node's Lease when that agent restarts, and back with the next agent: two takeovers of about 1 to 3 seconds each.
+- A selected pod starts once its device is tagged. A new pod is tagged on its own, as soon as its CNI ADD names its device; a pod under a `PerPod` policy, one that starts a new combination of policies, or one with a reserved port changes the node's whole plan and waits for a full datapath apply. Every tag costs a tcx attach, which the kernel runs one pod at a time (about 20 ms each). On small nodes (a few vCPUs) a burst of pod starts slows every netlink operation on the node, PureLB's and the CNI's alike; `purelb_egress_datapath_run_duration_seconds` and `purelb_egress_cni_add_duration_seconds` show what a node's bursts cost.
 
 See [Monitoring]({{< relref "/docs/operations/monitoring" >}}) for the alerts and their runbooks, and [`kubectl purelb egress`]({{< relref "/docs/reference/kubectl-plugin-reference" >}}#egress-trace) to trace a flow.

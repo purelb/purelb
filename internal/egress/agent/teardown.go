@@ -23,7 +23,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/go-kit/log"
-	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -151,15 +150,9 @@ func (a *Agent) teardown() error {
 	errs = append(errs, datapath.RemovePins(st.pinRoot))
 	waitDetached(ifs, ours)
 
-	if st.nft == nil {
-		c, err := nftables.New()
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			st.nft = c
-		}
-	}
-	if st.nft != nil {
+	if err := a.openNft(st); err != nil {
+		errs = append(errs, err)
+	} else {
 		errs = append(errs, datapath.DeleteHardening(st.nft))
 	}
 	if shiftKnown {
@@ -181,6 +174,7 @@ func (a *Agent) teardown() error {
 		_ = st.objs.Close()
 	}
 	st.nl.Close()
+	a.dropNft(st)
 	*st = dpState{pinRoot: st.pinRoot}
 	markConflict.Set(0)
 	a.setForwardBlocked(st, nil)
@@ -205,14 +199,15 @@ func (a *Agent) flushSlots(shift uint8) error {
 	n := 0
 	for v := uint8(1); v <= slotBudget; v++ {
 		flows, err := datapath.CtFlows(shift, v)
-		if err == nil && len(flows) > 0 {
-			err = datapath.CtFlush(shift, v)
-		}
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		n += len(flows)
+		d, err := datapath.CtDeleteFlows(flows)
+		n += d
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if n > 0 {
 		ctDeleted.WithLabelValues("teardown").Add(float64(n))

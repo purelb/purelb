@@ -39,6 +39,10 @@ var (
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "bytes_total"),
 		"Bytes of an egress address on this node, by direction (out, return) and role (pod_node, announcer). Addresses of Redacted groups are left out.",
 		[]string{"ip", "direction", "role"}, nil)
+	hardeningDropsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "hardening_drops_total"),
+		"Packets the host hardening chains dropped, by chain: announce_in (a new connection to an egress address, or from the tunnel), out_src (the host sourcing an egress address), tun_fwd (a forwarded packet to a node's tunnel port), tun_in (a non-node to this node's tunnel port).",
+		[]string{"chain", "family"}, nil)
 	peersDownDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "tunnel_peers_down"),
 		"Tunnel peers not answering this node's probes. kubectl purelb egress dump names them.",
@@ -61,6 +65,7 @@ var trafficLabels = [datapath.TrafficKinds][2]string{
 // scrapes never touch the maps, which that goroutine may close.
 type dpMetrics struct {
 	reasons   map[string][2]uint64
+	hardening map[string][2]uint64
 	traffic   map[netip.Addr]datapath.Traffic
 	peersDown int
 }
@@ -80,6 +85,7 @@ type dpCollector struct{}
 
 func (dpCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- reasonPacketsDesc
+	ch <- hardeningDropsDesc
 	ch <- packetsDesc
 	ch <- bytesDesc
 	ch <- peersDownDesc
@@ -99,6 +105,10 @@ func (dpCollector) Collect(ch chan<- prometheus.Metric) {
 		action := datapath.ReasonAction(reason)
 		ch <- prometheus.MustNewConstMetric(reasonPacketsDesc, prometheus.CounterValue, float64(c[0]), reason, action, "ipv4")
 		ch <- prometheus.MustNewConstMetric(reasonPacketsDesc, prometheus.CounterValue, float64(c[1]), reason, action, "ipv6")
+	}
+	for chain, c := range m.hardening {
+		ch <- prometheus.MustNewConstMetric(hardeningDropsDesc, prometheus.CounterValue, float64(c[0]), chain, "ipv4")
+		ch <- prometheus.MustNewConstMetric(hardeningDropsDesc, prometheus.CounterValue, float64(c[1]), chain, "ipv6")
 	}
 	for addr, t := range m.traffic {
 		for kind, l := range trafficLabels {
@@ -125,6 +135,14 @@ func (a *Agent) publishMetrics(st *dpState, redacted map[netip.Addr]bool, peersD
 		logging.Debug(a.logger, "op", "egressMetrics", "node", a.node, "error", err, "msg", "reading the traffic counters")
 		return
 	}
+	var hardening map[string][2]uint64
+	if st.nft != nil { // no table written yet
+		if hardening, err = datapath.HardeningDrops(st.nft); err != nil {
+			a.dropNft(st)
+			logging.Debug(a.logger, "op", "egressMetrics", "node", a.node, "error", err, "msg", "reading the hardening counters")
+			return
+		}
+	}
 	if st.table != nil && st.table.Pods != nil {
 		slots := map[uint8]netip.Addr{}
 		for id, slot := range st.table.Pods.Slots {
@@ -145,7 +163,7 @@ func (a *Agent) publishMetrics(st *dpState, redacted map[netip.Addr]bool, peersD
 	for addr := range redacted {
 		delete(traffic, addr)
 	}
-	currentDPMetrics.Store(&dpMetrics{reasons: reasons, traffic: traffic, peersDown: peersDown})
+	currentDPMetrics.Store(&dpMetrics{reasons: reasons, hardening: hardening, traffic: traffic, peersDown: peersDown})
 }
 
 // groupRedacted reports whether g hides nodes, slices and per-address metrics.

@@ -43,6 +43,9 @@ const (
 
 	reasonReservedPortAmbiguous = "ReservedPortAmbiguous"
 	reasonReservedPortConflict  = "ReservedPortConflict"
+
+	// reasonAddressInUse: an external IPAM gave the address out twice.
+	reasonAddressInUse = "AddressInUse"
 )
 
 // cond is one condition's outcome. A zero reason means True.

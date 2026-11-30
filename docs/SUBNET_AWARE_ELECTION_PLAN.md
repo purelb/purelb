@@ -1609,16 +1609,16 @@ export KO_DOCKER_REPO=ghcr.io/purelb/purelb TAG=subnet-aware-election
 go run github.com/google/ko@v0.17.1 build --base-import-paths --tags=$TAG ./cmd/lbnodeagent
 
 # Apply manifest (includes PURELB_POD_UID env var)
-kubectl --context proxmox apply -f deployments/default/purelb.yaml
+kubectl --context <cluster> apply -f deployments/default/purelb.yaml
 
 # Fix image tag (manifest uses VERSION_TAG placeholder)
-kubectl --context proxmox set image daemonset/lbnodeagent lbnodeagent=ghcr.io/purelb/purelb/lbnodeagent:subnet-aware-election -n purelb-system
+kubectl --context <cluster> set image daemonset/lbnodeagent lbnodeagent=ghcr.io/purelb/purelb/lbnodeagent:subnet-aware-election -n purelb-system
 
 # Ensure Always pull policy
-kubectl --context proxmox patch daemonset lbnodeagent -n purelb-system -p '{"spec":{"template":{"spec":{"containers":[{"name":"lbnodeagent","imagePullPolicy":"Always"}]}}}}'
+kubectl --context <cluster> patch daemonset lbnodeagent -n purelb-system -p '{"spec":{"template":{"spec":{"containers":[{"name":"lbnodeagent","imagePullPolicy":"Always"}]}}}}'
 
 # Wait for rollout
-kubectl --context proxmox rollout status daemonset/lbnodeagent -n purelb-system
+kubectl --context <cluster> rollout status daemonset/lbnodeagent -n purelb-system
 
 # Run stress test
 cd test/e2e/local && ./stress-failover.sh 10

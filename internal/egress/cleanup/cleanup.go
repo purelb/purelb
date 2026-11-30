@@ -49,7 +49,14 @@ func Main(args []string) {
 	if err := os.Remove(cnisock.DesiredPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		errs = append(errs, err)
 	}
-	if err := cniinstall.RemovePlugin(logger, *confDir, *binDir); err != nil {
+	err := cniinstall.RemovePlugin(logger, *confDir, *binDir)
+	switch {
+	case errors.Is(err, cniinstall.ErrCNIOwned):
+		// Removed as far as PureLB can (user decision 2026-11-20): the rest
+		// goes, and the operator removes the entry from the CNI's own
+		// configuration. kubectl purelb shows the warning.
+		logging.Info(logger, "op", "egressCleanup", "node", *node, "warning", err.Error())
+	case err != nil:
 		errs = append(errs, fmt.Errorf("removing the CNI plugin: %w", err))
 	}
 	if err := agent.Cleanup(logger, *node, bpfpin.Dir); err != nil {

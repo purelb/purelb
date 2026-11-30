@@ -21,6 +21,14 @@ notes and docs of the release that ships it. Not user-facing prose.
   and stop on nodes. Size the control plane for it; disabling the watch cache
   for these resources is not recommended (it moves the reads to etcd).
   Evidence: `hack/egress-kwok/RESULTS.md`.
+- **Calico: IPv6 node-address autodetection must skip PureLB's addresses**
+  (load balancing too, not only egress). Calico's `interface`/`firstFound`
+  methods adopt PureLB's deprecated local-pool IPv6 addresses as the node's
+  own; when one moves, two nodes claim it and Calico eBPF's Felix restarted
+  for about a minute in testing, wiring no new pod. Use `canReach` (the
+  kernel's source toward the gateway, never deprecated) or `cidrs`. Stated in
+  the prerequisites page; `kubectl purelb validate` fails when a node's
+  Calico address is a PureLB address (pool, Service or egress address).
 
 ## Load-balancer-visible changes
 
@@ -64,19 +72,47 @@ notes and docs of the release that ships it. Not user-facing prose.
 - **Base images pinned by digest** (`.ko.yaml`): distroless static `nonroot`
   and `latest` multi-arch indexes; the comment there gives the refresh command.
 
+- **The node agent follows a renumbered node.** When a node's address
+  changed (DHCP renumbering):
+  - its API connections, from the old address, stayed up dead until
+    client-go's health check gave up (about 40 s, measured), longer than the
+    10 s Lease, so other nodes took over its local addresses while it still
+    held them, and the router's ARP/NDP entries were left on the taker after
+    the Lease came back (traffic to those addresses dropped until they
+    expired);
+  - its metrics and health listener, bound to the node's address
+    (`PURELB_HOST`, the pod's `status.hostIP`), stayed on the old one, every
+    probe failed and kubelet killed the agent only after the startup probe's
+    300 s (a kubelet restart re-runs it).
+
+  The agent now checks every 2 s that the node still has the address (a
+  local read, not the API). Once it hasn't, it closes all its API
+  connections at once (they reconnect from the new address and the Lease
+  is renewed in time), and when the Node shows the new InternalIP of that
+  family it moves the listener there (one Node read, only then; no new
+  RBAC); both logged at Info. A listener that fails to bind is retried every
+  2 s; it used to stay down.
+
 ## New API
 
 - Kinds: `Egress`, `ClusterEgress` (cluster-scoped), `EgressEndpoints`,
   `EgressMembers`, `EgressNodeState` (cluster-scoped).
+- Lease annotation `purelb.io/egress-ready: "true"`: an egress node sets it
+  on its own Lease once its routed egress addresses are placed; pod nodes
+  steer routed egress only to advertisers carrying it. Never set with egress
+  off, and the LB election doesn't read it.
 - `ServiceGroup.spec.egress` and `LBNodeAgent.spec.egress`. Absent, egress is
   refused / disabled.
 
 ## Metrics, alerts and tooling
 
 - **Node agent metrics:** `purelb_egress_datapath_packets_total{reason,action,family}`,
+  `purelb_egress_hardening_drops_total{chain,family}`,
   `purelb_egress_packets_total{ip,direction,role}`, `purelb_egress_bytes_total`
   (same labels; `ip` is left out for Redacted groups),
-  `purelb_egress_tunnel_peers_down`, `purelb_egress_orphan_pins`.
+  `purelb_egress_tunnel_peers_down`, `purelb_egress_orphan_pins`,
+  `purelb_egress_conntrack_insert_failed_total` (netfilter stage; the kernel's
+  node-wide count, no labels; alert `PurelbEgressConntrackInsertFailed`).
 - **Allocator metrics:** `purelb_egress_node_conditions_false{condition,reason}`,
   `purelb_egress_node_address_faults{reason}`,
   `purelb_egress_policy_conditions_false{condition,reason}`. None names a node.

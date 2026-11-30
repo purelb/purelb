@@ -22,7 +22,7 @@ The four issues filed against v0.2.4 are fixed (all in `d2be7a3`):
 
 | Issue | Was | Now |
 |---|---|---|
-| purelb/gobgp-netlink#57 | Regression in v0.2.5 (gobgp-netlink v1.3.x; v0.2.4 was fine): an IPv4 route over an IPv6 session was sent with a 16-byte NEXT_HOP (a 4-in-6 `::ffff:` address); FRR treats it as withdrawn, so no IPv4 VIP was advertised over IPv6-only peering | gobgp-netlink v1.3.6 sends a 4-byte IPv4 next hop. Verified on prox-purelb2: FRR installs the route with 5 ECMP next hops, no NEXT_HOP errors |
+| purelb/gobgp-netlink#57 | Regression in v0.2.5 (gobgp-netlink v1.3.x; v0.2.4 was fine): an IPv4 route over an IPv6 session was sent with a 16-byte NEXT_HOP (a 4-in-6 `::ffff:` address); FRR treats it as withdrawn, so no IPv4 VIP was advertised over IPv6-only peering | gobgp-netlink v1.3.6 sends a 4-byte IPv4 next hop. Verified on a test cluster: FRR installs the route with 5 ECMP next hops, no NEXT_HOP errors |
 
 ## Resolved in v0.2.7
 
@@ -35,7 +35,7 @@ The four issues filed against v0.2.4 are fixed (all in `d2be7a3`):
 
 | Issue | Was | Now |
 |---|---|---|
-| purelb/gobgp-netlink#61 (fixed in gobgp-netlink v1.3.8; k8gobgp#95) | Regression in v0.2.5 (gobgp-netlink v1.2.0's upstream v4.9.0 merge dropped two lines from `toPathApiUtil`): ListPath never flagged netlink-imported paths, so BGPNodeStatus reported every imported address `inRIB: false` and `kubectl purelb status` counted each as a "netlinkImport failure", although the routes were in the RIB and advertised | Imported paths are flagged again. Verified on prox-purelb2 with remote host routes in both families: `inRIB: true` on all 5 nodes, each address listed once, `status` reports "netlinkImport OK"; removing the VIP empties the list and withdraws the routes |
+| purelb/gobgp-netlink#61 (fixed in gobgp-netlink v1.3.8; k8gobgp#95) | Regression in v0.2.5 (gobgp-netlink v1.2.0's upstream v4.9.0 merge dropped two lines from `toPathApiUtil`): ListPath never flagged netlink-imported paths, so BGPNodeStatus reported every imported address `inRIB: false` and `kubectl purelb status` counted each as a "netlinkImport failure", although the routes were in the RIB and advertised | Imported paths are flagged again. Verified on a test cluster with remote host routes in both families: `inRIB: true` on all 5 nodes, each address listed once, `status` reports "netlinkImport OK"; removing the VIP empties the list and withdraws the routes |
 | (same gobgp-netlink v1.3.8 release) | Link-local next hops from a BGP peer were not installed in the kernel (the peer no longer recorded its interface), which hits unnumbered peering; `DeletePeer` by interface depended on the kernel neighbour table | Both restored. Not exercised by PureLB's e2e (no unnumbered peering on the test cluster) |
 
 ## Resolved in v0.2.9

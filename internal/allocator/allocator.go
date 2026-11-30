@@ -80,6 +80,13 @@ type allocatorState struct {
 	// applied from (purelbv2.NamespaceBindings.Fenced), shared with the
 	// node agent's egress pod selection.
 	bindings purelbv2.NamespaceBindings
+
+	// populated: populateFromExisting has recorded the existing owners in
+	// these pools. Per state, not per Allocator: SetPools (the CR
+	// goroutine) can swap in new pools while the queue goroutine allocates
+	// from the snapshot it took before, and populating that stale snapshot
+	// mustn't count for the new pools.
+	populated atomic.Bool
 }
 
 // nsBinding is what a namespace resolves to. eligible is a set, because
@@ -99,10 +106,19 @@ type Allocator struct {
 	sgStatusClient  k8s.ServiceGroupStatusWriter // for status subresource writes
 	logger          log.Logger
 	state           atomic.Pointer[allocatorState]
-	populated       atomic.Bool
 	activeSubnets   ActiveSubnetsFunc
 	purelbNamespace string
 	listServices    ListServicesFunc
+
+	// unconfirmed are the Services whose addresses this allocator last
+	// changed, as it left them, until the informer cache shows the same
+	// addresses (SetBalancer) or the Service is deleted. A pool rebuild
+	// (SetPools) replays the cache, which can lag the allocator's own
+	// status write by a few milliseconds: replaying only the cache, an
+	// address just given to a Service looked free and was given again.
+	// G1 (the work queue goroutine) only, as populateFromExisting and
+	// every allocation are.
+	unconfirmed map[string]*v1.Service
 
 	// lastWritten caches the most recently successfully-written status per
 	// ServiceGroup name. Used by writeSGStatus to elide no-op API writes
@@ -125,8 +141,9 @@ type Allocator struct {
 // New returns an Allocator managing no pools.
 func New(log log.Logger) *Allocator {
 	a := &Allocator{
-		logger: log,
-		egress: egresshook.Noop{},
+		logger:      log,
+		egress:      egresshook.Noop{},
+		unconfirmed: map[string]*v1.Service{},
 	}
 	a.state.Store(&allocatorState{
 		pools:    map[string]Pool{},
@@ -226,7 +243,6 @@ func (a *Allocator) SetPools(groups []*purelbv2.ServiceGroup) error {
 		nsToPools: nsToPools,
 		bindings:  bindings,
 	})
-	a.populated.Store(false)
 
 	// Set capacity for new pools (size is static, safe from G2).
 	// InUse metrics will be set by G1 via ForceSync → updateStats.
@@ -278,33 +294,85 @@ func (a *Allocator) buildNSIndex(groups []*purelbv2.ServiceGroup, pools map[stri
 }
 
 // populateFromExisting scans the service cache and registers all
-// existing PureLB-allocated IPs with the appropriate pools. Runs once
-// after the informer cache is warm, then skips subsequent calls since
-// individual services are notified via SetBalancer → NotifyExisting.
-func (a *Allocator) populateFromExisting(pools map[string]Pool) {
-	if a.populated.Load() || a.listServices == nil || !a.egress.Synced() {
+// existing PureLB-allocated IPs with st's pools, a Service the cache hasn't
+// caught up with as the allocator left it (unconfirmed). Runs once per pool
+// rebuild (per state), once the informer cache is warm, then skips
+// subsequent calls since individual services are notified via SetBalancer
+// → NotifyExisting.
+func (a *Allocator) populateFromExisting(st *allocatorState) {
+	if st.populated.Load() || a.listServices == nil || !a.egress.Synced() {
 		return
 	}
+	pools := st.pools
 	count := 0
-	for _, svc := range a.listServices() {
+	replay := func(svc *v1.Service) {
 		if svc.Annotations[purelbv2.BrandAnnotation] != purelbv2.Brand {
-			continue
+			return
 		}
 		if len(svc.Status.LoadBalancer.Ingress) == 0 {
-			continue
+			return
 		}
-		if err := a.NotifyExisting(pools, &svc); err != nil {
+		if err := a.NotifyExisting(pools, svc); err != nil {
 			logging.Info(a.logger, "op", "populateFromExisting", "error", err,
 				"svc", svc.Namespace+"/"+svc.Name)
-			continue
+			return
 		}
 		count++
+	}
+	// A Service the allocator changed and the cache hasn't caught up with
+	// is replayed as the allocator left it.
+	seen := map[string]bool{}
+	for _, svc := range a.listServices() {
+		key := svc.Namespace + "/" + svc.Name
+		if u, ok := a.unconfirmed[key]; ok {
+			seen[key] = true
+			replay(u.DeepCopy())
+			continue
+		}
+		replay(&svc)
+	}
+	for key, u := range a.unconfirmed {
+		if !seen[key] {
+			replay(u.DeepCopy())
+		}
 	}
 	a.egress.Replay(func(pool, key string, ips []net.IP, reference bool) error {
 		return a.replayEgress(pools, pool, key, ips, reference)
 	})
-	a.populated.Store(true)
+	st.populated.Store(true)
 	logging.Info(a.logger, "op", "populateFromExisting", "count", count)
+}
+
+// ingressAddresses are a Service's ingress addresses, sorted.
+func ingressAddresses(svc *v1.Service) []string {
+	var out []string
+	for _, in := range svc.Status.LoadBalancer.Ingress {
+		out = append(out, in.IP)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// confirm drops the allocator's record of key once the informer cache
+// shows the addresses it left the Service with. G1 only.
+func (a *Allocator) confirm(key string, cached []string) {
+	if u, ok := a.unconfirmed[key]; ok && slices.Equal(ingressAddresses(u), cached) {
+		delete(a.unconfirmed, key)
+	}
+}
+
+// changed records svc as the allocator leaves it when its addresses
+// differ from before, the ones it came with (Allocator.unconfirmed). G1
+// only.
+func (a *Allocator) changed(key string, before []string, svc *v1.Service) {
+	if !slices.Equal(before, ingressAddresses(svc)) {
+		a.unconfirmed[key] = svc.DeepCopy()
+	}
+}
+
+// forget drops the record of a deleted Service. G1 only.
+func (a *Allocator) forget(key string) {
+	delete(a.unconfirmed, key)
 }
 
 // replayEgress records one egress allocation or reference hold into its
@@ -401,7 +469,7 @@ func (a *Allocator) PublishAllSGStatus(ctx context.Context) error {
 	// report every pool as empty and lastWritten would cache that as
 	// authoritative. populateFromExisting reads the Service informer
 	// cache directly, so it does not depend on either.
-	a.populateFromExisting(s.pools)
+	a.populateFromExisting(s)
 
 	var (
 		errs    []error
@@ -635,7 +703,7 @@ func (a *Allocator) Allocate(st *allocatorState, svc *v1.Service) error {
 	// cache may not be synced yet. Allocate only runs from SetBalancer
 	// on the main queue thread, after WaitForCacheSync, so the cache
 	// is guaranteed warm.
-	a.populateFromExisting(pools)
+	a.populateFromExisting(st)
 
 	// If the user asked for a specific IP, allocate that.
 	allocated, err := a.allocateSpecificIP(st, svc)

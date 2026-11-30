@@ -35,6 +35,7 @@ What follows is what the suite needs from *you* to run against it.
 |---|---|---|
 | `--router-host <host>` — SSH to a router running FRR, with `vtysh` and `tcpdump`, and passwordless `sudo` for the capture | `test_router_bgp.py`, `test_local_garp.py` | skips, visibly |
 | `./kubectl-purelb` built by `make plugin` at the repo root | `test_plugin_validate.py` | skips, visibly |
+| `--power-command <cmd>` — run as `<cmd> status <node>` (prints `running` or `stopped`) and `<cmd> start <node>`, for whatever powers the nodes (hypervisor, BMC, power switch) | the `test_egress.py` cases that crash a node (it powers itself off with sysrq; the command starts it again) | skips, visibly |
 | `PURELB_TEST_UPGRADE=1` | `test_upgrade.py` — see §6, it degrades the cluster while it runs | skips, visibly |
 | An external-IPAM sidecar image — see [EXTERNAL-IPAM.md](EXTERNAL-IPAM.md) | `test_ipam_external.py` | **errors**: the allocator rollout never completes. Deselect the module |
 
@@ -96,6 +97,7 @@ Useful flags:
 | `--context` | kubectl context. **Required.** Defaults to `$CONTEXT` |
 | `--purelb-namespace` | install namespace (default `purelb-system`) |
 | `--router-host` | upstream router; enables the BGP and on-the-wire GARP/NA modules. Defaults to `$ROUTER_HOST` |
+| `--power-command` | Power command for the crash cases (the `power` capability). Defaults to `$PURELB_E2E_POWER_COMMAND` |
 | `--require a,b` | a missing capability **fails** instead of skipping — for release runs |
 | `--show-tests` | every test with its result and **what it checked**, instead of progress dots |
 | `--report PATH` | write a plain-text report of the whole run to `PATH` |
@@ -130,7 +132,7 @@ PREFLIGHT FAILED - nothing was tested.
   1. cannot reach the cluster for context 'WRONG-CTX':
       ConfigException: Invalid kube-config file. ...
       Check `kubectl --context WRONG-CTX get nodes`.
-  2. --router-host 172.30.250.99 was given but the router is not usable:
+  2. --router-host 192.0.2.99 was given but the router is not usable:
       ...
 
 176 tests collected, none run.
@@ -508,7 +510,7 @@ cluster; 7 do.
 | `test_announcing_splits_on_first_and_last_comma` | Interface names may legally contain commas |
 | `test_announcing_drops_malformed_entries_rather_than_raising` | Leniency is the product's behaviour, so it is the harness's too |
 | `test_announcing_is_keyed_by_ip` | The IP is the slot key, which is the v0.17.0 fix |
-| `test_announcing_has_node_is_entry_wise` | Substring matching cannot tell `purelb2-1` from `purelb2-10` |
+| `test_announcing_has_node_is_entry_wise` | Substring matching cannot tell `node-1` from `node-10` |
 | `test_announcing_normalises_ipv6` | Comparisons are on parsed addresses, not on text |
 | `test_connects_and_sees_nodes` | The cluster answers, and every node has an InternalIP |
 | `test_pod_resolution_is_exact` | One node resolves to exactly one pod, by field selector |
@@ -594,9 +596,26 @@ tests with `@pytest.mark.requires(...)`:
 | `dual-homed` | a node has more than one `eth*` interface |
 | `router` | `--router-host` was given and `tcpdump` is present on it |
 | `bgp` | the k8gobgp sidecar answers on 7473. Every router BGP test needs it, so release runs should pass `--require bgp` |
+| `power` | `--power-command` reports every node's power state (the egress crash cases) |
+| `egress` | the API serves the egress CRDs (the everything install; not `install-noegress` or `install-nobgp`) |
+| `kernel>=6.6` | every node's kernel has CVE-2025-40183 fixed: 6.6.113+, 6.12.54+, 6.17.4+ or 6.18+. Other series (6.8 among them) count as not fixed: a distribution backport can't be seen from the version |
 
 A missing capability skips, and the skip is listed at the end of the run.
 `--require multi-subnet,ipv6` turns those two into failures instead.
+
+**Cases that need another kind of cluster.** A flannel cluster with
+kube-proxy in nftables mode runs every `test_egress.py` case; these are
+covered only by running the same file on a cluster of the kind listed:
+
+| Case | Cluster |
+|---|---|
+| kube-proxy iptables mode | Calico with the Iptables dataplane; kube-router; Antrea; Canal |
+| kube-proxy replacement | Cilium with eBPF host routing |
+| The eBPF pod-node stage, and its cases (the netfilter-only cases skip there) | Cilium with eBPF host routing (veth or netkit); Calico eBPF with `natOutgoing` off |
+| netkit pod devices | Cilium with `bpf.datapathMode=netkit` |
+| Calico `natOutgoing` (`NATOutgoingRequired`, the stage chosen by it) | Calico eBPF |
+| A CNI that owns its conflist (`cni.configMap`, the write-war stop) | Cilium, PureLB chained through `cni.configMap` |
+| Antrea's OVS, and its boot window on reboot | Antrea |
 
 **The router modules** (`test_router_bgp.py`, `test_local_garp.py`) are
 the only ones that ask the network rather than the cluster. An address
@@ -629,7 +648,7 @@ next-hop per node:
 
 ```
 router bgp 64514
- bgp router-id 172.30.255.10
+ bgp router-id 192.0.2.254
  no bgp ebgp-requires-policy
  neighbor <node> remote-as 64515
  address-family ipv4 unicast

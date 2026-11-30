@@ -686,7 +686,7 @@ spec:
 5. `make manifest-gobgp` — same as above plus sample ServiceGroup, sample BGPConfiguration CR
 6. `make helm` — `helm lint build/build/purelb` passes; `helm template . --set gobgp.enabled=false` identical to baseline; `helm template . --set gobgp.enabled=true` contains 2 containers, RBAC, metrics Service
 
-### On test cluster — Kustomize install-manifest-gobgp (prox-purelb2)
+### On test cluster — Kustomize install-manifest-gobgp
 7. `kubectl apply -f deployments/install-gobgp-${SUFFIX}.yaml` — all pods reach Running state
 8. `kubectl get pods -n purelb-system -l component=lbnodeagent -o jsonpath='{.items[*].spec.containers[*].name}'` — shows `lbnodeagent k8gobgp` for every pod
 9. `kubectl exec -n purelb-system <pod> -c k8gobgp -- curl -sf http://localhost:7474/readyz` — returns 200
@@ -697,7 +697,7 @@ spec:
 14. **readOnlyRootFilesystem test**: check k8gobgp logs for any "read-only file system" errors over 5 minutes of operation
 15. Clean up: `kubectl delete -f deployments/install-gobgp-${SUFFIX}.yaml`
 
-### On test cluster — Kustomize manifest-gobgp (prox-purelb2)
+### On test cluster — Kustomize manifest-gobgp
 16. `kubectl apply -f deployments/${PROJECT}-gobgp-${SUFFIX}.yaml` — all pods Running, sample BGPConfiguration CR applied
 17. Verify same pod/container/RBAC checks as items 8-10
 18. Verify sample BGPConfiguration CR is present: `kubectl get bgpconfigurations.bgp.purelb.io -n purelb-system`
@@ -705,7 +705,7 @@ spec:
 20. Deploy a test LoadBalancer Service — confirm VIP allocation and BGP route advertisement
 21. Clean up: `kubectl delete -f deployments/${PROJECT}-gobgp-${SUFFIX}.yaml`
 
-### On test cluster — Helm with gobgp.enabled=true (prox-purelb2)
+### On test cluster — Helm with gobgp.enabled=true
 22. `helm install --create-namespace --namespace=purelb-system purelb ./build/build/purelb --set gobgp.enabled=true` — all pods Running
 23. Verify same pod/container/RBAC checks as items 8-10
 24. `kubectl get svc -n purelb-system` — verify k8gobgp-metrics Service exists (only in Helm path, gated on Prometheus.lbnodeagent.Metrics.enabled)
@@ -715,7 +715,7 @@ spec:
 28. **Helm re-enable**: `helm upgrade purelb ./build/build/purelb --set gobgp.enabled=true -n purelb-system` — verify sidecar returns, RBAC recreated
 29. Clean up: `helm uninstall purelb -n purelb-system`
 
-### On test cluster — Base install regression (local-kvm or prox-purelb2)
+### On test cluster — Base install regression
 30. `make install-manifest` then `kubectl apply -f deployments/install-${SUFFIX}.yaml` — verify lbnodeagent pods have **only 1 container** (no k8gobgp), no k8gobgp RBAC exists, no BGPConfiguration CRD installed
 31. `helm install purelb ./build/build/purelb -n purelb-system` (without `--set gobgp.enabled=true`) — verify same: single container, no k8gobgp resources
 

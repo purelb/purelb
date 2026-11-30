@@ -112,6 +112,10 @@ type Reconciler struct {
 	// returned, until the informer has it (latestEndpoints). Writer
 	// workers store, the queue goroutine loads and deletes.
 	written sync.Map
+	// creating are the EgressEndpoints whose create is with the writer,
+	// until it finishes (writeDone): with written, what Replay records
+	// that the informer hasn't shown yet. Queue goroutine only.
+	creating map[string]*purelbv2.EgressEndpoints
 
 	recorder record.EventRecorder
 	// cniEgress are the CNI egress-gateway kinds the cluster serves
@@ -149,7 +153,8 @@ func New(logger log.Logger, alloc *coreallocator.Allocator, namespace string) *R
 	return &Reconciler{logger: logger, alloc: alloc, namespace: namespace, writeOwner: map[string]writeOwner{},
 		behind: map[string]map[string]time.Time{}, drainSince: map[string]map[int32]time.Time{},
 		timers: map[string]time.Time{}, now: time.Now, split: map[string]time.Time{}, splitReported: map[string]bool{},
-		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{}}
+		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{},
+		creating: map[string]*purelbv2.EgressEndpoints{}}
 }
 
 // Start discovers the egress CRDs and, when they exist, starts the
@@ -390,6 +395,16 @@ func (r *Reconciler) ownerOf(obj interface{}) []string {
 	return []string{egress.PolicyRef{Kind: l[egress.LabelKind], Namespace: l[egress.LabelNamespace], Name: l[egress.LabelName]}.String()}
 }
 
+// endpointsOwners are the keys to reconcile for an EgressEndpoints' change:
+// its owner, and the other policies with the same address (AddressUnique).
+func (r *Reconciler) endpointsOwners(obj interface{}) []string {
+	keys := r.ownerOf(obj)
+	if ep, ok := obj.(*purelbv2.EgressEndpoints); ok {
+		keys = append(keys, r.addressOwners(ep.Spec.Address)...)
+	}
+	return keys
+}
+
 // podPolicies are the policies a pod's change can affect: the Egresses in
 // its namespace and every ClusterEgress.
 func (r *Reconciler) podPolicies(obj interface{}) []string {
@@ -452,6 +467,9 @@ func (r *Reconciler) servicePolicies(obj interface{}) []string {
 		if e.Spec.ServiceRef != nil && e.Spec.ServiceRef.Name == svc.Name {
 			keys = append(keys, r.policyOf(e)...)
 		}
+	}
+	for _, ing := range svc.Status.LoadBalancer.Ingress {
+		keys = append(keys, r.addressOwners(ing.IP)...)
 	}
 	return keys
 }
@@ -550,6 +568,7 @@ func (r *Reconciler) writeDone(obj string) error {
 	owner := r.writeOwner[obj]
 	if !r.writer.inProgress(obj) {
 		delete(r.writeOwner, obj)
+		delete(r.creating, strings.TrimPrefix(obj, "EgressEndpoints/"))
 	}
 	if d, ok := r.deferred[obj]; ok && !r.writer.inProgress(obj) {
 		delete(r.deferred, obj)

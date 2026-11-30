@@ -104,7 +104,7 @@ Look at each announcer's Lease and connectivity: `kubectl purelb election`. A pa
 
 ### PurelbEgressNATInsertFailed
 
-Severity: critical. On the eBPF stage, new flows from selected pods are dropped because their slice has no free port or the NAT table (131,072 entries) is full.
+Severity: critical. On the eBPF stage, new flows from selected pods are dropped because their slice has no free port or the NAT table (65,536 entries, 32,768 flows) is full. On the netfilter stage, `PurelbEgressConntrackInsertFailed` fires instead: conntrack refused new connections, which is how a slice with no free port fails there. That counter is the kernel's, for the whole node, so another conntrack user can move it too; the agent logs `egressConntrack` each time it rises.
 
 An answered UDP flow holds its port for 120 s, so a 4,096-port slice fills above about 30 new flows a second. Raise `ports.sliceSize`, or use more addresses.
 
@@ -131,6 +131,11 @@ The agent logs each error (`op=egressCNI`). A FailClosed pod's ADD fails on purp
 Severity: critical. The p99 wait for a selected pod's slice and classifier is above the 25 s hold. Pods then start without their slice, or fail, as their `failurePolicy` says.
 
 Usually the allocator or API server is overloaded by a large rollout. Check the allocator's logs and `purelb_egress_lagging_nodes`.
+
+When the slices are Active and the wait is on the node, see how the node tags its pods. A new pod is tagged by a pod pass (`purelb_egress_pods_tagged_total{by="pod"}`) unless something owes a full apply first:
+- `purelb_egress_cni_add_waited_full_total` rising: ADDs are waiting behind full applies. `purelb_egress_datapath_full_causes_total` says why they ran (`routes` or `links` rising with each pod points at the node's route or link events; `fallback` or `search` at pods the pod pass couldn't tag), and `purelb_egress_datapath_run_duration_seconds{kind="full"}` how long they take.
+- `purelb_egress_pod_pass_fallbacks_total{reason="device"}` rising: the CNI result or the pod's namespace names a device without the pod's address, and each such pod waits for a full apply's search.
+- `purelb_egress_pod_repairs_total{what="entry"}` or `{what="link"}` above 0: a full apply found a pod pass's work undone or wrong; the agent logs the devices at Info (`op=egressPods`, `a full apply repaired pod devices a pod pass had tagged`).
 
 ### PurelbEgressDatapathFailed
 

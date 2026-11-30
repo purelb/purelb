@@ -50,13 +50,13 @@ Example response:
 request_count        = 3                            [# requests served by THIS pod instance]
 server_checksum      = 155146c0b4bb4736             [sha256 of the server.py THIS process loaded]
 pod                  = echo-5967b68d75-lqxbj        [env POD_NAME  <- fieldRef metadata.name]
-node                 = purelb2-1                    [env NODE_NAME <- fieldRef spec.nodeName]
-node_ip              = 172.30.250.104               [env HOST_IP   <- fieldRef status.hostIP]
+node                 = node-1                       [env NODE_NAME <- fieldRef spec.nodeName]
+node_ip              = 192.0.2.104                  [env HOST_IP   <- fieldRef status.hostIP]
 pod_ip               = 172.24.0.139                 [env POD_IP    <- fieldRef status.podIP]
-tcp_peer_src         = 172.30.250.100:23625         [socket.getpeername() = packet SOURCE IP; ...]
+tcp_peer_src         = 192.0.2.100:23625            [socket.getpeername() = packet SOURCE IP; ...]
 tcp_local_dst        = 172.24.0.139:8080            [socket.getsockname() = local addr; ...]
 socket_family        = IPv4 (v4-mapped on a v6 socket)
-http_host            = 172.30.250.150               [Host header = the VIP:port the client dialed]
+http_host            = 192.0.2.150                  [Host header = the VIP:port the client dialed]
 http_x_forwarded_for = <none>
 http_x_real_ip       = <none>
 ```

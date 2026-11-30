@@ -31,20 +31,44 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
+import subprocess
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 import pytest
 
-from purelb_e2e import backend, egress, guard, metrics, topology
+from purelb_e2e import backend, egress, guard, logstream, metrics, power, topology
 from purelb_e2e.cluster import Cluster, utcnow
 from purelb_e2e import nodes as nodes_mod
 from purelb_e2e.nodes import Router, ssh
 from purelb_e2e.wait import wait_until
 
-CAPABILITIES = ("multi-subnet", "ipv6", "dual-homed", "router", "multi-node", "bgp")
+CAPABILITIES = ("multi-subnet", "ipv6", "dual-homed", "router", "multi-node", "bgp", "power", "egress",
+                "kernel>=6.6")
+
+# The first release of each kernel series with CVE-2025-40183 fixed (the
+# egress tunnel's bpf_redirect_neigh leak): egress's documented floor.
+# Series not listed never got the fix upstream; 6.18 and later have it.
+_CVE_2025_40183_FIXED = {(6, 6): 113, (6, 12): 54, (6, 17): 4}
+
+
+def kernel_fixed(release: str) -> bool:
+    """Whether a `uname -r` release is at or past egress's kernel floor.
+    A distribution backport can't be seen from the version, so a backported
+    kernel below these is reported not fixed."""
+    nums = []
+    for part in release.split("-")[0].split(".")[:3]:
+        digits = "".join(c for c in part if c.isdigit())
+        nums.append(int(digits) if digits else 0)
+    major, minor, patch = (nums + [0, 0, 0])[:3]
+    if (major, minor) >= (6, 18):
+        return True
+    fixed = _CVE_2025_40183_FIXED.get((major, minor))
+    return fixed is not None and patch >= fixed
 
 # Filled in by the capabilities probe; read by --report.
 _detected_capabilities: Dict[str, bool] = {}
+# Tests left out of an --address-guard session, for --report.
+_guard_deselected: List[str] = []
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -73,6 +97,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--egress", action="store_true", default=False,
                      help="run the whole suite with egress enabled on every node, so every "
                           "flow doubles as a check that egress leaves load balancing alone")
+    parser.addoption("--power-command", action="store", default=os.environ.get("PURELB_E2E_POWER_COMMAND"),
+                     metavar="CMD",
+                     help="a command run as `CMD status <node>` (prints running or stopped) and `CMD start <node>`, "
+                          "for the cases that crash a node (the power capability)")
     parser.addoption("--report", action="store", default=None, metavar="PATH",
                      help="write a plain-text report of every test, its result "
                           "and any failure detail, to PATH")
@@ -89,6 +117,7 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError("--address-guard-hook needs --address-guard")
     guard.configure({"mode": mode, **({"hook": hook} if hook else {})} if mode else None)
     egress.configure(config.getoption("--egress"))
+    power.configure(config.getoption("--power-command"))
     if config.getoption("--show-tests") and config.option.verbose < 1:
         config.option.verbose = 1
     config.addinivalue_line(
@@ -112,10 +141,16 @@ def kube_context(pytestconfig: pytest.Config) -> str:
 
 @pytest.fixture(scope="session")
 def cluster(kube_context: str, pytestconfig: pytest.Config) -> Cluster:
-    return Cluster(
+    c = Cluster(
         context=kube_context,
         purelb_namespace=pytestconfig.getoption("--purelb-namespace"),
     )
+    # With --report, every PureLB container's log for the whole run, so a
+    # failure can be traced to what an earlier (passing) test left behind.
+    path = pytestconfig.getoption("--report")
+    if path:
+        logstream.RunLogs(c, os.path.join(f"{path}.logs", "run"))
+    return c
 
 
 @pytest.fixture(scope="session")
@@ -132,6 +167,16 @@ def router(pytestconfig: pytest.Config) -> Router | None:
     return r if r.available() else None
 
 
+def _egress_served(cluster: Cluster) -> bool:
+    """Whether the API serves the egress CRDs (an install without them is
+    PureLB + k8gobgp or PureLB only)."""
+    try:
+        cluster.custom.list_cluster_custom_object("purelb.io", "v2", "egressnodestates", limit=1)
+        return True
+    except Exception:  # noqa: BLE001 - not served, or no access: no egress to test
+        return False
+
+
 @pytest.fixture(scope="session")
 def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | None) -> Dict[str, bool]:
     """Probe what this cluster can actually exercise.
@@ -142,11 +187,14 @@ def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | No
     subnets: set[str] = set()
     v6 = False
     dual_homed = False
+    kernels = bool(node_ips)
     for name, ip in node_ips.items():
         subnets.add(".".join(ip.split(".")[:3]))
         try:
             out = ssh(ip, "ip -br addr show", timeout=20)
+            kernels = kernels and kernel_fixed(ssh(ip, "uname -r", timeout=20).strip())
         except Exception:  # noqa: BLE001 - a node we cannot reach limits capability, not the run
+            kernels = False
             continue
         if ":" in out and "inet6" not in out:
             pass
@@ -185,6 +233,9 @@ def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | No
         "router": router is not None,
         "multi-node": len(node_ips) >= 2,
         "bgp": bgp,
+        "power": power.available(node_ips),
+        "egress": _egress_served(cluster),
+        "kernel>=6.6": kernels,
     }
     # Recorded for --report: a skip list is only actionable next to the
     # reason the capability was absent.
@@ -888,6 +939,16 @@ def _preflight_problems(config: pytest.Config, items: List[pytest.Item]) -> List
 # that wanted one.
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: List[pytest.Item]) -> None:
+    # The guard's own tests set the guard themselves (the address_guard
+    # fixture), so a session run with --address-guard would repeat them,
+    # each with agent restarts. They run in the session without it.
+    if config.getoption("--address-guard"):
+        own = [i for i in items if "address_guard" in getattr(i, "fixturenames", ())]
+        if own:
+            config.hook.pytest_deselected(items=own)
+            items[:] = [i for i in items if i not in own]
+            _guard_deselected.extend(i.nodeid for i in own)
+
     for item in items:
         _descriptions[item.nodeid] = _describe(item)
 
@@ -900,6 +961,51 @@ def pytest_collection_modifyitems(config: pytest.Config, items: List[pytest.Item
         n = len(items)
         lines += ["", f"{n} test{'' if n == 1 else 's'} collected, none run.", ""]
         pytest.exit("\n".join(lines), returncode=pytest.ExitCode.USAGE_ERROR)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call):  # noqa: ANN001, ANN201
+    """With --report, a failed test leaves the logs of every container in
+    the PureLB namespace from its start on, beside the report
+    (`<report>.logs/<test>/<pod>.<container>.log`): a later test restarting
+    the agents would take them with it."""
+    outcome = yield
+    report = outcome.get_result()
+    path = item.config.getoption("--report")
+    cluster = getattr(item, "funcargs", {}).get("cluster")
+    if not path or report.outcome != "failed" or not isinstance(cluster, Cluster):
+        return
+    since = int(_dt.datetime.now().timestamp() - call.start) + 30
+    out = os.path.join(f"{path}.logs", item.name)
+    try:
+        os.makedirs(out, exist_ok=True)
+        for pod in cluster.core.list_namespaced_pod(cluster.purelb_namespace).items:
+            for c in pod.spec.containers:
+                try:
+                    text = cluster.core.read_namespaced_pod_log(
+                        pod.metadata.name, cluster.purelb_namespace, container=c.name, since_seconds=since,
+                        timestamps=True, _preload_content=False).data.decode(errors="replace")
+                except Exception as e:  # noqa: BLE001 - one unreadable log mustn't hide the others
+                    text = f"(log unavailable: {e})\n"
+                with open(os.path.join(out, f"{pod.metadata.name}.{c.name}.log"), "w", encoding="utf-8") as f:
+                    f.write(text)
+    except Exception as e:  # noqa: BLE001 - collecting logs must never change a verdict
+        report.sections.append(("agent logs", f"not saved: {e}"))
+        return
+    report.sections.append(("agent logs", f"saved in {out}"))
+    # Each node's egress state as the kernel has it now (stage, mark byte,
+    # slots, counters): a later test may reset it.
+    if guard.PLUGIN.exists() and _egress_served(cluster):
+        for name, fmt in (("egress-dump.txt", []), ("egress-dump.json", ["-o", "json"])):
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    [str(guard.PLUGIN), "egress", "dump", "--context", cluster.context, *fmt],
+                    capture_output=True, text=True, timeout=180)
+                text = proc.stdout + (f"\n(exit {proc.returncode}: {proc.stderr})\n" if proc.returncode else "")
+            except Exception as e:  # noqa: BLE001
+                text = f"(dump failed: {e})\n"
+            with open(os.path.join(out, name), "w", encoding="utf-8") as f:
+                f.write(text)
 
 
 def pytest_runtest_logreport(report) -> None:  # noqa: ANN001
@@ -1008,6 +1114,9 @@ def _write_report(path: str, config) -> None:  # noqa: ANN001
             f"{k}={'yes' if v else 'NO'}" for k, v in sorted(_detected_capabilities.items())
         )
         lines += [f"Cluster   : {detected}", ""]
+    if _guard_deselected:
+        lines += [f"Left out  : {len(_guard_deselected)} address guard tests, which set the guard "
+                  "themselves; they run in the session without --address-guard", ""]
     if counts.get("skipped"):
         lines += [
             "A skipped test verified NOTHING. Green with skips is not the same",

@@ -22,9 +22,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -45,6 +45,10 @@ type dpPod struct {
 	podSet     uint8
 	hold       bool
 	failClosed bool
+	// dev is the host-side device its CNI ADD named, 0 for none; mac the
+	// pod interface's MAC the ADD gave, zero for none.
+	dev int
+	mac [6]byte
 }
 
 // dpPods is the pod-node state's pods for the datapath, sorted by name.
@@ -52,7 +56,7 @@ func dpPods(pn *podNode) []dpPod {
 	out := make([]dpPod, 0, len(pn.pods))
 	for _, name := range slices.Sorted(maps.Keys(pn.pods)) {
 		st := pn.pods[name]
-		p := dpPod{name: name, podSet: st.podSet, hold: st.hold, failClosed: st.failClosed}
+		p := dpPod{name: name, podSet: st.podSet, hold: st.hold, failClosed: st.failClosed, dev: st.dev, mac: st.mac}
 		for _, ip := range st.ips {
 			if ip.Is4() && !p.v4.IsValid() {
 				p.v4 = ip
@@ -239,6 +243,7 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 	if err != nil {
 		return fmt.Errorf("reading the routes: %w", err)
 	}
+	routes = datapath.WithoutCoveredBy(routes, w.cluster)
 	cluster := append(slices.Clone(w.cluster), routes...)
 	if err := st.objs.SyncCluster(cluster); err != nil {
 		return fmt.Errorf("writing the cluster networks: %w", err)
@@ -246,19 +251,103 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 	if !w.podsKnown {
 		return nil
 	}
-	devs, err := datapath.PodDevices(st.nl)
+	full := a.rescanDevs.Swap(false)
+	if st.linkAt == nil {
+		st.linkAt = map[string]time.Time{}
+	}
+	// The devices pods' CNI ADDs named are read until they have the pod's
+	// address; other new devices wait for a search (user decision
+	// 2026-11-22: during a burst of new pods, reading every new device
+	// still without its address on every apply took seconds).
+	named := map[int][]netip.Addr{}
+	for _, p := range w.pods {
+		if p.dev > 0 {
+			for _, ip := range []netip.Addr{p.v4, p.v6} {
+				if ip.IsValid() {
+					named[p.dev] = append(named[p.dev], ip)
+				}
+			}
+		}
+	}
+	// A pod an ADD waits for is read again on its device (the one its ADD
+	// named, else the one it is tagged on) when the device's last read
+	// began before the ADD: its tag must rest on a later read
+	// (tagView.ready), and the cache skips a named device that already
+	// holds the pod's address, which left such an ADD to the reconcile.
+	again := map[int]bool{}
+	if waiting := a.waitingSeqs(); len(waiting) > 0 {
+		for _, p := range w.pods {
+			for _, ip := range []netip.Addr{p.v4, p.v6} {
+				s, ok := waiting[ip]
+				if !ok {
+					continue
+				}
+				dev := p.dev
+				if dev <= 0 {
+					dev = st.tagDevs[ip].Ifindex
+				}
+				if dev > 0 && st.podDevs.SeqOf(dev) <= s {
+					again[dev] = true
+				}
+			}
+		}
+	}
+	devs, read, err := st.podDevs.Refresh(st.nl, datapath.PodDevRead{Full: full, Named: named, Again: again})
+	search := false
+	if err == nil {
+		// A planned pod with no device: no ADD named it (a pod older than
+		// the plugin), or the device named wasn't its. Search new devices
+		// and those without an address, and read again those whose
+		// addresses no planned pod has: read before they had the pod's
+		// address (a CNI can give the families one at a time).
+		matched := map[int]bool{}
+		for _, p := range w.pods {
+			found := false
+			for _, ip := range []netip.Addr{p.v4, p.v6} {
+				if d, ok := devs[ip]; ok {
+					matched[d.Ifindex], found = true, true
+				}
+			}
+			search = search || (!found && (p.v4.IsValid() || p.v6.IsValid()))
+		}
+		if search {
+			again := map[int]bool{}
+			for _, d := range devs {
+				if !matched[d.Ifindex] {
+					again[d.Ifindex] = true
+				}
+			}
+			var more int
+			devs, more, err = st.podDevs.Refresh(st.nl, datapath.PodDevRead{Named: named, Search: true, Again: again})
+			read += more
+		}
+	}
 	if err != nil {
+		a.rescanDevs.Store(true) // the retry reads them all
 		return fmt.Errorf("finding the pod devices: %w", err)
 	}
+	logging.Debug(a.logger, "op", "egressPods", "node", a.node, "full", full, "search", search, "named", len(named),
+		"read", read, "msg", "pod devices read")
 	type entry struct {
 		dev datapath.PodDevice
 		pd  datapath.PodDev
 	}
 	want := map[int]entry{}
+	disproved := map[int]bool{}
 	for _, p := range w.pods {
 		dev, ok := devs[p.v4]
 		if !ok {
 			dev, ok = devs[p.v6]
+		}
+		// The device the pod's ADD named, when it holds the pod's address
+		// (two devices can, while an earlier pod's is torn down); one that
+		// doesn't is noted, and the device found by address is used.
+		if p.dev > 0 {
+			if named, has := st.podDevs.Device(p.dev); has && (st.podDevs.Holds(p.dev, p.v4) || st.podDevs.Holds(p.dev, p.v6)) {
+				dev, ok = named, true
+			} else if has {
+				disproved[p.dev] = true
+			}
 		}
 		if !ok {
 			continue // not wired yet: the next apply follows
@@ -273,9 +362,18 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 	set := map[int]bool{}
 	for ifindex, e := range want {
 		if have[ifindex] != e.pd {
+			// A repair is an entry no longer as written; one the plan
+			// changes is not.
+			if written, ok := st.byPass[ifindex]; ok && st.repairing && have[ifindex] != written {
+				podRepairs.WithLabelValues("entry").Inc()
+				st.repairs = append(st.repairs, e.dev.Name)
+			}
 			if err := st.objs.SetPodDev(ifindex, e.pd); err != nil {
 				errs = append(errs, err)
 				continue
+			}
+			if _, ok := st.byPass[ifindex]; ok {
+				st.byPass[ifindex] = e.pd
 			}
 		}
 		set[ifindex] = true
@@ -284,6 +382,19 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 		if _, ok := want[ifindex]; !ok {
 			errs = append(errs, st.objs.DeletePodDev(ifindex))
 		}
+	}
+	keep := map[netip.Addr]int{}
+	for ifindex, e := range want {
+		for _, ip := range []netip.Addr{e.pd.V4, e.pd.V6} {
+			if ip.IsValid() {
+				keep[ip] = ifindex
+			}
+		}
+	}
+	if n, err := st.objs.SweepPodSrc(keep); err != nil {
+		errs = append(errs, err)
+	} else if n > 0 && st.repairing {
+		podRepairs.WithLabelValues("pod_src").Add(float64(n))
 	}
 
 	wantLinks := map[string]datapath.PodDevice{}
@@ -298,9 +409,18 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 		if !strings.HasPrefix(name, podTagPrefix) {
 			continue
 		}
-		if d, ok := wantLinks[name]; ok && st.linkIfs[name] == d.Ifindex && podTagAtHead(st, d) {
-			continue
-		} else if ok && st.linkIfs[name] == d.Ifindex {
+		// Its place in the chain is checked when a check is due (headCheckAt:
+		// a CNI attaches its own programs as it sets the pod up, after the
+		// device appears) and at each full pass; each check is a query the
+		// kernel serializes.
+		if d, ok := wantLinks[name]; ok && st.linkIfs[name] == d.Ifindex {
+			if !full && !a.headDue(st, name) {
+				continue
+			}
+			if podTagAtHead(st, d) {
+				a.headChecked(st, name)
+				continue
+			}
 			a.reattaching(name, d.Ifindex)
 		}
 		if err := detach(l); err != nil && !errors.Is(err, ebpf.ErrNotSupported) {
@@ -309,25 +429,27 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 		}
 		delete(st.links, name)
 		delete(st.linkIfs, name)
+		delete(st.linkAt, name)
+		delete(st.linkChecks, name)
 	}
 	for _, name := range slices.Sorted(maps.Keys(wantLinks)) {
 		if _, ok := st.links[name]; ok {
 			continue
 		}
 		d := wantLinks[name]
-		var l link.Link
-		var err error
-		if d.Kind == "netkit" {
-			l, err = datapath.AttachNetkitPeer(st.pinDir, name, d.Ifindex, st.objs.PlPodTag)
-		} else {
-			l, err = datapath.AttachTCX(st.pinDir, name, d.Ifindex, st.objs.PlPodTag, ebpf.AttachTCXIngress, nil)
+		if _, ok := st.byPass[d.Ifindex]; ok && st.repairing {
+			podRepairs.WithLabelValues("link").Inc()
+			st.repairs = append(st.repairs, d.Name)
 		}
+		l, err := attachPodTag(st, name, d)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("attaching %s: %w", name, err))
 			continue
 		}
-		st.links[name], st.linkIfs[name] = l, d.Ifindex
+		st.links[name], st.linkIfs[name], st.linkAt[name] = l, d.Ifindex, a.now()
+		delete(st.linkChecks, name)
 	}
+	a.armChecks(st)
 	if st.pinDir != "" {
 		if _, err := bpfpin.Sweep(st.pinDir, podTagPrefix, func(path string) bool {
 			_, ok := st.links[filepath.Base(path)]
@@ -337,12 +459,20 @@ func (a *Agent) syncPodDevs(st *dpState, w dpWant) error {
 		}
 	}
 	// What a CNI ADD may count on: the device's entry and its program.
-	st.tagged = map[netip.Addr]datapath.PodDev{}
+	prev := st.tagged
+	maps.DeleteFunc(st.byPass, func(ifindex int, _ datapath.PodDev) bool { _, ok := want[ifindex]; return !ok })
+	st.tagged, st.tagDevs, st.tagSeq = map[netip.Addr]datapath.PodDev{}, map[netip.Addr]datapath.PodDevice{}, map[netip.Addr]uint64{}
+	st.disproved = disproved
 	for ifindex, e := range want {
 		if _, ok := st.links[podTagPrefix+e.dev.Name]; ok && set[ifindex] {
+			if _, was4 := prev[e.pd.V4]; !was4 {
+				if _, was6 := prev[e.pd.V6]; !was6 {
+					podsTagged.WithLabelValues(runFull.String()).Inc() // a pod newly tagged
+				}
+			}
 			for _, ip := range []netip.Addr{e.pd.V4, e.pd.V6} {
 				if ip.IsValid() {
-					st.tagged[ip] = e.pd
+					st.tagged[ip], st.tagDevs[ip], st.tagSeq[ip] = e.pd, e.dev, st.podDevs.SeqOf(ifindex)
 				}
 			}
 		}

@@ -1567,3 +1567,93 @@ func TestSteeringBeforeHealthy(t *testing.T) {
 	assert.Equal(t, "", e.SteeringWinner("10.0.0.9", nil, nil))
 	assert.Nil(t, e.SteeringLive())
 }
+
+// SetEgressReady puts EgressReadyAnnotation on this node's lease at once
+// and takes it off again; a new agent's first write takes off the one a
+// crashed agent left, so it starts unmarked.
+func TestEgressReadyAnnotation(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node", UID: "test-node-uid"}}
+	stale := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "purelb-node-test-node", Namespace: "purelb",
+		Annotations: map[string]string{EgressReadyAnnotation: "true", InstanceAnnotation: "crashed"}}}
+	client := fake.NewSimpleClientset(node, stale)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	e, err := New(Config{Namespace: "purelb", NodeName: "test-node", InstanceID: "new", Client: client, StopCh: stopCh,
+		LeaseDuration: time.Hour, RenewDeadline: time.Minute, RetryPeriod: time.Second})
+	require.NoError(t, err)
+	marker := func() (string, bool) {
+		lease, err := client.CoordinationV1().Leases("purelb").Get(context.Background(), "purelb-node-test-node", metav1.GetOptions{})
+		require.NoError(t, err)
+		v, ok := lease.Annotations[EgressReadyAnnotation]
+		return v, ok
+	}
+	require.NoError(t, e.createOrUpdateLease())
+	_, ok := marker()
+	assert.False(t, ok, "the crashed agent's mark is gone")
+
+	e.renewTicker = time.NewTicker(time.Hour) // the interval never fires here
+	defer e.renewTicker.Stop()
+	go e.renewLoop()
+	defer e.cancel()
+	e.SetEgressReady(true)
+	assert.Eventually(t, func() bool { v, _ := marker(); return v == "true" }, 5*time.Second, 10*time.Millisecond,
+		"marked without waiting for the interval")
+	e.SetEgressReady(false)
+	assert.Eventually(t, func() bool { _, ok := marker(); return !ok }, 5*time.Second, 10*time.Millisecond, "unmarked")
+}
+
+// SteeringReady is the live nodes whose lease is marked. A change of marks
+// alone calls OnSteeringChange, not OnMemberChange: the LB election
+// doesn't read them.
+func TestSteeringReady(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node", UID: "test-uid"}}
+	fresh := metav1.NewMicroTime(time.Now().Add(-time.Second))
+	stale := metav1.NewMicroTime(time.Now().Add(-time.Hour))
+	lease := func(name string, renew *metav1.MicroTime, ready bool) *coordinationv1.Lease {
+		l := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "purelb-node-" + name, Namespace: "purelb",
+			Annotations: map[string]string{purelbv2.SubnetsAnnotation: "192.168.1.0/24"}},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To(name), LeaseDurationSeconds: ptr.To(int32(300)), RenewTime: renew}}
+		if ready {
+			l.Annotations[EgressReadyAnnotation] = "true"
+		}
+		return l
+	}
+	client := fake.NewSimpleClientset(node, lease("node-a", &fresh, true), lease("node-b", &fresh, false),
+		lease("node-c", &stale, true))
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	var members, steering atomic.Int32
+	e, err := New(Config{Namespace: "purelb", NodeName: "test-node", Client: client, LeaseDuration: 300 * time.Second,
+		StopCh: stopCh, OnMemberChange: func() { members.Add(1) },
+		GetLocalSubnets: func() ([]string, error) { return []string{"192.168.1.0/24"}, nil }})
+	require.NoError(t, err)
+	e.OnSteeringChange(func() { steering.Add(1) })
+	require.NoError(t, e.createOrUpdateLease())
+	e.informerFactory = informers.NewSharedInformerFactoryWithOptions(e.config.Client, 0, informers.WithNamespace("purelb"))
+	e.leaseInformer = e.informerFactory.Coordination().V1().Leases().Informer()
+	e.informerFactory.Start(stopCh)
+	require.True(t, cache.WaitForCacheSync(stopCh, e.leaseInformer.HasSynced))
+	e.rebuildMaps()
+	assert.Equal(t, []string{"node-a", "node-b", "test-node"}, e.SteeringLive())
+	assert.Equal(t, []string{"node-a"}, e.SteeringReady(), "node-b unmarked, node-c's lease expired")
+
+	// node-b marks its lease: steering changes, membership doesn't.
+	members.Store(0)
+	b := lease("node-b", &fresh, true)
+	require.NoError(t, e.leaseInformer.GetStore().Update(b))
+	e.onLeaseUpdate(b, b)
+	assert.Equal(t, int32(1), steering.Load())
+	assert.Equal(t, int32(0), members.Load())
+	assert.Equal(t, []string{"node-a", "node-b"}, e.SteeringReady())
+
+	// A renewal that changes nothing calls neither.
+	e.onLeaseUpdate(b, b)
+	assert.Equal(t, int32(1), steering.Load())
+	assert.Equal(t, int32(0), members.Load())
+
+	// While this node's lease is unhealthy, the last good view (D1).
+	e.MarkUnhealthy()
+	require.NoError(t, e.leaseInformer.GetStore().Delete(b))
+	e.rebuildMaps()
+	assert.Equal(t, []string{"node-a", "node-b"}, e.SteeringReady())
+}

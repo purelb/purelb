@@ -21,14 +21,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/cache"
 
 	"purelb.io/internal/egress"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
+	listers "purelb.io/pkg/generated/listers/purelb/v2"
 )
 
 func pnPod(ns, name string, l map[string]string, ips ...string) *corev1.Pod {
@@ -151,6 +154,23 @@ func TestPlanPodNodeHold(t *testing.T) {
 	assert.False(t, planPodNode(pnIn("Pending", pods, open), nil).pods["voice/a"].hold)
 	assert.True(t, planPodNode(pnIn("Pending", pods, closed), nil).pods["voice/a"].podSet != 0,
 		"the pod-set exists, for when the slot is")
+
+	// On a netkit device with no stage yet, a FailClosed pod is held even
+	// with its slot Active, until a starting pod probes (user decision
+	// 2026-11-21); not the pod whose ADD waits or which probes, nor a
+	// FailOpen one, nor on a veth, nor once the node has a stage.
+	withIP := []*corev1.Pod{pnPod("voice", "a", appA, "10.1.0.5")}
+	netkit := func(unstaged bool, probing map[string]bool, kit map[netip.Addr]bool, ps ...*pnPolicy) bool {
+		in := pnIn("Active", withIP, ps...)
+		in.unstaged, in.probing, in.netkit = unstaged, probing, kit
+		return planPodNode(in, nil).pods["voice/a"].hold
+	}
+	kit := map[netip.Addr]bool{netip.MustParseAddr("10.1.0.5"): true}
+	assert.True(t, netkit(true, nil, kit, closed))
+	assert.False(t, netkit(true, map[string]bool{"voice/a": true}, kit, closed), "its ADD waits, or it probes")
+	assert.False(t, netkit(false, nil, kit, closed), "the node has its stage")
+	assert.False(t, netkit(true, nil, kit, open), "FailOpen")
+	assert.False(t, netkit(true, nil, nil, closed), "not on a netkit device")
 }
 
 // What the CNI plugin adds (§8.1, 8.2): a pod's addresses from its ADD; a
@@ -168,14 +188,20 @@ func TestPlanPodNodeCNI(t *testing.T) {
 	in := pnIn("Active", []*corev1.Pod{starting, ended}, closed)
 	in.ips = map[string][]netip.Addr{"voice/starting": {netip.MustParseAddr("10.1.0.6")}}
 	in.ended = map[string]bool{"voice/ended": true}
+	mac := [6]byte{0x02, 0, 0, 0, 0, 0x06}
+	in.devs = map[string]podHint{"voice/starting": {dev: 17, mac: mac}}
 	pn := planPodNode(in, nil)
 	st := pn.pods["voice/starting"]
 	assert.Equal(t, []netip.Addr{netip.MustParseAddr("10.1.0.6")}, st.ips, "ADD's addresses")
+	assert.Equal(t, 17, st.dev, "the host-side device ADD named")
+	assert.Equal(t, 17, dpPods(pn)[0].dev, "for the datapath")
+	assert.Equal(t, mac, dpPods(pn)[0].mac, "the pod's MAC its ADD gave")
 	assert.True(t, st.selected)
 	assert.False(t, st.pending)
 	assert.NotContains(t, pn.pods, "voice/ended", "its sandbox was deleted")
 	assert.Empty(t, pn.claims, "the node has the policy's slice")
 	assert.Equal(t, map[string]bool{"voice": true}, pn.failClosedNS)
+	assert.Equal(t, map[string]bool{"voice": true}, pn.policyNS)
 
 	// Draining: a running pod is held, a terminating one keeps using it.
 	running := pnPod("voice", "running", appA, "10.1.0.8")
@@ -189,7 +215,8 @@ func TestPlanPodNodeCNI(t *testing.T) {
 	assert.NotZero(t, pn.pods["voice/leaving"].podSet)
 
 	// No slice of the policy here: the node claims one per address, not
-	// for a terminating pod; FailOpen covers no namespace.
+	// for a terminating pod; FailOpen covers its namespace only for an
+	// unseen pod's short wait (cniUnseenWait).
 	in = pnIn("Active", []*corev1.Pod{pnPod("web", "w", appA, "10.1.0.10")})
 	in.policies = []*pnPolicy{open}
 	pn = planPodNode(in, nil)
@@ -198,6 +225,7 @@ func TestPlanPodNodeCNI(t *testing.T) {
 	assert.ElementsMatch(t, []string{egress.EndpointsName(open.ref, netip.MustParseAddr("192.0.2.9")),
 		egress.EndpointsName(open.ref, netip.MustParseAddr("2001:db8::9"))}, pn.claims)
 	assert.Empty(t, pn.failClosedNS)
+	assert.Equal(t, map[string]bool{"web": true}, pn.policyNS)
 	gone := pnPod("web", "w", appA, "10.1.0.10")
 	gone.DeletionTimestamp = &metav1.Time{Time: time.Now()}
 	in.pods = []*corev1.Pod{gone}
@@ -211,7 +239,9 @@ func TestPlanPodNodeCNI(t *testing.T) {
 	in.namespaces = map[string]*corev1.Namespace{
 		"pay":   {ObjectMeta: metav1.ObjectMeta{Name: "pay", Labels: map[string]string{"zone": "pci"}}},
 		"other": {ObjectMeta: metav1.ObjectMeta{Name: "other"}}}
-	assert.Equal(t, map[string]bool{"pay": true}, planPodNode(in, nil).failClosedNS)
+	pn = planPodNode(in, nil)
+	assert.Equal(t, map[string]bool{"pay": true}, pn.failClosedNS)
+	assert.Equal(t, map[string]bool{"pay": true}, pn.policyNS)
 }
 
 // A PerPod pod has its own pod-set and only its own address's slot counts
@@ -376,4 +406,38 @@ func TestPodNodeReportsSlots(t *testing.T) {
 		s := slots()
 		return s != nil && *s == purelbv2.EgressSlots{Used: 1, Capacity: 127}
 	}, 5*time.Second, 20*time.Millisecond, "the pod-set goes with its last pod")
+}
+
+// A serviceRef policy selects its Service's pods only while the Service is
+// a LoadBalancer with a selector, as the allocator uses it (§5.8): gone,
+// ClusterIP or selectorless, it selects none, so the pods leave unselected
+// under either failure policy. Services go through the informer's
+// transform, which must keep the type.
+func TestPnPolicyServiceRef(t *testing.T) {
+	eg := &purelbv2.Egress{ObjectMeta: metav1.ObjectMeta{Namespace: "web", Name: "sref"},
+		Spec: purelbv2.EgressSpec{EgressPolicy: purelbv2.EgressPolicy{FailurePolicy: "FailClosed"},
+			ServiceRef: &purelbv2.EgressServiceRef{Name: "front"}}}
+	egs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, egs.Add(eg))
+	svcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	s := &session{egresses: listers.NewEgressLister(egs), services: svcs}
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	ref := egress.PolicyRef{Kind: egress.KindEgress, Namespace: "web", Name: "sref"}
+	put := func(typ corev1.ServiceType, sel map[string]string) {
+		slim, err := slimService(&corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "web", Name: "front"},
+			Spec: corev1.ServiceSpec{Type: typ, Selector: sel}})
+		require.NoError(t, err)
+		require.NoError(t, svcs.Update(slim))
+	}
+	app := map[string]string{"app": "front"}
+
+	assert.Nil(t, a.pnPolicy(s, ref, "g", nil), "no Service")
+	put(corev1.ServiceTypeLoadBalancer, app)
+	p := a.pnPolicy(s, ref, "g", nil)
+	require.NotNil(t, p)
+	assert.True(t, p.pods.Matches(labels.Set(app)))
+	put(corev1.ServiceTypeLoadBalancer, nil)
+	assert.Nil(t, a.pnPolicy(s, ref, "g", nil), "no selector")
+	put(corev1.ServiceTypeClusterIP, app)
+	assert.Nil(t, a.pnPolicy(s, ref, "g", nil), "a ClusterIP")
 }

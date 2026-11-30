@@ -225,7 +225,7 @@ def test_failover_stays_within_the_addresss_subnet(
 ):
     """A VIP may only move to a node on its own subnet.
 
-    Moving 172.30.251.x onto a node in 172.30.250.0/24 puts the address
+    Moving subnet B's address onto a node in subnet A puts the address
     where its gateway cannot ARP for it: the service is announced, and
     unreachable.
     """

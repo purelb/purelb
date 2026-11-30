@@ -88,6 +88,7 @@ func (c *controller) DeleteBalancer(name, pool string) k8s.SyncState {
 		logging.Info(c.logger, "op", "deleteBalancer", "error", err)
 		return k8s.SyncStateError
 	}
+	c.ips.forget(name)
 
 	logging.Debug(c.logger, "op", "deleteBalancer", "msg", "service deleted successfully")
 	return k8s.SyncStateReprocessAll

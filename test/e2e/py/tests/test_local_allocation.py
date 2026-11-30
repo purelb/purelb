@@ -136,8 +136,8 @@ def test_allocates_announces_and_serves(
         assert_not_on_dummy(topo, address)
 
         # On a multi-subnet cluster the announcing node must be ON the
-        # subnet the address came from. Announcing 172.30.251.x from a
-        # node on 172.30.250.0/24 puts the VIP where its gateway cannot
+        # subnet the address came from. Announcing subnet B's address from a
+        # node on subnet A puts the VIP where its gateway cannot
         # reach it.
         if topo.multi_subnet:
             assert node in subnet.nodes, (

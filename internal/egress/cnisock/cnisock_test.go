@@ -16,8 +16,10 @@ package cnisock
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,4 +95,30 @@ func TestVersions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, resp.Error, "protocol version 2 not spoken", "an agent newer than N+1")
 	assert.Empty(t, got, "nothing refused is handled")
+}
+
+// TestRequestCompat: fields added to a request need no version: an older
+// plugin's request (no device or MAC) decodes with them empty, and a newer
+// one's, with fields this agent doesn't know, decodes too (the agent's
+// decoder ignores them), as an older agent decodes this plugin's MAC.
+func TestRequestCompat(t *testing.T) {
+	decode := func(s string, v any) error { return json.NewDecoder(strings.NewReader(s)).Decode(v) }
+	var old Request
+	require.NoError(t, decode(`{"version":1,"op":"ADD","containerID":"c1","namespace":"web","name":"a","ips":["10.0.0.5"]}`, &old))
+	assert.Zero(t, old.HostIfindex)
+	assert.Empty(t, old.MAC)
+	var newer Request
+	require.NoError(t, decode(`{"version":1,"op":"ADD","containerID":"c1","namespace":"web","name":"a","hostIfindex":9,`+
+		`"mac":"0a:58:0a:f4:01:07","later":{"x":1}}`, &newer))
+	assert.Equal(t, 9, newer.HostIfindex)
+	assert.Equal(t, "0a:58:0a:f4:01:07", newer.MAC)
+	var olderAgent struct {
+		Version     int    `json:"version"`
+		Op          string `json:"op"`
+		HostIfindex int    `json:"hostIfindex,omitempty"`
+	}
+	b, err := json.Marshal(newer)
+	require.NoError(t, err)
+	require.NoError(t, decode(string(b), &olderAgent), "an agent without the MAC field")
+	assert.Equal(t, 9, olderAgent.HostIfindex)
 }

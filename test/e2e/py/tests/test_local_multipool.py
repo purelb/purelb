@@ -22,8 +22,8 @@ Two features, and the second only makes sense given the first:
 * SUBNET PLACEMENT. A VIP is only reachable from a node on its own
   subnet, because that is where its gateway will ARP for it. So every
   allocation, failover and re-placement has to stay inside the subnet the
-  address came from -- announcing 172.30.251.x from a node on
-  172.30.250.0/24 is announced-and-unreachable, which is worse than
+  address came from -- announcing subnet B's address from a node on
+  subnet A is announced-and-unreachable, which is worse than
   unallocated because it looks like it worked.
 
 * MULTI-POOL. A Service gets one address from EACH subnet range that has
@@ -181,7 +181,7 @@ def test_leases_carry_the_subnet_of_their_node(cluster: Cluster, topo: topology.
         subnets = [v for k, v in annotations.items() if "subnet" in k.lower()]
         holder = lease.spec.holder_identity or ""
         # Exact match, NOT startswith. The holder identity is the node
-        # name, and a prefix test cannot tell purelb2-1 from purelb2-10 --
+        # name, and a prefix test cannot tell node-1 from node-10 --
         # it would silently compare one node's lease against another
         # node's subnet, which on this cluster is a different subnet
         # entirely. Same bug the bash suite had in pod resolution.

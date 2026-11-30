@@ -190,4 +190,6 @@ Start with `kubectl purelb status` and `kubectl get egress -A`: `Ready=False` na
 - `kubectl purelb egress dump --node <node>`: the node's conditions, faults, addresses and slice owners, slots and packet counts by reason.
 - `kubectl purelb validate --live`: kernel config, bpffs, forwarding, `arp_announce` and chain order on each node.
 
+Pods slow to start on a node with egress (their CNI ADD waits): with the node's slices Active, an ADD waits only for the node to tag the pod's device. `purelb_egress_pods_tagged_total{by="pod"}` should rise with the pods; if `by="full"` rises instead, `purelb_egress_datapath_full_causes_total` says what made the node redo its whole datapath, and `purelb_egress_pod_pass_fallbacks_total` why it couldn't tag a pod on its own. The agent's Debug log has a line per pod pass (`op=egressPods`, `pod pass`) and per full apply (`op=egressDatapath`, `full apply`, with its causes).
+
 Each alert in [Monitoring]({{< relref "/docs/operations/monitoring" >}}#egress-alerts) has a runbook.

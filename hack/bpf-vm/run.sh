@@ -45,7 +45,7 @@ if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
 else
 	echo "run.sh: no access to /dev/kvm; emulating (slow)" >&2
 fi
-timeout "${BPF_VM_TIMEOUT:-900}" qemu-system-x86_64 "${ACCEL[@]}" -m 2G -smp 2 \
+timeout "${BPF_VM_TIMEOUT:-900}" qemu-system-x86_64 "${ACCEL[@]}" -m "${BPF_VM_MEM:-2G}" -smp 2 \
 	-nographic -no-reboot -kernel "$KDIR/vmlinuz" -initrd "$ROOT.initrd" \
 	-append "console=ttyS0 quiet panic=-1" >"$OUT" 2>&1 || true
 tr -d '\r' <"$OUT" | grep -v $'\e'

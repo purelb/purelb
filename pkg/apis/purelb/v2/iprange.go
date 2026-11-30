@@ -241,3 +241,13 @@ func AddrFamily(lbIP net.IP) (lbIPFamily int) {
 
 	return
 }
+
+// HostSubnet is ip's host prefix (/32 or /128), for an address with no pool to
+// take a subnet from: an external pool's.
+func HostSubnet(ip net.IP) string {
+	bits := 8 * net.IPv6len
+	if ip4 := ip.To4(); ip4 != nil {
+		ip, bits = ip4, 8*net.IPv4len
+	}
+	return (&net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}).String()
+}

@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -65,13 +66,14 @@ type Config struct {
 	// Client is the Kubernetes client
 	Client kubernetes.Interface
 
-	// LeaseDuration is how long a lease is valid
+	// LeaseDuration is how long a lease is valid. The lease is renewed
+	// every LeaseDuration/2 (renewTicker).
 	LeaseDuration time.Duration
 
-	// RenewDeadline is how long to retry renewals before giving up
+	// RenewDeadline is given a default but not read: it changes nothing.
 	RenewDeadline time.Duration
 
-	// RetryPeriod is the interval between renewal attempts
+	// RetryPeriod is given a default but not read: it changes nothing.
 	RetryPeriod time.Duration
 
 	// Logger for structured logging
@@ -101,6 +103,11 @@ type electionState struct {
 	// nodeToSubnets maps node name to its subnets
 	// e.g., "node-a" -> ["192.168.1.0/24", "10.0.0.0/24"]
 	nodeToSubnets map[string][]string
+
+	// egressReady are the live nodes whose lease carries
+	// EgressReadyAnnotation. Not part of the membership: the LB election
+	// doesn't read it.
+	egressReady map[string]bool
 }
 
 // Election manages leader election for service IP announcements using
@@ -145,6 +152,12 @@ type Election struct {
 	// lkg is the last state read while this node's lease was healthy:
 	// the steering view while it isn't (D1).
 	lkg atomic.Pointer[electionState]
+
+	// egressReady is whether this node's lease carries
+	// EgressReadyAnnotation (SetEgressReady); onSteeringChange is called
+	// when another lease's changes, membership unchanged.
+	egressReady      atomic.Bool
+	onSteeringChange atomic.Pointer[func()]
 
 	// ctx and cancel for managing goroutines
 	ctx    context.Context
@@ -530,6 +543,42 @@ func (e *Election) SteeringLive() []string {
 	return s.liveNodes
 }
 
+// SteeringReady is the steering view's live nodes whose lease says their
+// routed egress addresses are in place (EgressReadyAnnotation): the
+// routed advertisers a pod node steers to (D7).
+func (e *Election) SteeringReady() []string {
+	s := e.steeringState()
+	if s == nil {
+		return nil
+	}
+	var out []string
+	for _, n := range s.liveNodes {
+		if s.egressReady[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// SetEgressReady sets whether this node's lease carries
+// EgressReadyAnnotation, renewing it at once on a change. Safe from any
+// goroutine; never blocks.
+func (e *Election) SetEgressReady(ready bool) {
+	if e.egressReady.Swap(ready) == ready {
+		return
+	}
+	logging.Info(e.config.Logger, "op", "election", "action", "egressReady", "lease", e.leaseName, "ready", ready,
+		"msg", "marking the lease")
+	e.RenewNow()
+}
+
+// OnSteeringChange sets f, called (on the lease informer's goroutine)
+// when another node's EgressReadyAnnotation changes while the membership
+// doesn't; a membership change calls OnMemberChange instead.
+func (e *Election) OnSteeringChange(f func()) {
+	e.onSteeringChange.Store(&f)
+}
+
 // steeringState is the current state while this node's lease is healthy
 // and the informer synced, remembered as the last good one; otherwise the
 // last good one, nil before the first.
@@ -740,10 +789,10 @@ func (e *Election) createOrUpdateLease() error {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      e.leaseName,
 			Namespace: e.config.Namespace,
-			Annotations: map[string]string{
+			Annotations: e.withEgressReady(map[string]string{
 				purelbv2.SubnetsAnnotation: subnetsAnnotation,
 				InstanceAnnotation:         e.config.InstanceID,
-			},
+			}),
 			Labels: map[string]string{
 				"app.kubernetes.io/component": "lbnodeagent",
 				"app.kubernetes.io/name":      "purelb",
@@ -815,6 +864,17 @@ func (e *Election) createOrUpdateLease() error {
 	return nil
 }
 
+// withEgressReady sets or removes EgressReadyAnnotation in annotations as
+// SetEgressReady last said, and returns them.
+func (e *Election) withEgressReady(annotations map[string]string) map[string]string {
+	if e.egressReady.Load() {
+		annotations[EgressReadyAnnotation] = "true"
+	} else {
+		delete(annotations, EgressReadyAnnotation)
+	}
+	return annotations
+}
+
 // renewLease renews our lease to indicate we're still alive
 func (e *Election) renewLease() error {
 	ctx := e.ctx
@@ -838,6 +898,7 @@ func (e *Election) renewLease() error {
 
 	// Always set our instance ID (ensures ownership even if lease was orphaned)
 	lease.Annotations[InstanceAnnotation] = e.config.InstanceID
+	e.withEgressReady(lease.Annotations)
 
 	// Optionally update subnets if they changed
 	if e.config.GetLocalSubnets != nil {
@@ -929,6 +990,7 @@ func (e *Election) rebuildMaps() {
 		liveNodes:     make([]string, 0),
 		subnetToNodes: make(map[string][]string),
 		nodeToSubnets: make(map[string][]string),
+		egressReady:   make(map[string]bool),
 	}
 
 	now := time.Now()
@@ -955,6 +1017,10 @@ func (e *Election) rebuildMaps() {
 		// Extract node name from lease
 		nodeName := lease.Name[len(purelbv2.LeasePrefix):]
 		newState.liveNodes = append(newState.liveNodes, nodeName)
+
+		if lease.Annotations[EgressReadyAnnotation] == "true" {
+			newState.egressReady[nodeName] = true
+		}
 
 		// Parse subnet annotation
 		if lease.Annotations != nil {
@@ -1078,6 +1144,8 @@ func (e *Election) onLeaseUpdate(oldObj, newObj interface{}) {
 		if e.config.OnMemberChange != nil {
 			e.config.OnMemberChange()
 		}
+	} else if f := e.onSteeringChange.Load(); f != nil && !maps.Equal(oldState.egressReady, newState.egressReady) {
+		(*f)()
 	}
 }
 

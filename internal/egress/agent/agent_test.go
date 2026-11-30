@@ -16,15 +16,18 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -93,19 +96,25 @@ func newFixture(t *testing.T, crds bool, objs ...runtime.Object) *fixture {
 	a.SetElection(&fakeElector{}) // the agent always runs with one
 	a.statusInterval = 50 * time.Millisecond
 	a.installerPoll = 50 * time.Millisecond
-	// The stage probe's counters: tagged and forwarded in both families.
+	// The stage probe's counters: tagged and forwarded in both families,
+	// one more at each read, as a probe's datagrams arrive after it's asked.
+	var reads atomic.Uint64
 	a.probeCounts = func() (map[string]datapath.ProbeCount, error) {
-		return map[string]datapath.ProbeCount{"4": {Seen: 1, Tagged: 1, Forwarded: 1}, "6": {Seen: 1, Tagged: 1, Forwarded: 1}}, nil
+		n := reads.Add(1)
+		return map[string]datapath.ProbeCount{"4": {Seen: n, Tagged: n, Forwarded: n}, "6": {Seen: n, Tagged: n, Forwarded: n}}, nil
 	}
 	wants := make(chan dpWant, 100)
 	a.apply = func(w dpWant) (*purelbv2.EgressCapability, error) {
 		wants <- w
 		// Every pod's device tagged as wanted, as the kernel's would be.
-		a.dp.tagged = map[netip.Addr]datapath.PodDev{}
+		a.dp.tagged, a.dp.tagDevs, a.dp.tagSeq = map[netip.Addr]datapath.PodDev{}, map[netip.Addr]datapath.PodDevice{},
+			map[netip.Addr]uint64{}
+		seq := a.readSeq.Add(1) // read after any ADD waiting
 		for _, p := range w.pods {
 			for _, ip := range []netip.Addr{p.v4, p.v6} {
 				if ip.IsValid() {
 					a.dp.tagged[ip] = datapath.PodDev{V4: p.v4, V6: p.v6, PodSet: p.podSet, Hold: p.hold}
+					a.dp.tagDevs[ip], a.dp.tagSeq[ip] = datapath.PodDevice{Ifindex: p.dev}, seq
 				}
 			}
 		}
@@ -213,6 +222,40 @@ func TestEnableReportsCapability(t *testing.T) {
 	assert.Equal(t, defaultMarkField, c.MarkField)
 	assert.Equal(t, "L3", c.TunnelEncapsulation)
 	assert.Equal(t, &purelbv2.EgressUnderlay{IPv4: "10.0.0.1", IPv6: "fd00::1"}, c.Underlay)
+}
+
+// A failed apply on a node already capable keeps it capable, with the
+// failure on DatapathReady: one netlink dump interrupted by a burst of new
+// pods mustn't report the node unable to run egress (the allocator would
+// move its slices away, and its pods' ADDs would be answered as an
+// incapable node's, D29).
+func TestFailedApplyKeepsCapability(t *testing.T) {
+	f := newFixture(t, true, testNodeObj)
+	ok := f.a.apply
+	var fail atomic.Bool
+	f.a.apply = func(w dpWant) (*purelbv2.EgressCapability, error) {
+		c, err := ok(w)
+		if fail.Load() {
+			c.EgressCapable = false // as applyDatapath reports a failure
+			return c, fmt.Errorf("reading the routes: %w", netlink.ErrDumpInterrupted)
+		}
+		return c, err
+	}
+	f.a.Configure(agentWith(&purelbv2.LBNodeAgentEgressSpec{Enabled: true}))
+	require.Eventually(t, func() bool {
+		c := f.a.capability.Load()
+		return c != nil && c.EgressCapable
+	}, 5*time.Second, 10*time.Millisecond)
+
+	fail.Store(true)
+	f.a.add(keyDatapath, false)
+	require.Eventually(t, func() bool {
+		h := f.a.health.Load()
+		return h != nil && h.applyErr != ""
+	}, 5*time.Second, 10*time.Millisecond, "the failed apply")
+	assert.Contains(t, f.a.health.Load().applyErr, "reading the routes")
+	assert.Never(t, func() bool { return !f.a.capability.Load().EgressCapable }, 300*time.Millisecond, 10*time.Millisecond,
+		"the node stays capable")
 }
 
 // An EgressNodeState the allocator created first is reused.

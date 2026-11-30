@@ -209,7 +209,7 @@ func TestNetnsHardening(t *testing.T) {
 		require.NoError(t, err)
 		rules[ch.Name] = len(r)
 	}
-	assert.Equal(t, map[string]int{"announce_in": 5, "out_src": 5, "tun_fwd": 2, "tun_in": 2, "tun_raw": 2, "tun_raw_out": 2}, rules,
+	assert.Equal(t, map[string]int{"announce_in": 6, "out_src": 5, "tun_fwd": 2, "tun_in": 2, "tun_raw": 2, "tun_raw_out": 2}, rules,
 		"the stale chain is gone; each family has its rules")
 
 	for _, f := range []struct {
@@ -236,6 +236,15 @@ func TestNetnsHardening(t *testing.T) {
 			assert.NoError(t, dialable(c, f.bFromC, 8081), "the node's own address")
 		})
 	}
+	// Each drop above is counted, in its family; nothing left from an
+	// egress address.
+	drops, err := HardeningDrops(nft)
+	require.NoError(t, err)
+	for _, ch := range []string{"announce_in", "tun_fwd", "tun_in"} {
+		assert.Positive(t, drops[ch][0], ch+" IPv4")
+		assert.Positive(t, drops[ch][1], ch+" IPv6")
+	}
+	assert.Equal(t, [2]uint64{}, drops["out_src"])
 
 	// TableIntact: true as written, false for other inputs and after a
 	// rule, an element or the whole table is deleted.
@@ -274,6 +283,16 @@ func TestNetnsHardening(t *testing.T) {
 	assert.True(t, intact())
 	assert.NoError(t, dialable(c, "10.9.9.9", 8081))
 	assert.NoError(t, dialable(c, "fd09::9", 8081))
+
+	// Two Nodes naming one address (a node IP swap, between the two
+	// updates): the kernel holds the element once, and the table is intact
+	// as written, so the agent doesn't rewrite it on every check.
+	dup := h
+	dup.Nodes = append(append([]netip.Addr(nil), h.Nodes...), netip.MustParseAddr("10.0.1.2"), netip.MustParseAddr("fd01::2"))
+	require.NoError(t, RewriteTable(nft, Table{Hardening: dup}))
+	ok, err = TableIntact(nft, Table{Hardening: dup})
+	require.NoError(t, err)
+	assert.True(t, ok, "a node address named twice")
 }
 
 // tcpDialFrom is tcpDial from source address src.
@@ -329,6 +348,10 @@ func TestNetnsOutSrc(t *testing.T) {
 			assert.NoError(t, tcpDialFrom(b, f.own, f.c, 8081), "from the node's own address")
 		})
 	}
+	drops, err := HardeningDrops(nft)
+	require.NoError(t, err)
+	assert.Positive(t, drops["out_src"][0], "IPv4 drops counted")
+	assert.Positive(t, drops["out_src"][1], "IPv6 drops counted")
 }
 
 // TestNetnsAnnounceInTunnel drops new connections arriving through the
@@ -350,6 +373,10 @@ func TestNetnsAnnounceInTunnel(t *testing.T) {
 	require.NoError(t, SyncTable(nft, Table{Hardening: Hardening{TunnelPort: 6082}}))
 	assert.Error(t, tcpDial(c, "10.0.2.2", 8081))
 	assert.Error(t, tcpDial(c, "fd02::2", 8081))
+	drops, err := HardeningDrops(nft)
+	require.NoError(t, err)
+	assert.Positive(t, drops["announce_in"][0], "IPv4 drops counted")
+	assert.Positive(t, drops["announce_in"][1], "IPv6 drops counted")
 }
 
 func tableRoutes(t *testing.T, h *host, table int) []string {

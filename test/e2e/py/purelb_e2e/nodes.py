@@ -128,7 +128,7 @@ def nftables_has_service(host: str, address: str, port: int = 80) -> bool:
     Reads the kube-proxy service-ips map, which in nftables mode holds
     ClusterIP, ExternalIP and LoadBalancer addresses as
 
-        172.30.250.200 . tcp . 80 : goto external-DS7QVQMK-test/svc/tcp/
+        192.0.2.200 . tcp . 80 : goto external-DS7QVQMK-test/svc/tcp/
 
     The v4 and v6 tables are separate (`ip` and `ip6`), so the family is
     chosen from the address. Requires nftables mode -- the caller should
@@ -240,7 +240,7 @@ def address_detail(host: str, address: str) -> Optional[AddressDetail]:
         while i < len(rest):
             token = rest[i]
             # Key/value attributes, whose VALUE must not be mistaken for a
-            # flag. Real output carries "metric 100 brd 172.30.250.255",
+            # flag. Real output carries "metric 100 brd 192.0.2.255",
             # and treating those values as flags makes has_flag("100")
             # true and the flag set meaningless.
             if token in _ADDR_ATTRS:
@@ -478,6 +478,11 @@ class Router:
                 if peer.get("state") == "Established" or peer.get("peerState") == "Established":
                     out[addr] = peer
         return out
+
+    def hold_time(self, peer: str) -> float:
+        """The BGP hold time, in seconds, negotiated with `peer`."""
+        n = self.vtysh_json(f"show bgp neighbors {peer}").get(peer) or {}
+        return n.get("bgpTimerHoldTimeMsecs", 0) / 1000
 
     def interface_for_subnet(self, address: str) -> str:
         """Which router interface faces the subnet containing `address`."""
@@ -736,3 +741,8 @@ class Capture:
 
     def count(self) -> int:
         return len(self.lines)
+
+    def so_far(self) -> List[str]:
+        """The lines tcpdump has written while the capture still runs (-l)."""
+        text = ssh(self.router.host, f"cat {self.path} 2>/dev/null || true", check=False)
+        return [ln for ln in text.splitlines() if ln.strip()]

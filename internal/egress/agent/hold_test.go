@@ -42,6 +42,10 @@ import (
 type winners struct {
 	m       atomic.Pointer[map[string]string]
 	renewed atomic.Int64
+	// ready is what the agent last set on its lease (SetEgressReady),
+	// also sent to calls when set, in order with a placer's calls.
+	ready atomic.Bool
+	calls chan string
 }
 
 func (w *winners) set(m map[string]string) { w.m.Store(&m) }
@@ -52,7 +56,15 @@ func (w *winners) WinnerAmong(key string, _ func(string) bool, _ []string) strin
 func (w *winners) SteeringWinner(key string, _ func(string) bool, _ []string) string {
 	return (*w.m.Load())[key]
 }
-func (w *winners) SteeringLive() []string { return nil }
+func (w *winners) SteeringLive() []string  { return nil }
+func (w *winners) SteeringReady() []string { return nil }
+func (w *winners) SetEgressReady(r bool) {
+	w.ready.Store(r)
+	if w.calls != nil {
+		w.calls <- fmt.Sprintf("lease ready=%v", r)
+	}
+}
+func (w *winners) OnSteeringChange(func()) {}
 
 // LastRenewal is renewed (nanoseconds; 0: just now), LeaseDuration 10 s.
 func (w *winners) LastRenewal() time.Time {
@@ -329,7 +341,11 @@ func TestHoldShared(t *testing.T) {
 	ea := address("s1", "192.0.2.20", "Local", "es1")
 	ea.Spec.SharedWith = &purelbv2.EgressServiceRef{Name: "web"}
 	ee := endpoints("es1", "192.0.2.20", "Local", 2)
-	ee.Spec.ServicePorts = []purelbv2.EgressServicePort{{Protocol: "TCP", Port: 443}}
+	// Several ports, from a map: always listed in one order (else the
+	// table is rewritten for nothing).
+	ee.Spec.ServicePorts = []purelbv2.EgressServicePort{{Protocol: "TCP", Port: 443}, {Protocol: "UDP", Port: 53},
+		{Protocol: "TCP", Port: 80}, {Protocol: "TCP", Port: 8443}, {Protocol: "UDP", Port: 443},
+		{Protocol: "TCP", Port: 22}, {Protocol: "UDP", Port: 5060}, {Protocol: "TCP", Port: 53}}
 	f := newFixture(t, true, testNodeObj, ea, ee)
 	f.a.SetElection(w)
 	f.a.SetGuard(g)
@@ -346,7 +362,10 @@ func TestHoldShared(t *testing.T) {
 	got := f.until(t, func(w dpWant) bool { return len(w.hold.acks) > 0 })
 	addr := netip.MustParseAddr("192.0.2.20")
 	assert.True(t, got.hold.addrs[addr].Held)
-	assert.Equal(t, []datapath.ServicePort{{Addr: addr, Proto: 6, Port: 443}}, got.hold.services)
+	assert.Equal(t, []datapath.ServicePort{{Addr: addr, Proto: 6, Port: 22}, {Addr: addr, Proto: 6, Port: 53},
+		{Addr: addr, Proto: 6, Port: 80}, {Addr: addr, Proto: 6, Port: 443}, {Addr: addr, Proto: 6, Port: 8443},
+		{Addr: addr, Proto: 17, Port: 53}, {Addr: addr, Proto: 17, Port: 443}, {Addr: addr, Proto: 17, Port: 5060}},
+		got.hold.services)
 	// Its table is the pool interface's the Service placed it on, but
 	// egress never places it (D31); it is announced, so it is acked.
 	assert.Equal(t, map[netip.Addr]int{addr: 7}, got.hold.ifaces)
@@ -356,6 +375,14 @@ func TestHoldShared(t *testing.T) {
 		return err == nil && len(ens.Status.Announcing) == 1
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Empty(t, p.calls, "a shared address is the Service's to place")
+	// Planned twice from the same inputs (its EgressNodeState there: one
+	// more input), the plans are the same, so the datapath runs nothing
+	// but a pod pass for the second (runkind.go).
+	f.a.add(keyDatapath, false)
+	first := f.until(t, func(w dpWant) bool { return w.draining != nil })
+	f.a.add(keyDatapath, false)
+	again := f.until(t, func(dpWant) bool { return true })
+	assert.True(t, samePodless(&first, &again), "the same inputs plan the same")
 }
 
 // An address the guard refuses (its map full) is not acked, so its slices
@@ -384,4 +411,19 @@ func TestHoldGuardRefuses(t *testing.T) {
 		return err == nil && len(ens.Status.AddressFaults) == 1 && ens.Status.AddressFaults[0].Reason == "GuardMapFull"
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Empty(t, f.announcing())
+}
+
+// TestCounted: a node keeps traffic counters only for addresses its programs
+// can count: held, PerPod-owned, or with a slice of its own.
+func TestCounted(t *testing.T) {
+	self, other := datapath.NodeID("self"), datapath.NodeID("other")
+	entries := func(a datapath.Address, slices map[uint16]uint64) *datapath.AddressEntries {
+		return &datapath.AddressEntries{Address: a, Slices: slices}
+	}
+	assert.True(t, counted(self, entries(datapath.Address{Held: true}, nil)), "held")
+	assert.True(t, counted(self, entries(datapath.Address{WholeOwner: self}, nil)), "PerPod here")
+	assert.True(t, counted(self, entries(datapath.Address{}, map[uint16]uint64{1: other, 2: self})), "a slice of its own")
+	assert.False(t, counted(self, entries(datapath.Address{WholeOwner: other}, nil)), "PerPod elsewhere")
+	assert.False(t, counted(self, entries(datapath.Address{}, map[uint16]uint64{1: other})), "others' slices")
+	assert.False(t, counted(self, entries(datapath.Address{}, nil)), "known only")
 }

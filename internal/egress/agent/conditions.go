@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/kernelversion"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
@@ -95,7 +96,7 @@ func health(st *dpState, w dpWant, err error) *dpHealth {
 // (no xfrm_user module) there is no IPsec to find.
 func underlayEncryption(h *netlink.Handle) []string {
 	var out []string
-	if links, err := h.LinkList(); err == nil {
+	if links, err := datapath.Dump(h.LinkList); err == nil {
 		for _, l := range links {
 			if l.Type() == "wireguard" {
 				out = append(out, l.Attrs().Name)

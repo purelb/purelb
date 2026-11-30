@@ -32,10 +32,12 @@ import (
 const NftTable = "purelb_egress"
 
 // nftBuffer is the netlink socket buffer the table is written through: a
-// full table doesn't fit the defaults, 1 MiB fits 127 slots in both
-// families (RESULTS, "The nft table does not fit one default netlink
-// transaction").
-const nftBuffer = 1 << 20
+// full table doesn't fit the defaults. 1 MiB fits 127 slots in both
+// families but not the cluster sets at the stated maximum scale (500 nodes,
+// 4,424 egress addresses: the transaction's replies overflowed it, ENOBUFS);
+// 16 MiB fits that (TestPerfRestartConvergence). The kernel charges the
+// buffer only as messages queue, so an idle socket costs nothing.
+const nftBuffer = 16 << 20
 
 // NftConn opens an nftables connection whose socket buffers fit the whole
 // table in one transaction (SO_RCVBUFFORCE / SO_SNDBUFFORCE, under
@@ -47,6 +49,32 @@ func NftConn(opts ...nftables.ConnOption) (*nftables.Conn, error) {
 		}
 		return c.SetWriteBuffer(nftBuffer)
 	}))...)
+}
+
+// NftPort is an nftables connection option that stores the netlink port
+// ID its socket was bound to in *port. The kernel puts the sending
+// socket's port ID in the header of every nftables notification a
+// request causes, so a monitor can tell its own process's changes from
+// anyone else's.
+func NftPort(port *uint32) nftables.ConnOption {
+	return nftables.WithSockOptions(func(c *netlink.Conn) error {
+		rc, err := c.SyscallConn()
+		if err != nil {
+			return err
+		}
+		var serr error
+		if err := rc.Control(func(fd uintptr) {
+			var sa unix.Sockaddr
+			if sa, serr = unix.Getsockname(int(fd)); serr == nil {
+				if nl, ok := sa.(*unix.SockaddrNetlink); ok {
+					*port = nl.Pid
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		return serr
+	})
 }
 
 // Table is egress's whole table: the host hardening chains on every egress
@@ -380,6 +408,15 @@ func (b *builder) hardening(h Hardening) error {
 		}
 	}
 	port := h.TunnelPort
+	// Every drop counts under hd_<chain><family> (HardeningDrops).
+	for _, f := range nftFamilies {
+		for _, ch := range HardeningChains {
+			b.obj(&nftables.NamedObj{Name: "hd_" + ch + f.n, Type: nftables.ObjTypeCounter, Obj: &expr.Counter{}})
+		}
+	}
+	drop := func(ch string, f nftFamily) []expr.Any {
+		return cat(objref("hd_"+ch+f.n), verdict(expr.VerdictDrop))
+	}
 
 	in := b.chain("announce_in", filterHook(nftables.ChainHookPrerouting, -150))
 	for _, f := range nftFamilies {
@@ -388,9 +425,11 @@ func (b *builder) hardening(h Hardening) error {
 	}
 	for _, f := range nftFamilies {
 		b.rule(in, cat(newOrInvalid(), f.match(), f.daddr(1), b.lookup("egress"+f.n, false),
-			verdict(expr.VerdictDrop))...)
+			drop("announce_in", f))...)
 	}
-	b.rule(in, cat(newOrInvalid(), iifname(TunnelName), verdict(expr.VerdictDrop))...)
+	for _, f := range nftFamilies {
+		b.rule(in, cat(newOrInvalid(), f.match(), iifname(TunnelName), drop("announce_in", f))...)
+	}
 
 	out := b.chain("out_src", filterHook(nftables.ChainHookOutput, 0))
 	for _, typ := range []byte{135, 136} { // the node's own NS and NA
@@ -399,7 +438,7 @@ func (b *builder) hardening(h Hardening) error {
 	}
 	b.rule(out, cat(ctDirection(1), verdict(expr.VerdictAccept))...)
 	for _, f := range nftFamilies {
-		b.rule(out, cat(f.match(), f.saddr(1), b.lookup("egress"+f.n, false), verdict(expr.VerdictDrop))...)
+		b.rule(out, cat(f.match(), f.saddr(1), b.lookup("egress"+f.n, false), drop("out_src", f))...)
 	}
 
 	fwd := b.chain("tun_fwd", filterHook(nftables.ChainHookForward, 0))
@@ -408,19 +447,51 @@ func (b *builder) hardening(h Hardening) error {
 	rawOut := b.chain("tun_raw_out", filterHook(nftables.ChainHookOutput, -300))
 	for _, f := range nftFamilies {
 		nodes := "nodes" + f.n
-		b.rule(fwd, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), verdict(expr.VerdictDrop))...)
-		b.rule(tin, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, true), verdict(expr.VerdictDrop))...)
+		b.rule(fwd, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), drop("tun_fwd", f))...)
+		b.rule(tin, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, true), drop("tun_in", f))...)
 		b.rule(raw, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, false), []expr.Any{&expr.Notrack{}})...)
 		b.rule(rawOut, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), []expr.Any{&expr.Notrack{}})...)
 	}
 	return nil
 }
 
+// HardeningChains are the hardening chains that drop, each counting its
+// drops per family.
+var HardeningChains = []string{"announce_in", "out_src", "tun_fwd", "tun_in"}
+
+// HardeningDrops reads the packets each hardening chain dropped, by chain:
+// IPv4, then IPv6. A counter missing from the table reads 0.
+func HardeningDrops(c *nftables.Conn) (map[string][2]uint64, error) {
+	byName, err := namedCounters(c)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][2]uint64{}
+	for _, ch := range HardeningChains {
+		var v [2]uint64
+		for i, f := range nftFamilies {
+			if ctr := byName["hd_"+ch+f.n]; ctr != nil {
+				v[i] = ctr.Packets
+			}
+		}
+		out[ch] = v
+	}
+	return out, nil
+}
+
 // hardeningElems is each hardening set's elements for h.
 func hardeningElems(h Hardening) map[string][]nftables.SetElement {
 	elems := map[string][]nftables.SetElement{}
+	// An element named twice (two Nodes naming one address, between the
+	// updates of a node IP swap) is held once by the kernel, so it is added
+	// once, or TableIntact would never find the table as written.
+	seen := map[string]bool{}
 	add := func(set string, a netip.Addr, key []byte) {
 		set += famSuffix(a)
+		if seen[set+"|"+string(key)] {
+			return
+		}
+		seen[set+"|"+string(key)] = true
 		elems[set] = append(elems[set], nftables.SetElement{Key: key})
 	}
 	for _, a := range h.Egress {

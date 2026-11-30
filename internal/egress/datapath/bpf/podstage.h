@@ -77,9 +77,14 @@ static __always_inline __u32 pick(int c, __u32 a, __u32 b)
 static __always_inline void nat_key_of(struct nat_key *k, const __u32 *r, const __u32 *l,
 				       __u16 rport, __u16 lport, __u8 proto, __u8 family, __u8 dir)
 {
+	// Word by word: a memcpy's pointer is kept in a register for the
+	// whole function.
 	__builtin_memset(k, 0, sizeof(*k));
-	__builtin_memcpy(k->raddr, r, 16);
-	__builtin_memcpy(k->laddr, l, 16);
+#pragma unroll
+	for (int i = 0; i < 4; i++) {
+		k->raddr[i] = r[i];
+		k->laddr[i] = l[i];
+	}
 	k->rport = rport;
 	k->lport = lport;
 	k->proto = proto;
@@ -111,45 +116,71 @@ static __always_inline int is_icmp(__u8 p)
 // port or echo identifier to nport, with the IPv4 header checksum and the
 // L4 checksum. A later fragment has no L4 header; SCTP (PerPod only) keeps
 // its port and its CRC32c, which covers no address; another protocol is the
-// address alone.
+// address alone. Everything it needs after a helper call is in scratch.
 //
 // Under CHECKSUM_COMPLETE, skb->csum covers the packet: an IPv4 address and
 // its header checksum cancel, and the pseudo-header replace below takes the
 // L4 change out; an IPv6 address has no header checksum, so its store
 // recomputes.
-static __always_inline int nat_rewrite(struct __sk_buff *skb, struct scratch *s, __u32 l3, int dst, __u16 nport)
+static __noinline int nat_rewrite(struct __sk_buff *skb, struct scratch *s, int dst, __u16 nport)
 {
-	struct flow *f = &s->f;
-	__u8 v6 = f->dst.family == AF_INET6_, p = f->rproto;
-	int icmp = is_icmp(p), l4 = f->frag != 2 && (p == IPPROTO_TCP || p == IPPROTO_UDP || icmp);
-	__u32 aoff = l3 + (v6 ? (dst ? 24 : 8) : (dst ? 16 : 12));
-	__u32 csoff = f->l4 + (p == IPPROTO_TCP ? 16 : p == IPPROTO_UDP ? 6 : 2);
-	__u32 poff = f->l4 + (icmp ? 4 : (dst ? 2 : 0));
-	__u64 mz = p == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0;
-	__u16 oport = pick(dst, f->dport, f->sport);
-	__s64 diff;
+	__u8 p;
 	int i;
 
+	p = s->f.rproto;
+	s->rw_v6 = s->f.dst.family == AF_INET6_;
+	s->rw_l4 = s->f.frag != 2 && (p == IPPROTO_TCP || p == IPPROTO_UDP || is_icmp(p));
+	s->rw_udp = p == IPPROTO_UDP;
+	s->rw_icmp4 = p == IPPROTO_ICMP;
+	s->rw_aoff = s->l3 + (s->rw_v6 ? (dst ? 24 : 8) : (dst ? 16 : 12));
+	s->rw_csoff = s->f.l4 + (p == IPPROTO_TCP ? 16 : p == IPPROTO_UDP ? 6 : 2);
+	s->rw_poff = s->f.l4 + (is_icmp(p) ? 4 : (dst ? 2 : 0));
+	s->rw_oport = pick(dst, s->f.dport, s->f.sport);
+	s->rw_nport = nport;
 #pragma unroll
 	for (i = 0; i < 4; i++)
-		s->o[i] = pick(dst, f->dst.addr[i], f->src.addr[i]);
-	diff = bpf_csum_diff(s->o, 16, s->n, 16, 0);
-	if (diff < 0)
+		s->o[i] = pick(dst, s->f.dst.addr[i], s->f.src.addr[i]);
+	s->rw_diff = bpf_csum_diff(sp(o), 16, sp(n), 16, 0);
+	if (s->rw_diff < 0)
 		return -1;
-	if (!v6 && bpf_l3_csum_replace(skb, l3 + 10, 0, diff, 0) < 0)
+	if (!s->rw_v6 && bpf_l3_csum_replace(skb, s->l3 + 10, 0, s->rw_diff, 0) < 0)
 		return -1;
-	if (l4 && p != IPPROTO_ICMP &&
-	    bpf_l4_csum_replace(skb, csoff, 0, diff, BPF_F_PSEUDO_HDR | mz) < 0)
+	if (s->rw_l4 && !s->rw_icmp4 &&
+	    bpf_l4_csum_replace(skb, s->rw_csoff, 0, s->rw_diff,
+				BPF_F_PSEUDO_HDR | (s->rw_udp ? BPF_F_MARK_MANGLED_0 : 0)) < 0)
 		return -1;
-	if (bpf_skb_store_bytes(skb, aoff, s->n, v6 ? 16 : 4, v6 ? BPF_F_RECOMPUTE_CSUM : 0) < 0)
-		return -1;
-	if (l4 && f->ported && oport != nport) {
-		s->np = bpf_htons(nport);
-		if (bpf_l4_csum_replace(skb, csoff, bpf_htons(oport), s->np, 2 | mz) < 0)
+	if (s->rw_v6) {
+		if (bpf_skb_store_bytes(skb, s->rw_aoff, sp(n), 16, BPF_F_RECOMPUTE_CSUM) < 0)
 			return -1;
-		if (bpf_skb_store_bytes(skb, poff, &s->np, 2, 0) < 0)
+	} else if (bpf_skb_store_bytes(skb, s->rw_aoff, sp(n), 4, 0) < 0) {
+		return -1;
+	}
+	if (s->rw_l4 && s->f.ported && s->rw_oport != s->rw_nport) {
+		s->np = bpf_htons(s->rw_nport);
+		if (bpf_l4_csum_replace(skb, s->rw_csoff, bpf_htons(s->rw_oport), s->np,
+					2 | (s->rw_udp ? BPF_F_MARK_MANGLED_0 : 0)) < 0)
+			return -1;
+		if (bpf_skb_store_bytes(skb, s->rw_poff, &s->np, 2, 0) < 0)
 			return -1;
 	}
+	return 0;
+}
+
+// The first fragment of a translated datagram leaves its address and slot
+// (s->n, s->slot) for the later ones.
+static __noinline int record_frag(struct scratch *s)
+{
+
+	__builtin_memset(&s->fk, 0, sizeof(s->fk));
+	__builtin_memcpy(s->fk.src, s->f.src.addr, 16);
+	__builtin_memcpy(s->fk.dst, s->f.dst.addr, 16);
+	s->fk.id = s->f.frag_id;
+	s->fk.family = s->f.dst.family;
+	s->fk.proto = s->f.fproto;
+	__builtin_memset(&s->nf, 0, sizeof(s->nf));
+	__builtin_memcpy(s->nf.addr, s->n, 16);
+	s->nf.slot = s->slot;
+	bpf_map_update_elem(&nat_frags, &s->fk, &s->nf, BPF_ANY);
 	return 0;
 }
 
@@ -292,12 +323,12 @@ static __always_inline int pod_ptb(struct __sk_buff *skb, struct egress_config *
 {
 	if (!ptb_allowed()) {
 		count(R_PTB_LIMITED, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	s->ptb_mtu = mtu;
 	if (bpf_skb_load_bytes(skb, ETH_HLEN, s->q, PTB6_QUOTE) < 0) {
 		count(R_PTB_FAILED, s->f.dst.family);
-		return TCX_DROP;
+		return V(TCX_DROP);
 	}
 	s->eth[12] = s->f.dst.family == AF_INET6_ ? 0x86 : 0x08;
 	s->eth[13] = s->f.dst.family == AF_INET6_ ? 0xdd : 0x00;
@@ -308,26 +339,349 @@ static __always_inline int pod_ptb(struct __sk_buff *skb, struct egress_config *
 
 // ---- pl_pod_out ------------------------------------------------------------------
 
-// Where a translated packet goes: direct, in the slot's table, or into the
-// tunnel, its slot in the mark for pl_steer.
-static __always_inline int pod_send(struct __sk_buff *skb, struct egress_config *c, struct scratch *s,
-				    __u8 target, __u32 table)
+// The direct path when the slot's table routes the packet out the device it
+// is already leaving by (this hook runs at its tcx egress): its Ethernet
+// header is rewritten for the next hop and it goes on, without a redirect
+// and a second pass through this device's egress hooks. 0 when it can't
+// (another device, no Ethernet header, or no resolved next hop).
+static __noinline int pod_send_here(struct __sk_buff *skb, struct scratch *s)
 {
-	if (target == TARGET_TUNNEL) {
+	struct bpf_fib_lookup *fib = &s->fib;
+
+	if (s->l3 != ETH_HLEN)
+		return 0;
+	__builtin_memset(fib, 0, sizeof(*fib));
+	fib->ifindex = skb->ifindex;
+	fib->tbid = s->sl.table;
+	fib->family = s->f.dst.family;
+	fib->l4_protocol = s->f.proto;
+	// ipv4_src and ipv4_dst share the first word of the IPv6 ones, and an
+	// IPv4 address's other words are zero: one copy for both families
+	// (merged branches make a path-dependent add the verifier refuses).
+#pragma unroll
+	for (int i = 0; i < 4; i++) {
+		fib->ipv6_src[i] = s->n[i];
+		fib->ipv6_dst[i] = s->f.dst.addr[i];
+	}
+	if (bpf_fib_lookup(skb, fib, sizeof(*fib), BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID) !=
+		    BPF_FIB_LKUP_RET_SUCCESS ||
+	    s->fib.ifindex != skb->ifindex)
+		return 0;
+	// dmac then smac: the Ethernet header's first 12 bytes.
+	if (bpf_skb_store_bytes(skb, 0, s->fib.dmac, 6, 0) < 0 || bpf_skb_store_bytes(skb, 6, s->fib.smac, 6, 0) < 0)
+		return 0;
+	return 1;
+}
+
+// Where a translated packet goes (s->sl): direct, in the slot's table, or
+// into the tunnel, its slot in the mark for pl_steer.
+static __always_inline int pod_send(struct __sk_buff *skb, struct scratch *s)
+{
+	struct egress_config *c;
+
+	if (s->sl.target == TARGET_TUNNEL) {
+		c = config();
+		if (!c)
+			return V(TCX_DROP);
 		set_mark(skb, c, s->slot);
 		return bpf_redirect(c->tun_ifindex, 0);
 	}
+	if (pod_send_here(skb, s))
+		return V(TCX_NEXT);
 	__builtin_memcpy(s->f.src.addr, s->n, 16);
-	return forward(skb, s, table);
+	return forward(skb, s, s->sl.table);
 }
 
 // A pod's packet translated: s->n is the egress address.
-static __always_inline void count_out(struct __sk_buff *skb, struct scratch *s, __u8 fam)
+static __always_inline void count_out(struct __sk_buff *skb, struct scratch *s)
 {
 	__builtin_memset(&s->tk, 0, sizeof(s->tk));
 	__builtin_memcpy(s->tk.addr, s->n, 16);
-	s->tk.family = fam;
-	traffic(&s->tk, T_OUT_POD, skb->len);
+	s->tk.family = s->f.src.family;
+	traffic(sp(tk), T_OUT_POD, skb);
+}
+
+// The pod's packet is too big for the slot's path (s->sl.mtu).
+static __noinline int pod_out_ptb(struct __sk_buff *skb, struct scratch *s)
+{
+	struct egress_config *c = config();
+
+	if (!c)
+		return V(TCX_DROP);
+	return pod_ptb(skb, c, s, s->sl.mtu);
+}
+
+// A later fragment follows its first.
+static __noinline int pod_out_later(struct __sk_buff *skb, struct scratch *s)
+{
+	struct nat_frag *nf;
+	struct pod_slot *sl;
+
+	__builtin_memset(&s->fk, 0, sizeof(s->fk));
+	__builtin_memcpy(s->fk.src, s->f.src.addr, 16);
+	__builtin_memcpy(s->fk.dst, s->f.dst.addr, 16);
+	s->fk.id = s->f.frag_id;
+	s->fk.family = s->f.src.family;
+	s->fk.proto = s->f.fproto;
+	nf = bpf_map_lookup_elem(&nat_frags, &s->fk);
+	if (!nf) {
+		if (to_cluster(s))
+			return V(TCX_NEXT);
+		count(R_FRAG_UNTRACKED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	if (nf->slot == 0)
+		return V(TCX_NEXT);
+	s->slot = nf->slot;
+	__builtin_memcpy(s->n, nf->addr, 16);
+	s->kslot = s->slot;
+	sl = bpf_map_lookup_elem(&pod_slots, sp(kslot));
+	if (!sl) {
+		count(R_NAT_NO_SLOT, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	copy_val(&s->sl, sl, sizeof(s->sl));
+	if (s->sl.target == TARGET_PROHIBIT) {
+		count(R_NO_HOLDER, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	if (nat_rewrite(skb, s, 0, 0) < 0) {
+		count(R_MALFORMED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	count(R_NAT_OUT, s->f.src.family);
+	count_out(skb, s);
+	return pod_send(skb, s);
+}
+
+#define POD_NEW_OK 1000 // pod_out_new: a flow made; anything else is the verdict
+
+// A selected pod's packet with no NAT entry (s->nk its key): classified as
+// design 6.3's nft chains do, then given a port in its slot's slice (s->sl,
+// s->n, s->slot, s->xport).
+static __noinline int pod_out_new(struct __sk_buff *skb, struct scratch *s)
+{
+	struct pod_policy *pp;
+	struct pod_slot *sl;
+	__u64 *seen, *pl;
+	__u8 *reserved;
+	int chosen;
+
+	// Not a new flow: TCP past its SYN, or a reply into a flow the pod
+	// was sent.
+	if (s->f.rproto == IPPROTO_TCP && (s->tcpfl & (TCP_SYN | TCP_ACK)) != TCP_SYN) {
+		count(R_NAT_MIDSTREAM, s->f.src.family);
+		return V(TCX_NEXT);
+	}
+	if (s->f.rproto != IPPROTO_TCP) {
+		seen = bpf_map_lookup_elem(&pod_inbound, &s->nk);
+		if (seen && s->now - *seen < INBOUND_TTL_NS) {
+			count(R_INBOUND_REPLY, s->f.src.family);
+			return V(TCX_NEXT);
+		}
+	}
+	if (to_cluster(s))
+		return V(TCX_NEXT);
+	// The policies in rank order; the first whose destinations match
+	// decides (D24).
+	s->psk.pod_set = s->pod_set;
+	s->psk.family = s->f.src.family;
+	s->psk.pad = 0;
+	s->found = 0;
+	bpf_loop(POD_POLICIES, policy_step, 0, 0);
+	if (!s->found)
+		return V(TCX_NEXT); // not egress
+	pp = bpf_map_lookup_elem(&pod_policies, &s->pol);
+	if (!pp)
+		return V(TCX_NEXT);
+	copy_val(&s->pp, pp, sizeof(s->pp));
+	s->slot = s->pp.slot;
+	if (s->slot == 0) {
+		if (s->pp.fail_open)
+			return V(TCX_NEXT);
+		count(R_FAIL_CLOSED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	s->kslot = s->slot;
+	// A slice carries TCP, UDP and ICMP echo. SCTP's CRC32c can't follow
+	// a port rewrite here (user decision 2026-11-03), so it joins the
+	// protocols without ports (D4).
+	if (!s->pp.whole && !(s->f.rproto == IPPROTO_TCP || s->f.rproto == IPPROTO_UDP ||
+			      (is_icmp(s->f.rproto) && s->l4b[0] == (s->f.src.family == AF_INET_ ? 8 : 128)))) {
+		pl = bpf_map_lookup_elem(&pod_portless, &s->kslot);
+		if (pl)
+			*pl += 1;
+		if (s->pp.fail_open)
+			return V(TCX_NEXT);
+		return V(TCX_DROP);
+	}
+	sl = bpf_map_lookup_elem(&pod_slots, sp(kslot));
+	if (!sl) {
+		count(R_NAT_NO_SLOT, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	copy_val(&s->sl, sl, sizeof(s->sl));
+	__builtin_memcpy(s->n, s->sl.addr, 16);
+
+	// The inbound entry, whose insert claims the port; the outbound one
+	// names it.
+	__builtin_memset(&s->nv, 0, sizeof(s->nv));
+	__builtin_memcpy(s->nv.addr, s->f.src.addr, 16);
+	s->nv.port = s->lport;
+	s->nv.ts = s->now;
+	s->nv.state = NS_NEW;
+	s->nv.slot = s->slot;
+	nat_key_of(&s->nxk, s->f.dst.addr, s->n, s->rport, s->lport, s->f.rproto, s->f.src.family, NAT_IN);
+	s->pk.family = s->f.src.family;
+	s->pk.proto = s->f.rproto;
+	s->pk.port = s->lport;
+	__builtin_memcpy(s->pk.addr, s->f.src.addr, 16);
+	reserved = bpf_map_lookup_elem(&pod_reserved, &s->pk);
+	chosen = s->pp.whole || (reserved && *reserved == s->slot);
+	s->found = 0;
+	if (chosen) {
+		// The port the pod chose: a whole address, or a reserved port.
+		if (bpf_map_update_elem(&nat, &s->nxk, &s->nv, BPF_ANY) == 0) {
+			s->xport = s->lport;
+			s->found = 1;
+		}
+	} else {
+		s->ph = bpf_get_hash_recalc(skb);
+		s->pstart = s->sl.first;
+		s->pmask = (__u32)s->sl.size - 1;
+		if (s->sl.size && !(s->sl.size & s->pmask))
+			bpf_loop(NAT_PROBES, nat_probe, 0, 0);
+	}
+	if (!s->found) {
+		count(R_NAT_INSERT_FAILED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	s->nxk.lport = s->xport;
+	__builtin_memcpy(s->nv.addr, s->n, 16);
+	s->nv.port = s->xport;
+	if (bpf_map_update_elem(&nat, &s->nk, &s->nv, BPF_ANY) < 0) {
+		bpf_map_delete_elem(&nat, &s->nxk);
+		count(R_NAT_INSERT_FAILED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	count(R_NAT_NEW, s->f.src.family);
+	return POD_NEW_OK;
+}
+
+// A packet from a pod with a pod-set id (s->pd): translated and sent, or
+// passed or dropped.
+static __noinline int pod_out_sel(struct __sk_buff *skb, struct scratch *s)
+{
+	struct pod_dev *pd;
+	struct pod_slot *sl;
+	struct nat_val *v;
+	__u32 *ifx;
+	int r;
+
+	s->proto = skb->protocol;
+	if (parse_ip(skb, s) < 0)
+		return V(TCX_NEXT);
+	if (!s->have_pd) {
+		// netkit: no ingress device. pl_pod_tag's source check at the peer
+		// hook makes the source trustworthy.
+		ifx = bpf_map_lookup_elem(&pod_src, sp(f.src));
+		if (!ifx)
+			return V(TCX_NEXT);
+		s->ifindex = *ifx;
+		pd = bpf_map_lookup_elem(&pod_devs, sp(ifindex));
+		if (!pd || !pd->pod_set)
+			return V(TCX_NEXT);
+		copy_val(&s->pd, pd, sizeof(s->pd));
+	}
+	// Only the pod's own address: a translated packet round again, a tunnel's
+	// outer header and what a CNI already translated all differ.
+	if (s->f.src.family == AF_INET_) {
+		if (!s->pd.has_v4 || s->f.src.addr[0] != s->pd.v4)
+			return V(TCX_NEXT);
+	} else if (!s->pd.has_v6 || s->f.src.addr[0] != s->pd.v6[0] || s->f.src.addr[1] != s->pd.v6[1] ||
+		   s->f.src.addr[2] != s->pd.v6[2] || s->f.src.addr[3] != s->pd.v6[3]) {
+		return V(TCX_NEXT);
+	}
+	s->pod_set = s->pd.pod_set;
+	__builtin_memcpy(s->eth, s->pd.mac, 6);
+	__builtin_memset(s->eth + 6, 0, 6);
+	s->ptb_if = s->ifindex;
+	// A selected pod's packet is translated or dropped, never passed as it is:
+	// one with more extension headers than the walk reads, or too short for
+	// its L4 header, can't be matched to a policy, so it can't be left to leave
+	// from the pod's address past a FailClosed policy.
+	if (parse_l4(skb, s) < 0) {
+		count(R_MALFORMED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	s->now = bpf_ktime_get_coarse_ns(); // NAT idle times: seconds; the same clock, coarse
+	if (s->f.frag == 2)
+		return pod_out_later(skb, s);
+
+	s->tcpfl = 0;
+	if (s->f.rproto == IPPROTO_TCP && bpf_skb_load_bytes(skb, s->f.l4 + 13, sp(tcpfl), 1) < 0)
+		return V(TCX_NEXT);
+	if (s->f.rproto == IPPROTO_TCP && (s->tcpfl & (TCP_SYN | TCP_ACK)) == TCP_SYN)
+		count(R_POD_OUT_SYN, s->f.src.family);
+
+	// ICMP errors and echo replies answer something; they aren't flows.
+	if (s->f.err)
+		return V(TCX_NEXT);
+	if (is_icmp(s->f.rproto) && s->l4b[0] == (s->f.src.family == AF_INET_ ? 0 : 129))
+		return V(TCX_NEXT);
+
+	s->rport = 0;
+	s->lport = 0;
+	if (s->f.ported) {
+		s->lport = s->f.sport;
+		s->rport = is_icmp(s->f.rproto) ? 0 : s->f.dport;
+	}
+	nat_key_of(&s->nk, s->f.dst.addr, s->f.src.addr, s->rport, s->lport, s->f.rproto, s->f.src.family, NAT_OUT);
+	v = bpf_map_lookup_elem(&nat, sp(nk));
+	if (v) {
+		s->slot = v->slot;
+		s->xport = v->port;
+		__builtin_memcpy(s->n, v->addr, 16);
+		s->kslot = s->slot;
+		sl = bpf_map_lookup_elem(&pod_slots, sp(kslot));
+		if (!sl) {
+			count(R_NAT_NO_SLOT, s->f.src.family);
+			return V(TCX_DROP);
+		}
+		copy_val(&s->sl, sl, sizeof(s->sl));
+		nat_key_of(&s->nxk, s->f.dst.addr, s->n, s->rport, s->xport, s->f.rproto, s->f.src.family, NAT_IN);
+		v = bpf_map_lookup_elem(&nat, sp(nxk));
+		if (v) {
+			v->ts = s->now;
+			v->state = nat_state(v->state, s->f.rproto, s->tcpfl, 0);
+		}
+	} else {
+		r = pod_out_new(skb, s);
+		if (r != POD_NEW_OK)
+			return r;
+	}
+	s->mss = s->sl.mss;
+	if (s->sl.target == TARGET_PROHIBIT) {
+		count(R_NO_HOLDER, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	// Too big for the path, and not to be fragmented (IPv6 never is; IPv4
+	// with DF). GSO packets are segmented later; the clamp sized them.
+	if (s->l3 == ETH_HLEN && s->sl.mtu >= PTB_MIN_MTU && !skb->gso_size && skb->len > s->l3 + s->sl.mtu &&
+	    (s->f.src.family == AF_INET6_ || (s->hdr[6] & 0x40)))
+		return pod_out_ptb(skb, s);
+	// A first fragment leaves its address for the others.
+	if (s->f.frag == 1)
+		record_frag(s);
+	if (nat_rewrite(skb, s, 0, s->xport) < 0) {
+		count(R_MALFORMED, s->f.src.family);
+		return V(TCX_DROP);
+	}
+	if (s->mss && s->f.rproto == IPPROTO_TCP && (s->tcpfl & TCP_SYN))
+		clamp_mss(skb);
+	count(R_NAT_OUT, s->f.src.family);
+	count_out(skb, s);
+	return pod_send(skb, s);
 }
 
 static __always_inline int pod_out(struct __sk_buff *skb, __u32 l3)
@@ -335,288 +689,27 @@ static __always_inline int pod_out(struct __sk_buff *skb, __u32 l3)
 	struct egress_config *c;
 	struct scratch *s;
 	struct pod_dev *pd;
-	struct pod_slot *sl;
-	struct pod_policy *pp;
-	struct nat_val *v;
-	struct flow *f;
-	__u32 *ifx;
-	__u64 now;
-	__u16 rport, lport, xport;
-	__u8 fam, target, *reserved;
-	__u32 table, mtu;
-	int whole, fail_open = 0;
 
 	s = scr();
-	c = config();
-	if (!s || !c)
-		return TCX_NEXT;
+	if (!s)
+		return V(TCX_NEXT);
 	// The pod's entry is copied, here and in the source lookup: a pointer from
 	// either of two lookups is what the verifier refuses (design 6.6).
+	s->l3 = l3;
 	s->ifindex = skb->ingress_ifindex;
 	s->have_pd = 0;
-	pd = bpf_map_lookup_elem(&pod_devs, &s->ifindex);
+	pd = bpf_map_lookup_elem(&pod_devs, sp(ifindex));
 	if (pd) {
 		if (!pd->pod_set)
-			return TCX_NEXT;
-		__builtin_memcpy(&s->pd, pd, sizeof(s->pd));
+			return V(TCX_NEXT);
+		copy_val(&s->pd, pd, sizeof(s->pd));
 		s->have_pd = 1;
-	} else if (!c->pod_by_src) {
-		return TCX_NEXT; // not from a pod: the fast path
-	}
-	if (parse_ip(skb, s, l3, skb->protocol) < 0)
-		return TCX_NEXT;
-	f = &s->f;
-	if (!s->have_pd) {
-		// netkit: no ingress device. pl_pod_tag's source check at the peer
-		// hook makes the source trustworthy.
-		ifx = bpf_map_lookup_elem(&pod_src, &f->src);
-		if (!ifx)
-			return TCX_NEXT;
-		s->ifindex = *ifx;
-		pd = bpf_map_lookup_elem(&pod_devs, &s->ifindex);
-		if (!pd || !pd->pod_set)
-			return TCX_NEXT;
-		__builtin_memcpy(&s->pd, pd, sizeof(s->pd));
-	}
-	fam = f->src.family;
-	// Only the pod's own address: a translated packet round again, a tunnel's
-	// outer header and what a CNI already translated all differ.
-	if (fam == AF_INET_) {
-		if (!s->pd.has_v4 || f->src.addr[0] != s->pd.v4)
-			return TCX_NEXT;
-	} else if (!s->pd.has_v6 || f->src.addr[0] != s->pd.v6[0] || f->src.addr[1] != s->pd.v6[1] ||
-		   f->src.addr[2] != s->pd.v6[2] || f->src.addr[3] != s->pd.v6[3]) {
-		return TCX_NEXT;
-	}
-	s->pod_set = s->pd.pod_set;
-	__builtin_memcpy(s->eth, s->pd.mac, 6);
-	__builtin_memset(s->eth + 6, 0, 6);
-	s->ptb_if = s->ifindex;
-	if (parse_l4(skb, s) < 0)
-		return TCX_NEXT;
-	now = bpf_ktime_get_ns();
-
-	// A later fragment follows its first.
-	if (f->frag == 2) {
-		struct frag_key *k = &s->fk;
-		struct nat_frag *nf;
-
-		__builtin_memset(k, 0, sizeof(*k));
-		__builtin_memcpy(k->src, f->src.addr, 16);
-		__builtin_memcpy(k->dst, f->dst.addr, 16);
-		k->id = f->frag_id;
-		k->family = fam;
-		k->proto = f->fproto;
-		nf = bpf_map_lookup_elem(&nat_frags, k);
-		if (!nf) {
-			if (to_cluster(s))
-				return TCX_NEXT;
-			count(R_FRAG_UNTRACKED, fam);
-			return TCX_DROP;
-		}
-		if (nf->slot == 0)
-			return TCX_NEXT;
-		s->slot = nf->slot;
-		__builtin_memcpy(s->n, nf->addr, 16);
-		s->kslot = s->slot;
-		sl = bpf_map_lookup_elem(&pod_slots, &s->kslot);
-		if (!sl) {
-			count(R_NAT_NO_SLOT, fam);
-			return TCX_DROP;
-		}
-		target = sl->target;
-		table = sl->table;
-		if (target == TARGET_PROHIBIT) {
-			count(R_NO_HOLDER, fam);
-			return TCX_DROP;
-		}
-		if (nat_rewrite(skb, s, l3, 0, 0) < 0) {
-			count(R_MALFORMED, fam);
-			return TCX_DROP;
-		}
-		count(R_NAT_OUT, fam);
-		count_out(skb, s, fam);
-		return pod_send(skb, c, s, target, table);
-	}
-
-	if (f->rproto == IPPROTO_TCP && bpf_skb_load_bytes(skb, f->l4 + 13, &s->tcpfl, 1) < 0)
-		return TCX_NEXT;
-	if (f->rproto != IPPROTO_TCP)
-		s->tcpfl = 0;
-	if (f->rproto == IPPROTO_TCP && (s->tcpfl & (TCP_SYN | TCP_ACK)) == TCP_SYN)
-		count(R_POD_OUT_SYN, fam);
-
-	// ICMP errors and echo replies answer something; they aren't flows.
-	if (f->err)
-		return TCX_NEXT;
-	if (is_icmp(f->rproto) && s->l4b[0] == (fam == AF_INET_ ? 0 : 129))
-		return TCX_NEXT;
-
-	rport = 0;
-	lport = 0;
-	if (f->ported) {
-		lport = f->sport;
-		rport = is_icmp(f->rproto) ? 0 : f->dport;
-	}
-	nat_key_of(&s->nk, f->dst.addr, f->src.addr, rport, lport, f->rproto, fam, NAT_OUT);
-	v = bpf_map_lookup_elem(&nat, &s->nk);
-	if (v) {
-		s->slot = v->slot;
-		xport = v->port;
-		__builtin_memcpy(s->n, v->addr, 16);
-		s->kslot = s->slot;
-		sl = bpf_map_lookup_elem(&pod_slots, &s->kslot);
-		if (!sl) {
-			count(R_NAT_NO_SLOT, fam);
-			return TCX_DROP;
-		}
-		__builtin_memcpy(&s->sl, sl, sizeof(s->sl));
-		nat_key_of(&s->nxk, f->dst.addr, s->n, rport, xport, f->rproto, fam, NAT_IN);
-		v = bpf_map_lookup_elem(&nat, &s->nxk);
-		if (v) {
-			v->ts = now;
-			v->state = nat_state(v->state, f->rproto, s->tcpfl, 0);
-		}
 	} else {
-		// Not a new flow: TCP past its SYN, or a reply into a flow the pod
-		// was sent.
-		if (f->rproto == IPPROTO_TCP && (s->tcpfl & (TCP_SYN | TCP_ACK)) != TCP_SYN) {
-			count(R_NAT_MIDSTREAM, fam);
-			return TCX_NEXT;
-		}
-		if (f->rproto != IPPROTO_TCP) {
-			__u64 *seen = bpf_map_lookup_elem(&pod_inbound, &s->nk);
-
-			if (seen && now - *seen < INBOUND_TTL_NS) {
-				count(R_INBOUND_REPLY, fam);
-				return TCX_NEXT;
-			}
-		}
-		if (to_cluster(s))
-			return TCX_NEXT;
-		// The policies in rank order; the first whose destinations match
-		// decides (D24).
-		s->psk.pod_set = s->pod_set;
-		s->psk.family = fam;
-		s->psk.pad = 0;
-		s->found = 0;
-		bpf_loop(POD_POLICIES, policy_step, 0, 0);
-		if (!s->found)
-			return TCX_NEXT; // not egress
-		pp = bpf_map_lookup_elem(&pod_policies, &s->pol);
-		if (!pp)
-			return TCX_NEXT;
-		fail_open = pp->fail_open;
-		whole = pp->whole;
-		s->slot = pp->slot;
-		if (s->slot == 0) {
-			if (fail_open)
-				return TCX_NEXT;
-			count(R_FAIL_CLOSED, fam);
-			return TCX_DROP;
-		}
-		s->kslot = s->slot;
-		// A slice carries TCP, UDP and ICMP echo. SCTP's CRC32c can't follow
-		// a port rewrite here (user decision 2026-11-03), so it joins the
-		// protocols without ports (D4).
-		if (!whole && !(f->rproto == IPPROTO_TCP || f->rproto == IPPROTO_UDP ||
-				(is_icmp(f->rproto) && s->l4b[0] == (fam == AF_INET_ ? 8 : 128)))) {
-			__u64 *pl = bpf_map_lookup_elem(&pod_portless, &s->kslot);
-
-			if (pl)
-				*pl += 1;
-			if (fail_open)
-				return TCX_NEXT;
-			return TCX_DROP;
-		}
-		sl = bpf_map_lookup_elem(&pod_slots, &s->kslot);
-		if (!sl) {
-			count(R_NAT_NO_SLOT, fam);
-			return TCX_DROP;
-		}
-		__builtin_memcpy(&s->sl, sl, sizeof(s->sl));
-		__builtin_memcpy(s->n, s->sl.addr, 16);
-
-		// The inbound entry, whose insert claims the port; the outbound one
-		// names it.
-		__builtin_memset(&s->nv, 0, sizeof(s->nv));
-		__builtin_memcpy(s->nv.addr, f->src.addr, 16);
-		s->nv.port = lport;
-		s->nv.ts = now;
-		s->nv.state = NS_NEW;
-		s->nv.slot = s->slot;
-		nat_key_of(&s->nxk, f->dst.addr, s->n, rport, lport, f->rproto, fam, NAT_IN);
-		s->pk.family = fam;
-		s->pk.proto = f->rproto;
-		s->pk.port = lport;
-		__builtin_memcpy(s->pk.addr, f->src.addr, 16);
-		reserved = bpf_map_lookup_elem(&pod_reserved, &s->pk);
-		s->found = 0;
-		if (whole || (reserved && *reserved == s->slot)) {
-			// The port the pod chose: a whole address, or a reserved port.
-			if (bpf_map_update_elem(&nat, &s->nxk, &s->nv, BPF_ANY) == 0) {
-				s->xport = lport;
-				s->found = 1;
-			}
-		} else {
-			s->ph = bpf_get_hash_recalc(skb);
-			s->pstart = s->sl.first;
-			s->pmask = (__u32)s->sl.size - 1;
-			if (s->sl.size && !(s->sl.size & s->pmask))
-				bpf_loop(NAT_PROBES, nat_probe, 0, 0);
-		}
-		if (!s->found) {
-			count(R_NAT_INSERT_FAILED, fam);
-			return TCX_DROP;
-		}
-		xport = s->xport;
-		s->nxk.lport = xport;
-		__builtin_memcpy(s->nv.addr, s->n, 16);
-		s->nv.port = xport;
-		if (bpf_map_update_elem(&nat, &s->nk, &s->nv, BPF_ANY) < 0) {
-			bpf_map_delete_elem(&nat, &s->nxk);
-			count(R_NAT_INSERT_FAILED, fam);
-			return TCX_DROP;
-		}
-		count(R_NAT_NEW, fam);
+		c = config();
+		if (!c || !c->pod_by_src)
+			return V(TCX_NEXT); // not from a pod: the fast path
 	}
-	target = s->sl.target;
-	table = s->sl.table;
-	s->mss = s->sl.mss;
-	mtu = s->sl.mtu;
-	if (target == TARGET_PROHIBIT) {
-		count(R_NO_HOLDER, fam);
-		return TCX_DROP;
-	}
-	// Too big for the path, and not to be fragmented (IPv6 never is; IPv4
-	// with DF). GSO packets are segmented later; the clamp sized them.
-	if (l3 == ETH_HLEN && mtu >= PTB_MIN_MTU && !skb->gso_size && skb->len > l3 + mtu &&
-	    (fam == AF_INET6_ || (s->hdr[6] & 0x40)))
-		return pod_ptb(skb, c, s, mtu);
-	// A first fragment leaves its address for the others.
-	if (f->frag == 1) {
-		struct frag_key *k = &s->fk;
-
-		__builtin_memset(k, 0, sizeof(*k));
-		__builtin_memcpy(k->src, f->src.addr, 16);
-		__builtin_memcpy(k->dst, f->dst.addr, 16);
-		k->id = f->frag_id;
-		k->family = fam;
-		k->proto = f->fproto;
-		__builtin_memset(&s->nf, 0, sizeof(s->nf));
-		__builtin_memcpy(s->nf.addr, s->n, 16);
-		s->nf.slot = s->slot;
-		bpf_map_update_elem(&nat_frags, k, &s->nf, BPF_ANY);
-	}
-	if (nat_rewrite(skb, s, l3, 0, xport) < 0) {
-		count(R_MALFORMED, fam);
-		return TCX_DROP;
-	}
-	if (s->mss && f->rproto == IPPROTO_TCP && (s->tcpfl & TCP_SYN))
-		clamp_mss(skb);
-	count(R_NAT_OUT, fam);
-	count_out(skb, s, fam);
-	return pod_send(skb, c, s, target, table);
+	return pod_out_sel(skb, s);
 }
 
 SEC("tcx/egress")
@@ -637,16 +730,23 @@ int pl_pod_out_l3(struct __sk_buff *skb)
 // destination, the quoted source address and port (or echo id), the quoted
 // IPv4 header checksum and quoted L4 checksum, and the ICMP checksum by the
 // sum of them all (plus the pseudo header for ICMPv6). parse_l4 left the quote
-// in s->qh and s->qp. 0, or < 0 to drop.
-static __always_inline int nat_icmp_error(struct __sk_buff *skb, struct scratch *s, __u32 l3)
+// in s->qh and s->qp. 0, or < 0 to drop. Rare: its own frame.
+static __noinline int nat_icmp_error(struct __sk_buff *skb, struct scratch *s)
 {
-	struct flow *f = &s->f;
-	__u32 l4 = f->l4, il3 = l4 + 8, il4, csoff, poff, total, ldiff;
-	__u8 v6 = f->dst.family == AF_INET6_, *ih = s->qh, ip;
+	struct flow *f;
+	__u32 l3, l4, il3, il4, csoff, poff, total, ldiff;
+	__u8 v6, *ih, ip;
 	__u16 xp, rp, op, oipcs = 0;
 	struct nat_val *v;
 	__s64 adiff, pdiff, cdiff;
 	int have_ics = 0;
+
+	f = &s->f;
+	l3 = s->l3;
+	l4 = f->l4;
+	il3 = l4 + 8;
+	v6 = f->dst.family == AF_INET6_;
+	ih = s->qh;
 
 	if (v6) {
 		ip = ih[6];
@@ -685,13 +785,13 @@ static __always_inline int nat_icmp_error(struct __sk_buff *skb, struct scratch 
 	if (s->o[0] != f->dst.addr[0] || s->o[1] != f->dst.addr[1] || s->o[2] != f->dst.addr[2] ||
 	    s->o[3] != f->dst.addr[3])
 		return -1;
-	v = bpf_map_lookup_elem(&nat, &s->nxk);
+	v = bpf_map_lookup_elem(&nat, sp(nxk));
 	if (!v)
 		return -1;
 	__builtin_memcpy(s->n, v->addr, 16);
 	op = v->port;
 
-	adiff = bpf_csum_diff(s->o, 16, s->n, 16, 0);
+	adiff = bpf_csum_diff(sp(o), 16, sp(n), 16, 0);
 	s->ow = bpf_htons(xp);
 	s->nw = bpf_htons(op);
 	pdiff = bpf_csum_diff(&s->ow, 4, &s->nw, 4, 0);
@@ -715,11 +815,11 @@ static __always_inline int nat_icmp_error(struct __sk_buff *skb, struct scratch 
 		return -1;
 	total = csum_add(csum_add(adiff, pdiff), cdiff);
 
-	if (bpf_skb_store_bytes(skb, l3 + (v6 ? 24 : 16), s->n, v6 ? 16 : 4, v6 ? BPF_F_RECOMPUTE_CSUM : 0) < 0)
+	if (bpf_skb_store_bytes(skb, l3 + (v6 ? 24 : 16), sp(n), v6 ? 16 : 4, v6 ? BPF_F_RECOMPUTE_CSUM : 0) < 0)
 		return -1;
 	if (!v6 && bpf_l3_csum_replace(skb, l3 + 10, 0, adiff, 0) < 0)
 		return -1;
-	if (bpf_skb_store_bytes(skb, il3 + (v6 ? 8 : 12), s->n, v6 ? 16 : 4, 0) < 0)
+	if (bpf_skb_store_bytes(skb, il3 + (v6 ? 8 : 12), sp(n), v6 ? 16 : 4, 0) < 0)
 		return -1;
 	s->np = bpf_htons(op);
 	if (bpf_skb_store_bytes(skb, il4 + poff, &s->np, 2, 0) < 0)
@@ -737,107 +837,93 @@ static __always_inline int nat_icmp_error(struct __sk_buff *skb, struct scratch 
 
 // A packet to this node's slice: translated back, and into its pod past the
 // CNI. On a tunnel without an Ethernet header too: the peer's receive path
-// starts at the network header (measured).
-static __noinline int pod_reply(struct __sk_buff *skb, __u32 l3)
+// starts at the network header (measured). s->l3 is where the network
+// header starts.
+static __noinline int pod_reply(struct __sk_buff *skb, struct scratch *s)
 {
-	struct scratch *s = scr();
-	struct flow *f;
 	struct nat_val *v;
 	struct nat_frag *nf;
+	struct pod_slot *sl;
 	__u32 *ifx;
-	__u16 rport, lport, port = 0;
-	__u8 fam;
 
-	if (!s)
-		return TCX_DROP;
-	f = &s->f;
-	fam = f->dst.family;
 	s->mss = 0;
-	if (f->err) {
-		if (nat_icmp_error(skb, s, l3) < 0) {
-			count(R_NAT_MISS, fam);
-			return TCX_DROP;
+	if (s->f.err) {
+		if (nat_icmp_error(skb, s) < 0) {
+			count(R_NAT_MISS, s->f.dst.family);
+			return V(TCX_DROP);
 		}
-		count(R_NAT_ICMP_ERROR, fam);
-	} else if (f->frag == 2) {
+		count(R_NAT_ICMP_ERROR, s->f.dst.family);
+	} else if (s->f.frag == 2) {
 		__builtin_memset(&s->fk, 0, sizeof(s->fk));
-		__builtin_memcpy(s->fk.src, f->src.addr, 16);
-		__builtin_memcpy(s->fk.dst, f->dst.addr, 16);
-		s->fk.id = f->frag_id;
-		s->fk.family = fam;
-		s->fk.proto = f->fproto;
+		__builtin_memcpy(s->fk.src, s->f.src.addr, 16);
+		__builtin_memcpy(s->fk.dst, s->f.dst.addr, 16);
+		s->fk.id = s->f.frag_id;
+		s->fk.family = s->f.dst.family;
+		s->fk.proto = s->f.fproto;
 		nf = bpf_map_lookup_elem(&nat_frags, &s->fk);
 		if (!nf) {
-			count(R_FRAG_UNTRACKED, fam);
-			return TCX_DROP;
+			count(R_FRAG_UNTRACKED, s->f.dst.family);
+			return V(TCX_DROP);
 		}
 		__builtin_memcpy(s->n, nf->addr, 16);
-		if (nat_rewrite(skb, s, l3, 1, 0) < 0) {
-			count(R_MALFORMED, fam);
-			return TCX_DROP;
+		if (nat_rewrite(skb, s, 1, 0) < 0) {
+			count(R_MALFORMED, s->f.dst.family);
+			return V(TCX_DROP);
 		}
-		count(R_NAT_REPLY, fam);
-		traffic(&f->dst, T_RETURN_POD, skb->len);
+		count(R_NAT_REPLY, s->f.dst.family);
+		traffic(sp(f.dst), T_RETURN_POD, skb);
 	} else {
-		rport = 0;
-		lport = 0;
-		if (f->ported) {
-			lport = f->dport;
-			rport = is_icmp(f->rproto) ? 0 : f->sport;
+		s->rport = 0;
+		s->lport = 0;
+		if (s->f.ported) {
+			s->lport = s->f.dport;
+			s->rport = is_icmp(s->f.rproto) ? 0 : s->f.sport;
 		}
-		nat_key_of(&s->nxk, f->src.addr, f->dst.addr, rport, lport, f->rproto, fam, NAT_IN);
-		v = bpf_map_lookup_elem(&nat, &s->nxk);
+		// The flags and the time first: nothing is called while the entry's
+		// pointer is held.
+		s->tcpfl = 0;
+		s->found = 0;
+		if (s->f.rproto == IPPROTO_TCP && bpf_skb_load_bytes(skb, s->f.l4 + 13, sp(tcpfl), 1) < 0)
+			s->found = 1;
+		s->now = bpf_ktime_get_coarse_ns(); // NAT idle times: seconds; the same clock, coarse
+		nat_key_of(&s->nxk, s->f.src.addr, s->f.dst.addr, s->rport, s->lport, s->f.rproto, s->f.dst.family, NAT_IN);
+		v = bpf_map_lookup_elem(&nat, sp(nxk));
 		if (!v) {
-			count(R_NAT_MISS, fam);
-			return TCX_DROP;
+			count(R_NAT_MISS, s->f.dst.family);
+			return V(TCX_DROP);
 		}
-		if (f->rproto == IPPROTO_TCP && bpf_skb_load_bytes(skb, f->l4 + 13, &s->tcpfl, 1) < 0)
-			return TCX_DROP;
-		if (f->rproto != IPPROTO_TCP)
-			s->tcpfl = 0;
+		if (s->found)
+			return V(TCX_DROP); // TCP too short for its flags
 		__builtin_memcpy(s->n, v->addr, 16);
-		port = v->port;
+		s->xport = v->port; // here the pod's own port
 		s->slot = v->slot;
-		v->ts = bpf_ktime_get_ns();
-		v->state = nat_state(v->state, f->rproto, s->tcpfl, 1);
-		if (f->frag == 1) {
-			__builtin_memset(&s->fk, 0, sizeof(s->fk));
-			__builtin_memcpy(s->fk.src, f->src.addr, 16);
-			__builtin_memcpy(s->fk.dst, f->dst.addr, 16);
-			s->fk.id = f->frag_id;
-			s->fk.family = fam;
-			s->fk.proto = f->fproto;
-			__builtin_memset(&s->nf, 0, sizeof(s->nf));
-			__builtin_memcpy(s->nf.addr, s->n, 16);
-			s->nf.slot = s->slot;
-			bpf_map_update_elem(&nat_frags, &s->fk, &s->nf, BPF_ANY);
+		v->ts = s->now;
+		v->state = nat_state(v->state, s->f.rproto, s->tcpfl, 1);
+		if (s->f.frag == 1)
+			record_frag(s);
+		if (nat_rewrite(skb, s, 1, s->xport) < 0) {
+			count(R_MALFORMED, s->f.dst.family);
+			return V(TCX_DROP);
 		}
-		if (nat_rewrite(skb, s, l3, 1, port) < 0) {
-			count(R_MALFORMED, fam);
-			return TCX_DROP;
-		}
-		if (f->rproto == IPPROTO_TCP && (s->tcpfl & TCP_SYN)) {
-			struct pod_slot *sl;
-
+		if (s->f.rproto == IPPROTO_TCP && (s->tcpfl & TCP_SYN)) {
 			s->kslot = s->slot;
-			sl = bpf_map_lookup_elem(&pod_slots, &s->kslot);
-
+			sl = bpf_map_lookup_elem(&pod_slots, sp(kslot));
 			if (sl && sl->mss) {
 				s->mss = sl->mss;
 				clamp_mss(skb);
 			}
 		}
-		count(R_NAT_REPLY, fam);
-		traffic(&f->dst, T_RETURN_POD, skb->len);
+		count(R_NAT_REPLY, s->f.dst.family);
+		traffic(sp(f.dst), T_RETURN_POD, skb);
 	}
 	// s->n is the pod's address.
 	__builtin_memset(&s->ak, 0, sizeof(s->ak));
 	__builtin_memcpy(s->ak.addr, s->n, 16);
-	s->ak.family = fam;
+	s->ak.family = s->f.dst.family;
 	ifx = bpf_map_lookup_elem(&pod_src, &s->ak);
 	if (!ifx) {
-		count(R_POD_GONE, fam);
-		return TCX_DROP;
+		count(R_POD_GONE, s->f.dst.family);
+		return V(TCX_DROP);
 	}
 	s->ifindex = *ifx;
 #pragma unroll
@@ -845,8 +931,8 @@ static __noinline int pod_reply(struct __sk_buff *skb, __u32 l3)
 		if (!skb->vlan_present && skb->protocol != ETH_P_8021Q_BE && skb->protocol != ETH_P_8021AD_BE)
 			break;
 		if (bpf_skb_vlan_pop(skb) < 0) {
-			count(R_MALFORMED, fam);
-			return TCX_DROP;
+			count(R_MALFORMED, s->f.dst.family);
+			return V(TCX_DROP);
 		}
 	}
 	return bpf_redirect_peer(s->ifindex, 0);
@@ -858,32 +944,32 @@ static __noinline int pod_reply(struct __sk_buff *skb, __u32 l3)
 // drop of a pod's UDP to a node's tunnel port (D20, resolution 15) is here,
 // and a selected pod's SYN leaving the cluster is counted, against what
 // pl_pod_out sees: rising alone, the CNI's datapath keeps it from the stage.
-static __noinline int tag_stage(struct __sk_buff *skb, struct egress_config *c, struct scratch *s, __u8 pod_set)
+static __noinline int tag_stage(struct __sk_buff *skb, struct scratch *s)
 {
-	struct flow *f = &s->f;
-	struct underlay_key *uk = &s->uk;
+	struct egress_config *c;
 
-	if (parse_l4(skb, s) < 0 || f->frag == 2)
-		return TCX_NEXT;
-	if (f->rproto == IPPROTO_UDP) {
-		if (bpf_htons(f->dport) != c->tun_port)
-			return TCX_NEXT;
-		__builtin_memset(uk, 0, sizeof(*uk));
-		__builtin_memcpy(uk->addr, f->dst.addr, 16);
-		uk->v6 = f->dst.family == AF_INET6_;
-		if (bpf_map_lookup_elem(&node_by_underlay, uk)) {
-			count(R_TUNNEL_PORT, f->dst.family);
-			return TCX_DROP;
+	if (parse_l4(skb, s) < 0 || s->f.frag == 2)
+		return V(TCX_NEXT);
+	if (s->f.rproto == IPPROTO_UDP) {
+		c = config();
+		if (!c || bpf_htons(s->f.dport) != c->tun_port)
+			return V(TCX_NEXT);
+		__builtin_memset(&s->uk, 0, sizeof(s->uk));
+		__builtin_memcpy(s->uk.addr, s->f.dst.addr, 16);
+		s->uk.v6 = s->f.dst.family == AF_INET6_;
+		if (bpf_map_lookup_elem(&node_by_underlay, &s->uk)) {
+			count(R_TUNNEL_PORT, s->f.dst.family);
+			return V(TCX_DROP);
 		}
-		return TCX_NEXT;
+		return V(TCX_NEXT);
 	}
-	if (f->rproto != IPPROTO_TCP || !pod_set)
-		return TCX_NEXT;
-	if (bpf_skb_load_bytes(skb, f->l4 + 13, &s->tcpfl, 1) < 0)
-		return TCX_NEXT;
+	if (s->f.rproto != IPPROTO_TCP || !s->pd.pod_set)
+		return V(TCX_NEXT);
+	if (bpf_skb_load_bytes(skb, s->f.l4 + 13, sp(tcpfl), 1) < 0)
+		return V(TCX_NEXT);
 	if ((s->tcpfl & (TCP_SYN | TCP_ACK)) == TCP_SYN && !to_cluster(s))
-		count(R_POD_SYN, f->dst.family);
-	return TCX_NEXT;
+		count(R_POD_SYN, s->f.dst.family);
+	return V(TCX_NEXT);
 }
 
 // ---- pl_pod_inbound -------------------------------------------------------------------
@@ -898,6 +984,11 @@ struct inbound_scratch {
 	__u64 now;
 	__u32 ifindex;
 	__u32 src[4];
+	__u32 ck;     // egress_reasons' key (count)
+	__u32 l4off;  // the L4 header's offset
+	__u16 sport, dport;
+	__u8 proto;
+	__u8 ipad[3];
 };
 
 struct {
@@ -915,62 +1006,62 @@ struct {
 SEC("cgroup_skb/ingress")
 int pl_pod_inbound(struct __sk_buff *skb)
 {
-	__u32 z = 0, *ifx, l4;
-	struct inbound_scratch *s = bpf_map_lookup_elem(&inbound_scr, &z);
+	struct inbound_scratch *s = bpf_map_lookup_elem(&inbound_scr, &zero_key);
 	struct pod_dev *pd;
+	__u32 *ifx;
 	__u64 *seen;
-	__u16 sport = 0, dport = 0;
-	__u8 proto;
 
 	if (!s)
 		return 1;
 	__builtin_memset(&s->dst, 0, sizeof(s->dst));
 	__builtin_memset(s->src, 0, sizeof(s->src));
 	if (skb->protocol == ETH_P_IP_BE) {
-		if (bpf_skb_load_bytes(skb, 0, s->hdr, 20) < 0)
+		if (bpf_skb_load_bytes(skb, 0, sp(hdr), 20) < 0)
 			return 1;
-		proto = s->hdr[9];
-		if (proto == IPPROTO_TCP || proto == IPPROTO_ICMP)
+		s->proto = s->hdr[9];
+		if (s->proto == IPPROTO_TCP || s->proto == IPPROTO_ICMP)
 			return 1;
 		s->dst.family = AF_INET_;
 		__builtin_memcpy(&s->dst.addr[0], s->hdr + 16, 4);
 		__builtin_memcpy(&s->src[0], s->hdr + 12, 4);
-		l4 = (__u32)(s->hdr[0] & 0xf) * 4;
+		s->l4off = (__u32)(s->hdr[0] & 0xf) * 4;
 	} else if (skb->protocol == ETH_P_IPV6_BE) {
-		if (bpf_skb_load_bytes(skb, 0, s->hdr, 40) < 0)
+		if (bpf_skb_load_bytes(skb, 0, sp(hdr), 40) < 0)
 			return 1;
-		proto = s->hdr[6];
-		if (proto == IPPROTO_TCP || proto == IPPROTO_ICMPV6_ || ipv6_ext(proto))
+		s->proto = s->hdr[6];
+		if (s->proto == IPPROTO_TCP || s->proto == IPPROTO_ICMPV6_ || ipv6_ext(s->proto))
 			return 1;
 		s->dst.family = AF_INET6_;
 		__builtin_memcpy(s->dst.addr, s->hdr + 24, 16);
 		__builtin_memcpy(s->src, s->hdr + 8, 16);
-		l4 = 40;
+		s->l4off = 40;
 	} else {
 		return 1;
 	}
-	ifx = bpf_map_lookup_elem(&pod_src, &s->dst);
+	ifx = bpf_map_lookup_elem(&pod_src, sp(dst));
 	if (!ifx)
 		return 1;
 	s->ifindex = *ifx;
-	pd = bpf_map_lookup_elem(&pod_devs, &s->ifindex);
+	pd = bpf_map_lookup_elem(&pod_devs, sp(ifindex));
 	if (!pd || !pd->pod_set)
 		return 1;
 	// Ports where the protocol has them in the first four bytes.
-	if (proto == IPPROTO_UDP || proto == IPPROTO_SCTP) {
-		if (bpf_skb_load_bytes(skb, l4, s->l4, 4) < 0)
+	s->sport = 0;
+	s->dport = 0;
+	if (s->proto == IPPROTO_UDP || s->proto == IPPROTO_SCTP) {
+		if (bpf_skb_load_bytes(skb, s->l4off, s->l4, 4) < 0)
 			return 1;
-		sport = (__u16)s->l4[0] << 8 | s->l4[1];
-		dport = (__u16)s->l4[2] << 8 | s->l4[3];
+		s->sport = (__u16)s->l4[0] << 8 | s->l4[1];
+		s->dport = (__u16)s->l4[2] << 8 | s->l4[3];
 	}
-	nat_key_of(&s->k, s->src, s->dst.addr, sport, dport, proto, s->dst.family, NAT_OUT);
-	s->now = bpf_ktime_get_ns();
-	seen = bpf_map_lookup_elem(&pod_inbound, &s->k);
+	nat_key_of(&s->k, s->src, s->dst.addr, s->sport, s->dport, s->proto, s->dst.family, NAT_OUT);
+	s->now = bpf_ktime_get_coarse_ns(); // NAT idle times: seconds; the same clock, coarse
+	seen = bpf_map_lookup_elem(&pod_inbound, sp(k));
 	if (seen) {
 		*seen = s->now;
 		return 1;
 	}
-	bpf_map_update_elem(&pod_inbound, &s->k, &s->now, BPF_ANY);
+	bpf_map_update_elem(&pod_inbound, sp(k), sp(now), BPF_ANY);
 	count(R_INBOUND_RECORDED, s->dst.family);
 	return 1;
 }

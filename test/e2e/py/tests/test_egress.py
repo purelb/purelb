@@ -63,6 +63,17 @@ What Phase 6 shows, with the CNI plugin (D34, D35, design 8.1):
 * a node rebooted with a pod that talks from its first moment: the router
   never sees its traffic from the node's address.
 
+What Phase 9 shows, with every usage mode:
+
+* each pool type with each shape (egress only, a Service's separate
+  address, PerPod, a Service's shared address), and every family with each
+  of those: the router sees the address, in the node's slice where it has
+  one; the address is held as its pool type says, counted and logged. An
+  external pool announced remotely is on every node's kube-lb0 as a host
+  route, a Service's address too, and the router has the route;
+* an address an external IPAM gives out twice is reported on both policies,
+  and clears once only one has it.
+
 WHAT THIS DOES TO THE CLUSTER (Phase 6 also: moves an agent's socket
 aside for a while, runs the uninstall hook's Job with its own
 ServiceAccount, and reboots a worker node): egress on every node through the `default`
@@ -79,29 +90,35 @@ move the pod between nodes.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import random
 import re
+import shlex
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import pytest
 from kubernetes import client
 from kubernetes.client.rest import ApiException
 from kubernetes.stream import stream
 
-from purelb_e2e import backend, egress, guard, nodes, topology
+from purelb_e2e import backend, egress, guard, metrics, nodes, power, topology
 from purelb_e2e.cluster import Cluster, utcnow
 from purelb_e2e.nodes import Router, ssh
 from purelb_e2e.wait import wait_until
+from test_ipam_external import IMAGE, PROVIDER, SOCKET, SOCKET_DIR, SOCKET_VOLUME, pool_cidrs, sidecar  # noqa: F401 (fixtures)
 
-pytestmark = pytest.mark.requires("router", "multi-node", "ipv6")
+pytestmark = pytest.mark.requires("router", "multi-node", "ipv6", "egress", "kernel>=6.6")
 
 NS = "egress-e2e"
 LOCAL_SG = "egress-e2e"
 ROUTED_SG = "egress-e2e-routed"
+CRASH_SG = "egress-e2e-crash"  # a local pool on a subnet of workers (the crash cases)
 ROUTED_V4 = ("10.252.0.10-10.252.0.12", "10.252.0.0/24")
 ROUTED_V6 = ("fd00:10:252::10-fd00:10:252::12", "fd00:10:252::/64")
 GROUP, VERSION = "purelb.io", "v2"
@@ -192,9 +209,11 @@ def egress_pins(host: str) -> List[str]:
     return [p for p in out if not p.startswith("addrguard")]
 
 
-def apply_agent(cluster: Cluster, on: bool, mark_field: str = "", flow_log: bool = False) -> None:
+def apply_agent(cluster: Cluster, on: bool, mark_field: str = "", flow_log: bool = False,
+                snapshot_max_age: str = "") -> None:
     """The `default` LBNodeAgent with egress on or off, GARP/NA configured
-    and the session's address guard; markField and flowLog as given."""
+    and the session's address guard; markField, flowLog and snapshotMaxAge
+    as given."""
     local = guard.local_spec({"localInterface": "default", "dummyInterface": "kube-lb0",
                               "garpConfig": {"enabled": True}})
     eg: dict = {"enabled": on}
@@ -202,6 +221,8 @@ def apply_agent(cluster: Cluster, on: bool, mark_field: str = "", flow_log: bool
         eg["markField"] = mark_field
     if flow_log:
         eg["flowLog"] = True
+    if snapshot_max_age:
+        eg["snapshotMaxAge"] = snapshot_max_age
     cluster.apply_cr({
         "apiVersion": "purelb.io/v2", "kind": "LBNodeAgent",
         "metadata": {"name": "default", "namespace": cluster.purelb_namespace},
@@ -277,14 +298,15 @@ def pod_exec(cluster: Cluster, pod: str, command: str, timeout: int = 60) -> str
                   stderr=True, stdin=False, stdout=True, tty=False, _request_timeout=timeout)
 
 
-def in_background(fn: Callable[[], str]) -> Callable[[], str]:
-    """Run fn on a thread; the returned call waits for its result."""
+def in_background(fn: Callable[[], str], wait: float = 300) -> Callable[[], str]:
+    """Run fn on a thread; the returned call waits up to `wait` seconds for
+    its result ("" if there is none by then)."""
     out: List[str] = []
     t = threading.Thread(target=lambda: out.append(fn()), daemon=True)
     t.start()
 
     def result() -> str:
-        t.join(timeout=300)
+        t.join(timeout=wait)
         return out[0] if out else ""
     return result
 
@@ -293,6 +315,12 @@ def in_background(fn: Callable[[], str]) -> Callable[[], str]:
 CONNECT = ("python3 -c \"import socket,sys; a=sys.argv[1]; "
            "s=socket.socket(socket.AF_INET6 if ':' in a else socket.AF_INET); s.settimeout(3); "
            "s.connect((a, 22)); s.recv(8); s.close()\" {}")
+# The same from source port {1}, so an untranslated SYN can be told apart.
+CONNECT_PORT = ("python3 -c \"import socket,sys; a=sys.argv[1]; "
+                "s=socket.socket(socket.AF_INET6 if ':' in a else socket.AF_INET); s.settimeout(3); "
+                "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('', int(sys.argv[2]))); "
+                "s.connect((a, 22)); s.recv(8); s.close()\" {0} {1}")
+USAGE_PORT = 47100  # the usage-mode case's first source port
 
 
 def ping_lost(output: str) -> int:
@@ -396,6 +424,18 @@ def has_plugin_binary(host: str) -> bool:
     return ssh(host, f"sudo test -x {CNI_BIN}/{PLUGIN} && echo yes || true", check=False).strip() == "yes"
 
 
+def cni_log(cluster: Cluster, node: str, since) -> str:  # noqa: ANN001
+    """The node's purelb-cni log since `since`."""
+    pod = cluster.pod_on_node(cluster.purelb_namespace, "component=purelb-cni", node)
+    return cluster.pod_logs(cluster.purelb_namespace, pod.metadata.name, since, "install") if pod else ""
+
+
+def cni_restarts(cluster: Cluster, node_ips: Dict[str, str]) -> Dict[str, int]:
+    """purelb-cni's container restarts per node."""
+    return {node: cluster.pod_on_node(cluster.purelb_namespace, "component=purelb-cni", node)
+            .status.container_statuses[0].restart_count for node in node_ips}
+
+
 def node_json(host: str, path: str) -> Optional[dict]:
     """A JSON file on the node, None when it isn't there."""
     out = ssh(host, f"sudo cat {path} 2>/dev/null || true", check=False).strip()
@@ -413,13 +453,15 @@ def unrecorded_events(cluster: Cluster, namespace: str, pod: str) -> List[client
         namespace, field_selector=f"involvedObject.name={pod},reason={UNRECORDED}").items
 
 
-def talker(cluster: Cluster, name: str, namespace: str, node: str, dst: str, labels: Dict[str, str]) -> None:
-    """A pod on `node` connecting to dst from its first moment (TALK)."""
+def talker(cluster: Cluster, name: str, namespace: str, node: str, dst: str, labels: Dict[str, str],
+           tolerate: str = "") -> None:
+    """A pod on `node` connecting to dst from its first moment (TALK),
+    tolerating the control plane's taint and `tolerate`'s, if given."""
+    keys = ["node-role.kubernetes.io/control-plane"] + ([tolerate] if tolerate else [])
     cluster.core.create_namespaced_pod(namespace, {
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "labels": labels},
         "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": node},
-                 "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
-                                  "effect": "NoSchedule"}],
+                 "tolerations": [{"key": k, "operator": "Exists", "effect": "NoSchedule"} for k in keys],
                  "containers": [{"name": "c", "image": backend.IMAGE, "command": ["python3", "-c", TALK, dst]}]}})
 
 
@@ -442,6 +484,22 @@ def delete_pod_now(cluster: Cluster, namespace: str, name: str) -> None:
     wait_until(lambda: running(cluster, namespace, name) is None and not any(
         p.metadata.name == name for p in cluster.core.list_namespaced_pod(namespace).items),
         timeout=120, description=f"pod {namespace}/{name} gone")
+
+
+_GO_UNITS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "ns": 1e-9}
+
+
+def go_seconds(d: str) -> float:
+    """A Go time.Duration's String(), in seconds."""
+    parts = re.findall(r"([0-9.]+)(h|ms|m|s|µs|us|ns)", d)
+    assert parts, f"not a Go duration: {d!r}"
+    return sum(float(v) * _GO_UNITS[u] for v, u in parts)
+
+
+def utcparse(stamp: str) -> float:
+    """A Go time.Time's JSON (RFC 3339, nanoseconds) as a Unix time."""
+    import datetime as _dt
+    return _dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
 def my_address(host: str) -> str:
@@ -487,6 +545,228 @@ def run_uninstall_hook(cluster: Cluster, image: str, timeout: str = "3m") -> str
         cluster.core.delete_namespaced_service_account(name, ns)
 
 
+# Faults (Phase 9 step 4): a load of long-lived flows, from the pod to an
+# echo server on the router, measured on both ends of one clock (the pod's).
+ECHO_PORT = 18090  # the first load's; each takes the next, so one left
+# running by a failed case never answers another; each run starts at its own
+# offset, as a failed run's server outlives it (secs + 30) and holds its port.
+_ECHO_PORTS = iter(range(ECHO_PORT + random.randrange(0, 1000) * 10, ECHO_PORT + 11000))
+
+# On the router: echoes UDP datagrams and TCP bytes on port argv[1], on each
+# of its addresses argv[2:], until `timeout` stops it. Bound to each address,
+# so a reply leaves from the address the probe went to: the router has
+# several, and one bound to 0.0.0.0 would answer from the one its route
+# picks, which the pod's connected socket (and its NAT) don't take.
+ECHO = """
+import socket, sys, threading
+port, addrs = int(sys.argv[1]), sys.argv[2:]
+def sock(fam, addr, typ):
+    s = socket.socket(fam, typ)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((addr, port))
+    if typ == socket.SOCK_STREAM:
+        s.listen(128)
+    return s
+def udp(s):
+    while True:
+        d, a = s.recvfrom(64)
+        s.sendto(d, a)
+def conn(c):
+    with c:
+        while True:
+            d = c.recv(64)
+            if not d:
+                return
+            c.sendall(d)
+def tcp(s):
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=conn, args=(c,), daemon=True).start()
+fams = [(socket.AF_INET6 if ":" in a else socket.AF_INET, a) for a in addrs]
+socks = [(f, sock(*fa, typ)) for f, typ in ((udp, socket.SOCK_DGRAM), (tcp, socket.SOCK_STREAM)) for fa in fams]
+print("serving", flush=True)
+ts = [threading.Thread(target=f, args=(s,), daemon=True) for f, s in socks]
+[t.start() for t in ts]
+[t.join() for t in ts]
+"""
+
+# In the pod: for each destination, `n` UDP flows (each its own source
+# port, so the router's ECMP spreads their replies over the advertisers)
+# sending a sequence number every 0.2 s, and 4 TCP connections sending a
+# byte every 0.5 s, for `secs`. Prints one JSON line: per destination, the
+# sequence numbers each UDP flow got back, and per TCP connection its error,
+# longest silence and last echo (seconds from the start).
+LOAD = """
+import json, socket, sys, threading, time
+secs, port, n = float(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+dsts = sys.argv[4:]
+t0 = time.time()
+end = t0 + secs
+out = {"start": t0, "udp": {}, "tcp": {}}
+def fam(a):
+    return socket.AF_INET6 if ":" in a else socket.AF_INET
+def udp(d, got):
+    s = socket.socket(fam(d), socket.SOCK_DGRAM)
+    s.connect((d, port))
+    s.settimeout(0.5)
+    def rx():
+        while time.time() < end + 2:
+            try:
+                got.add(int(s.recv(64)))
+            except (OSError, ValueError):
+                pass
+    threading.Thread(target=rx, daemon=True).start()
+    seq = 0
+    while t0 + seq * 0.2 < end:
+        time.sleep(max(0.0, t0 + seq * 0.2 - time.time()))
+        try:
+            s.send(str(seq).encode())
+        except OSError:
+            pass
+        seq += 1
+    time.sleep(2)
+def tcp(d, r):
+    last, gap = time.time(), 0.0
+    try:
+        s = socket.create_connection((d, port), timeout=5)
+        s.settimeout(None)
+        def tx():
+            while time.time() < end:
+                try:
+                    s.sendall(b"x")
+                except OSError:
+                    return
+                time.sleep(0.5)
+        threading.Thread(target=tx, daemon=True).start()
+        s.settimeout(1)
+        while time.time() < end:
+            try:
+                d_ = s.recv(64)
+            except socket.timeout:
+                continue
+            if not d_:
+                raise OSError("closed by the peer")
+            now = time.time()
+            gap, last = max(gap, now - last), now
+        s.close()
+    except OSError as e:
+        r["err"] = repr(e)
+    r["gap"], r["last"] = round(gap, 2), round(last - t0, 2)
+threads = []
+for d in dsts:
+    out["udp"][d] = [set() for _ in range(n)]
+    out["tcp"][d] = [{"err": None} for _ in range(4)]
+    threads += [threading.Thread(target=udp, args=(d, g)) for g in out["udp"][d]]
+    threads += [threading.Thread(target=tcp, args=(d, r)) for r in out["tcp"][d]]
+[t.start() for t in threads]
+[t.join() for t in threads]
+out["sent"] = int(secs / 0.2)
+out["udp"] = {d: [sorted(g) for g in v] for d, v in out["udp"].items()}
+print("LOAD " + json.dumps(out))
+"""
+
+
+@dataclass
+class Load:
+    start: float
+    sent: int
+    udp: Dict[str, List[List[int]]]
+    tcp: Dict[str, List[dict]]
+
+    def runs(self, dst: str) -> List[List[float]]:
+        """Per UDP flow to dst, its runs of lost probes in seconds."""
+        out = []
+        for got in self.udp[dst]:
+            have, runs, run = set(got), [], 0
+            for i in range(self.sent + 1):
+                if i < self.sent and i not in have:
+                    run += 1
+                elif run:
+                    runs.append(round(run * 0.2, 1))
+                    run = 0
+            out.append(runs)
+        return out
+
+    def gaps(self, dst: str) -> List[float]:
+        """Per UDP flow to dst, its longest run of lost probes in seconds."""
+        return [max(r, default=0.0) for r in self.runs(dst)]
+
+    def assert_tcp_survived(self, dst: str, secs: float) -> None:
+        for i, r in enumerate(self.tcp[dst]):
+            assert r["err"] is None, f"{dst}: TCP connection {i} broke: {r}"
+            assert r["last"] >= secs - 3, f"{dst}: TCP connection {i} stopped echoing at {r['last']} s of {secs}: {r}"
+
+
+def talk_filter(router: Router, dst: str) -> str:
+    """A capture filter for the TALK pods' SYNs to dst, leaving out the
+    harness's own ssh to the router (dst is the router's address)."""
+    return f"tcp dst port 22 and dst host {dst} and not src host {my_address(router.host)}"
+
+
+def run_load(cluster: Cluster, router: Router, pod: str, dsts: List[str], secs: int, n: int = 8):
+    """Start the echo server and the pod's load; the returned call waits for
+    the load and returns it (a Load)."""
+    port = next(_ECHO_PORTS)
+    server = in_background(lambda: ssh(
+        router.host, f"timeout {secs + 30} python3 - {port} {' '.join(dsts)} 2>&1 <<'PY'\n{ECHO}\nPY",
+        timeout=secs + 60, check=False), wait=secs + 90)
+    time.sleep(3)
+    cmd = f"python3 -c {shlex.quote(LOAD)} {secs} {port} {n} {' '.join(dsts)}"
+    load = in_background(lambda: pod_exec(cluster, pod, cmd, timeout=secs + 60), wait=secs + 90)
+
+    def result() -> Load:
+        out = load()
+        served = server()
+        assert served.startswith("serving") and "Traceback" not in served, f"the router's echo server: {served[-1000:]}"
+        line = next((ln for ln in out.splitlines() if ln.startswith("LOAD ")), None)
+        assert line, f"the load printed no result: {out[-2000:]}"
+        o = json.loads(line[5:])
+        return Load(start=o["start"], sent=o["sent"], udp=o["udp"], tcp=o["tcp"])
+    result.port = port  # the echo port, for a capture of the load's packets
+    return result
+
+
+def leak_filter(port: int, addrs: List[str]) -> str:
+    """A capture filter for packets to `port` that left from none of
+    `addrs` (the pod's egress addresses): untranslated, or rewritten to
+    the node's address by the CNI's masquerade."""
+    src = " or ".join(f"src host {a}" for a in addrs)
+    return f"(tcp or udp) and dst port {port} and not ({src})"
+
+
+# A datagram every 5 ms to each of argv[3:] at port argv[2], for argv[1]
+# seconds: dense enough that a window of a few tens of milliseconds in
+# which the pod's packets leave untranslated always holds some.
+FLOOD = ("import socket,sys,time\nend=time.time()+float(sys.argv[1])\nport=int(sys.argv[2])\n"
+         "ss=[(socket.socket(socket.AF_INET6 if ':' in d else socket.AF_INET, socket.SOCK_DGRAM),d) for d in sys.argv[3:]]\n"
+         "i=0\nwhile time.time()<end:\n for s,d in ss:\n  try: s.sendto(b'x',(d,port))\n  except OSError: pass\n"
+         " i+=1\n time.sleep(0.005)\nprint('sent',i)")
+
+
+def control_plane(cluster: Cluster) -> Set[str]:
+    """The nodes that run the control plane (disruptive cases leave them alone)."""
+    return {nd.metadata.name for nd in cluster.nodes()
+            if "node-role.kubernetes.io/control-plane" in (nd.metadata.labels or {})}
+
+
+def worker_subnet(topo: topology.Topology, cluster: Cluster) -> Optional[topology.Subnet]:
+    """A subnet with IPv6 and at least two nodes that don't run the control
+    plane: a holder there can be crashed and another can take over."""
+    cp = control_plane(cluster)
+    return next((s for s in topo.subnets if s.v6 and len([n for n in s.nodes if n not in cp]) >= 2), None)
+
+
+def bgp_configs(cluster: Cluster) -> List[dict]:
+    return cluster.custom.list_namespaced_custom_object("bgp.purelb.io", "v1", cluster.purelb_namespace,
+                                                        "configs")["items"]
+
+
+def router_bfd_up(router: Router) -> Dict[str, bool]:
+    """The router's BFD peers: address -> up."""
+    peers = router.vtysh_json("show bfd peers")
+    return {p["peer"]: p.get("status") == "up" for p in (peers if isinstance(peers, list) else [])}
+
+
 # ---------------------------------------------------------------- fixture
 
 
@@ -522,6 +802,17 @@ def env(request: pytest.FixtureRequest, cluster: Cluster, topo: topology.Topolog
     cluster.apply_cr(sg_body(ROUTED_SG, {"remote": {
         "v4pool": {"name": "routed4", "pool": ROUTED_V4[0], "subnet": ROUTED_V4[1], "aggregation": "/32"},
         "v6pool": {"name": "routed6", "pool": ROUTED_V6[0], "subnet": ROUTED_V6[1], "aggregation": "default"}}}))
+
+    def terminating() -> bool:
+        """An earlier run's namespace, still being deleted: nothing can be
+        created in it until it is gone."""
+        try:
+            return cluster.core.read_namespace(NS).metadata.deletion_timestamp is not None
+        except ApiException as exc:
+            if exc.status == 404:
+                return False
+            raise
+    wait_until(lambda: not terminating(), timeout=300, interval=2, description=f"namespace {NS} from an earlier run gone")
     try:
         cluster.core.create_namespace(client.V1Namespace(metadata=client.V1ObjectMeta(name=NS)))
     except ApiException as exc:
@@ -557,7 +848,9 @@ def env(request: pytest.FixtureRequest, cluster: Cluster, topo: topology.Topolog
                    description=f"every node advertising {a}")
     yield e
 
-    for name in ("local", "routed"):
+    # Every Egress in the namespace: the fault cases add their own.
+    for name in [o["metadata"]["name"] for o in cluster.custom.list_namespaced_custom_object(
+            GROUP, VERSION, NS, "egresses")["items"]]:
         try:
             cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", name)
         except ApiException as exc:
@@ -570,6 +863,8 @@ def env(request: pytest.FixtureRequest, cluster: Cluster, topo: topology.Topolog
     cluster.core.delete_namespace(NS)
     cluster.delete_cr("servicegroup", LOCAL_SG)
     cluster.delete_cr("servicegroup", ROUTED_SG)
+    if any(g["metadata"]["name"] == CRASH_SG for g in cluster.list_crs("servicegroup")):
+        cluster.delete_cr("servicegroup", CRASH_SG)
     # The default agent as the session has it.
     local_spec = guard.local_spec({"localInterface": "default", "dummyInterface": "kube-lb0"})
     spec = {"local": local_spec, **({"egress": {"enabled": True}} if egress.enabled() else {})}
@@ -860,7 +1155,11 @@ def test_pod_traffic_leaves_from_its_slice(cluster: Cluster, router: Router, env
                                                                      role="pod_node") >= 1,
                        timeout=60, description=f"{addr}'s packets counted on {node}")
             target = f"[{dst}]:22/tcp" if ":" in dst else f"{dst}:22/tcp"
-            trace = guard.plugin_json(kube_context, "egress", "trace", f"{NS}/{pod.metadata.name}", "--dst", target, "--live")
+            # The holders are the address's observed announcers, which its
+            # status gains a moment after they report.
+            trace = wait_until(lambda target=target: (lambda t: t if t.get("holders") else None)(guard.plugin_json(
+                kube_context, "egress", "trace", f"{NS}/{pod.metadata.name}", "--dst", target, "--live")),
+                timeout=60, interval=2, description=f"a trace of {target} naming {addr}'s holders")
             assert trace["address"] == addr and trace["winner"].endswith(f"{NS}/{pol}"), trace
             assert trace["route"] == ("direct" if node in trace["holders"] else "tunnel"), trace
             assert trace["live"][0]["traffic"]["outPod"]["packets"] >= 1, trace
@@ -917,6 +1216,226 @@ def test_a_new_pods_first_packets_leave_as_egress(cluster: Cluster, node_ips: Di
     # The pod can leave the API before kubelet tears its sandbox down.
     wait_until(lambda: not records_of(node_ips[n], name), timeout=60,
                description=f"{n}: {name}'s record removed at its DEL")
+
+
+# The CNI ADD case: pods started one after another, then together.
+SERIAL_ADDS, BURST_ADDS = 20, 50
+# An ADD that overlaps no other: answered by the pod pass that tags its
+# pod's device (mean 27-32 ms on a test cluster). A bucket of the agent's
+# histogram (user 2026-11-23: back to 100 ms from the 250 ms set while every
+# ADD waited for a full apply).
+SERIAL_LE = "0.1"
+# A burst's bound per pod: each new pod device costs a tcx attach, which
+# the kernel runs one at a time (about 20 ms each, measured on 6.12).
+BURST_PER_POD = 0.04
+# The fast path's goal (fast-path design rev 3, goal 1; user 2026-11-23):
+# a burst's ADDs answered at the 90th percentile within 1 s and every one
+# within 2.5 s, by the agent's histogram's buckets; and so for the selected
+# half of a burst of selected and unselected pods together.
+BURST_P90_LE, BURST_ALL_LE = "1", "2.5"
+MIXED_ADDS = 25
+
+
+def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[str, str], env: Env,
+                                             agent_metrics) -> None:
+    """The CNI ADD budget (Verification 4, as set by the user 2026-11-16 and
+    2026-11-17): selected pods starting on a node that already has an
+    Active slice of their policies' addresses wait for nothing they don't
+    have, so an ADD that overlaps no other is answered within 100 ms (99%:
+    every one of 20 pods started one after another), by the agent's
+    cni_add_duration_seconds histogram; an ADD that arrives while a full
+    apply runs (the 30 s reconcile's) waits for it, and is reported
+    (cni_add_waited_full_total) and held only to the burst's bucket. Pods started together each need
+    their device's tcx attach, which the kernel runs one at a time, so a
+    burst of 50 is bounded per pod instead: 100 ms + 40 ms per pod started
+    with it gives the histogram's next bucket up (2.5 s), reported; every
+    ADD must be within the bucket above it (5 s): the burst converges, so
+    the test waits for it (user 2026-11-21: one run had 4 of 50 over
+    2.5 s, the longest 3.7 s, at the same mean as a passing run). None of the
+    burst passes unclassified because its ADD beat the agent's pod watch.
+
+    The fast path (fast-path design rev 3, user 2026-11-23): a burst's pods
+    are tagged by pod passes, not full applies, so its ADDs are answered at
+    the 90th percentile within 1 s and every one within 2.5 s, the selected
+    half of a mixed burst too; a full apply after a pod pass repairs nothing
+    of its pods. The 30 s reconcile waits while pods are bound to the node
+    without an address (user 2026-11-24), so no mixed ADD waits behind a
+    full apply. Reported: the pods each kind of run tagged, the full applies
+    (the reconcile's apart), the ADDs that waited behind a full apply, the
+    pod pass's fallbacks and the agent's CPU over the burst."""
+    n = client_pod(cluster).spec.node_name
+    wait_until(lambda: all(node_slice(cluster, n, a) for a in (env.v4, env.r4, env.r6)), timeout=120,
+               description=f"{n}'s Active slices")
+    hist = "purelb_egress_cni_add_duration_seconds"
+    buckets = ("0.1", "0.25", "0.5", "1", "2.5", "5", "10")
+    burst_le = next(b for b in buckets if float(b) >= float(SERIAL_LE) + BURST_PER_POD * BURST_ADDS)
+    burst_max = buckets[buckets.index(burst_le) + 1]  # the bucket above: none of the burst past it
+
+    def adds() -> Dict[str, float]:
+        m = agent_metrics(n)
+        out = {"count": m.counter(hist + "_count"), "sum": m.counter(hist + "_sum"),
+               "ready": m.counter("purelb_egress_cni_requests_total", op="ADD", result="ready"),
+               "pass": m.counter("purelb_egress_cni_requests_total", op="ADD", result="pass"),
+               "by_pod": m.counter("purelb_egress_pods_tagged_total", by="pod"),
+               "by_full": m.counter("purelb_egress_pods_tagged_total", by="full"),
+               "full": m.counter("purelb_egress_datapath_run_duration_seconds_count", kind="full"),
+               "reconcile": m.counter("purelb_egress_datapath_full_causes_total", cause="reconcile"),
+               "waited_full": m.counter("purelb_egress_cni_add_waited_full_total"),
+               "fallbacks": m.counter("purelb_egress_pod_pass_fallbacks_total"),
+               "repairs": m.counter("purelb_egress_pod_repairs_total", what="entry") +
+               m.counter("purelb_egress_pod_repairs_total", what="link"),
+               "overtaken": m.counter("purelb_egress_pod_repairs_total", what="overtaken"),
+               "cpu": m.counter("process_cpu_seconds_total")}
+        for le in {SERIAL_LE, burst_le, burst_max, BURST_P90_LE, BURST_ALL_LE}:
+            out[le] = m.counter(hist + "_bucket", le=le)
+        return out
+
+    def report(what: str, d: Dict[str, float]) -> None:
+        print(f"GATE cni_fast_path_{what} on {n}: tagged by pod passes {d['by_pod']:.0f}, by full applies {d['by_full']:.0f}; "
+              f"full applies {d['full'] - d['reconcile']:.0f} (+{d['reconcile']:.0f} reconcile); ADDs behind a full apply "
+              f"{d['waited_full']:.0f}; fallbacks {d['fallbacks']:.0f}; repairs {d['repairs']:.0f}, overtaken "
+              f"{d['overtaken']:.0f}; agent CPU {d['cpu']:.2f} s")
+
+    def pod(name: str, app: str = "egress-e2e") -> dict:
+        return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "labels": {"app": app}},
+                "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": n},
+                         "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
+                                          "effect": "NoSchedule"}],
+                         "containers": [{"name": "c", "image": backend.IMAGE, "command": ["sleep", "infinity"]}]}}
+
+    def delta(a: Dict[str, float], b: Dict[str, float]) -> Dict[str, float]:
+        return {k: b[k] - a[k] for k in a}
+
+    def gone(names: List[str]) -> None:
+        for name in names:
+            try:
+                cluster.core.delete_namespaced_pod(name, NS, grace_period_seconds=0)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+        wait_until(lambda: not [p for p in cluster.core.list_namespaced_pod(NS).items if p.metadata.name in names],
+                   timeout=180, interval=3, description="the ADD pods gone")
+
+    serial = [f"egress-e2e-add-s{i}" for i in range(SERIAL_ADDS)]
+    burst = [f"egress-e2e-add-b{i}" for i in range(BURST_ADDS)]
+    mixed = [f"egress-e2e-add-m{i}" for i in range(MIXED_ADDS)]
+    free = [f"egress-e2e-add-f{i}" for i in range(MIXED_ADDS)]  # selected by no policy
+    try:
+        before = adds()
+        for name in serial:
+            cluster.core.create_namespaced_pod(NS, pod(name))
+            wait_until(lambda: running(cluster, NS, name), timeout=120, interval=1, description=f"{name} running")
+        d = delta(before, adds())
+        # The budget is for ADDs that waited for no full apply (user
+        # 2026-11-23): one arriving while the reconcile's runs waits for it
+        # (the runner does one thing at a time), reported, not judged.
+        slow, behind = d["count"] - d[SERIAL_LE], d["waited_full"]
+        print(f"GATE cni_add_within_{SERIAL_LE}s_serial {d[SERIAL_LE] / max(d['count'], 1):.3f} of {d['count']:.0f} ADDs on {n} "
+              f"(budget 0.99 of those behind no full apply; {behind:.0f} behind one; "
+              f"mean {d['sum'] / max(d['count'], 1) * 1000:.0f} ms)")
+        assert d["ready"] >= SERIAL_ADDS, f"{n}: {d['ready']:.0f} ADDs answered ready, want {SERIAL_ADDS}"
+        assert d["count"] >= SERIAL_ADDS
+        assert slow <= behind + 0.01 * (d["count"] - behind), \
+            f"{n}: {slow:.0f} of {d['count']:.0f} ADDs over {SERIAL_LE} s, {behind:.0f} of them behind a full apply"
+        assert d[burst_le] == d["count"], f"{n}: {d['count'] - d[burst_le]:.0f} serial ADDs took over {burst_le} s"
+
+        before = adds()
+        for name in burst:
+            cluster.core.create_namespaced_pod(NS, pod(name))
+        wait_until(lambda: all(running(cluster, NS, x) for x in burst), timeout=300, interval=3,
+                   description=f"{BURST_ADDS} pods running on {n}")
+        d = delta(before, adds())
+        print(f"GATE cni_add_burst_{BURST_ADDS} {d[burst_le] / max(d['count'], 1):.3f} of {d['count']:.0f} ADDs on {n} "
+              f"within {burst_le} s, {d[SERIAL_LE]:.0f} within {SERIAL_LE} s (mean {d['sum'] / max(d['count'], 1) * 1000:.0f} ms)")
+        assert d["ready"] >= BURST_ADDS, f"{n}: {d['ready']:.0f} ADDs answered ready, want {BURST_ADDS}"
+        # A pod the agent's pod watch hadn't shown yet would pass
+        # unclassified; the agent waits for it (cniUnseenWait).
+        assert d["pass"] == 0, f"{n}: {d['pass']:.0f} burst ADDs passed unclassified"
+        assert d["count"] >= BURST_ADDS
+        assert d[burst_max] == d["count"], f"{n}: {d['count'] - d[burst_max]:.0f} burst ADDs took over {burst_max} s"
+        report("burst", d)
+        assert d["by_pod"] > 0, f"{n}: no pod pass tagged a pod of the burst"
+        assert d["repairs"] == 0, f"{n}: a full apply repaired {d['repairs']:.0f} pod devices a pod pass had tagged"
+        assert d[BURST_P90_LE] >= 0.9 * d["count"], \
+            f"{n}: {d[BURST_P90_LE]:.0f} of {d['count']:.0f} burst ADDs within {BURST_P90_LE} s, want 90%"
+        assert d[BURST_ALL_LE] == d["count"], \
+            f"{n}: {d['count'] - d[BURST_ALL_LE]:.0f} burst ADDs took over {BURST_ALL_LE} s"
+
+        # Selected and unselected pods together: the selected ones' ADDs as
+        # fast. The histogram doesn't tell them apart, but an unselected
+        # pod's ADD needs no device read (answered in milliseconds, measured):
+        # those within 1 s less the unselected pods are the selected ones'.
+        gone(serial + burst)
+        before = adds()
+        for a, b in zip(mixed, free):
+            cluster.core.create_namespaced_pod(NS, pod(a))
+            cluster.core.create_namespaced_pod(NS, pod(b, app="egress-e2e-free"))
+        wait_until(lambda: all(running(cluster, NS, x) for x in mixed + free), timeout=300, interval=3,
+                   description=f"{len(mixed + free)} pods running on {n}")
+        d = delta(before, adds())
+        selected_fast = d[BURST_P90_LE] - len(free)
+        print(f"GATE cni_add_mixed_{len(mixed)}+{len(free)} {selected_fast / len(mixed):.3f} of the {len(mixed)} selected ADDs "
+              f"on {n} within {BURST_P90_LE} s, {d['count'] - d[BURST_ALL_LE]:.0f} over {BURST_ALL_LE} s")
+        report("mixed", d)
+        assert d["pass"] == 0, f"{n}: {d['pass']:.0f} ADDs passed unclassified"
+        assert d["repairs"] == 0, f"{n}: a full apply repaired {d['repairs']:.0f} pod devices a pod pass had tagged"
+        # The reconcile waits while pods are bound here without an address
+        # (user 2026-11-24): none of the burst's ADDs waits behind it.
+        assert d["waited_full"] == 0, \
+            f"{n}: {d['waited_full']:.0f} ADDs waited behind a full apply ({d['reconcile']:.0f} reconcile) while pods started"
+        assert selected_fast >= 0.9 * len(mixed), \
+            f"{n}: {selected_fast:.0f} of {len(mixed)} selected ADDs within {BURST_P90_LE} s, want 90%"
+        assert d[BURST_ALL_LE] == d["count"], f"{n}: {d['count'] - d[BURST_ALL_LE]:.0f} ADDs took over {BURST_ALL_LE} s"
+    finally:
+        gone(serial + burst + mixed + free)
+
+
+# The noegress install's idle agent RSS per node (the D-idle case writes it
+# with PURELB_IDLE_BASELINE): the memory budget's baseline.
+RSS_BASELINE = os.environ.get("PURELB_RSS_BASELINE", "")
+
+# On the node: the agent's resident set, its BPF maps' memory, and its
+# container's memory cgroup use and limit.
+AGENT_MEMORY = r"""
+pid=$1
+cg=$(sed -n 's/^0:://p' /proc/$pid/cgroup)
+echo rss $(awk '/^VmRSS:/ {print $2 * 1024}' /proc/$pid/status)
+echo maps $(for f in /proc/$pid/fdinfo/*; do grep -q '^map_type' $f && sed -n 's/^memlock:[[:space:]]*//p' $f; done |
+    awk '{s += $1} END {print s + 0}')
+echo current $(cat /sys/fs/cgroup$cg/memory.current)
+echo max $(cat /sys/fs/cgroup$cg/memory.max)
+"""
+
+
+def agent_memory(cluster: Cluster, node: str, host: str) -> Dict[str, int]:
+    out = ssh(host, f"sudo sh -s {agent_container_pid(cluster, node, host)} <<'SH'\n{AGENT_MEMORY}\nSH")
+    vals = dict(ln.split() for ln in out.splitlines() if ln.strip())
+    return {k: (int(v) if v.isdigit() else -1) for k, v in vals.items()}
+
+
+def test_agent_memory_with_egress_on(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env) -> None:
+    """The memory budget (Verification 4): under a load of the pod's flows,
+    every agent's resident set plus its BPF maps (which the resident set
+    leaves out and its memory cgroup counts) is at most the noegress
+    install's idle RSS plus 40 MiB, and the container stays under its
+    memory limit."""
+    if not RSS_BASELINE:
+        pytest.skip("set PURELB_RSS_BASELINE to the noegress install's D-idle baseline file")
+    with open(RSS_BASELINE) as f:
+        base = json.load(f)["rss"]
+    pod = client_pod(cluster)
+    load = run_load(cluster, router, pod.metadata.name, [env.routed_dst4, env.routed_dst6, env.local_dst4], 40, n=16)
+    time.sleep(20)
+    mem = {n: agent_memory(cluster, n, ip) for n, ip in node_ips.items()}
+    load()
+    for n, m in sorted(mem.items()):
+        used, limit = m["rss"] + m["maps"], m["max"]
+        print(f"GATE agent_memory_{n} {used / 2**20:.1f} MiB (RSS {m['rss'] / 2**20:.1f} + maps {m['maps'] / 2**20:.1f}; "
+              f"baseline {base[n] / 2**20:.1f} + 40; cgroup {m['current'] / 2**20:.1f} of "
+              f"{limit / 2**20 if limit > 0 else 'max'} MiB)")
+    for n, m in mem.items():
+        assert m["rss"] + m["maps"] <= base[n] + 40 * 2**20, f"{n}: RSS and maps over the baseline + 40 MiB: {m}"
+        assert m["max"] > 0 and m["current"] < m["max"], f"{n}: the agent's memory cgroup at its limit: {m}"
 
 
 # A selected pod that serves: TCP echoes and UDP echoes, both families.
@@ -1009,6 +1528,333 @@ def test_flows_into_a_selected_pod_keep_their_addresses(cluster: Cluster, node_i
     wait_until(lambda: not running(cluster, NS, name), timeout=60, description=f"{name} gone")
 
 
+@dataclass(frozen=True)
+class Usage:
+    name: str
+    pool: str  # local, routed, external, external-remote
+    shape: str  # only, separate, perpod, inherit
+    families: Tuple[str, ...]
+
+
+V4, V6, DUAL = ("IPv4",), ("IPv6",), ("IPv4", "IPv6")
+# Every pool with every shape, and every family with each pool and each shape.
+# External families come from the policy or the Service: its group has no pools.
+# The external rows share one group: the sidecar keeps each group's addresses
+# apart, so two groups over its one range would be handed the same address.
+USAGES = [
+    Usage("local-only", "local", "only", V4),
+    Usage("local-separate", "local", "separate", V6),
+    Usage("local-perpod", "local", "perpod", DUAL),
+    Usage("local-inherit", "local", "inherit", V4),
+    Usage("routed-only", "routed", "only", V6),
+    Usage("routed-separate", "routed", "separate", V4),
+    Usage("routed-perpod", "routed", "perpod", V6),
+    Usage("routed-inherit", "routed", "inherit", DUAL),
+    Usage("external-only", "external", "only", DUAL),
+    Usage("external-separate", "external", "separate", DUAL),
+    Usage("external-perpod", "external", "perpod", V4),
+    Usage("external-inherit", "external", "inherit", V6),
+    Usage("remote-only", "external-remote", "only", V4),
+    Usage("remote-separate", "external-remote", "separate", DUAL),
+    Usage("remote-perpod", "external-remote", "perpod", DUAL),
+    Usage("remote-inherit", "external-remote", "inherit", V6),
+]
+# Off every node's subnet, or the node would announce it locally.
+REMOTE_SOCKET = f"{SOCKET_DIR}/ipam-remote.sock"
+REMOTE_POOLS = ("10.252.1.0/24", "fd00:10:252:1::/120")
+
+
+def usage_group_name(u: Usage) -> str:
+    return f"u-{u.pool}" if u.pool.startswith("external") else f"u-{u.name}"
+
+
+def usage_routed(u: Usage) -> bool:
+    return u.pool in ("routed", "external-remote")
+
+
+def usage_dsts(u: Usage, env: Env) -> Dict[str, str]:
+    return {"IPv4": env.routed_dst4, "IPv6": env.routed_dst6} if usage_routed(u) else \
+        {"IPv4": env.local_dst4, "IPv6": env.local_dst6}
+
+
+def usage_group(u: Usage, i: int, sub: topology.Subnet) -> dict:
+    """The row's ServiceGroup: two addresses of each of its families, enough
+    for a Service and an Egress; no quarantine, so a rerun finds them free."""
+    if u.pool == "external":
+        spec: dict = {"external": {"provider": PROVIDER, "socket": SOCKET, "announce": "local"}}
+    elif u.pool == "external-remote":
+        spec = {"external": {"provider": PROVIDER, "socket": REMOTE_SOCKET, "announce": "remote"}}
+    elif u.pool == "local":
+        pools = {"v4pool": {"name": "u4", "pool": sub.band(231 + 2 * i, 232 + 2 * i), "subnet": sub.v4, "aggregation": "default"},
+                 "v6pool": {"name": "u6", "pool": sub.v6_band("b", first=1 + 2 * i, last=2 + 2 * i), "subnet": sub.v6,
+                            "aggregation": "default"}}
+        spec = {"local": {k: v for k, v in pools.items() if {"v4pool": "IPv4", "v6pool": "IPv6"}[k] in u.families}}
+    else:
+        pools = {"v4pool": {"name": "u4", "pool": f"10.252.0.{20 + 2 * i}-10.252.0.{21 + 2 * i}", "subnet": ROUTED_V4[1],
+                            "aggregation": "/32"},
+                 "v6pool": {"name": "u6", "pool": f"fd00:10:252::{0x20 + 2 * i:x}-fd00:10:252::{0x21 + 2 * i:x}",
+                            "subnet": ROUTED_V6[1], "aggregation": "default"}}
+        spec = {"remote": {k: v for k, v in pools.items() if {"v4pool": "IPv4", "v6pool": "IPv6"}[k] in u.families}}
+    spec["egress"] = {"allowed": True, "affinityModes": ["Hash", "PerPod", "Inherit"], "allowSharedServiceAddress": True,
+                      "sliceSize": 4096, "releaseQuarantine": "0s"}
+    return {"apiVersion": "purelb.io/v2", "kind": "ServiceGroup",
+            "metadata": {"name": usage_group_name(u), "namespace": "purelb-system"}, "spec": spec}
+
+
+def usage_policy(u: Usage, dsts: Dict[str, str]) -> dict:
+    spec: dict = {"destinations": {"include": [{"cidrs": [f"{dsts[f]}/{32 if f == 'IPv4' else 128}" for f in u.families]}]}}
+    if u.shape == "inherit":
+        spec["serviceRef"] = {"name": f"u-{u.name}"}
+    else:
+        spec["serviceGroup"] = usage_group_name(u)
+        spec["podSelector"] = {"matchLabels": {"usage": u.name}}
+        # An external group has no pools to say which families it has.
+        spec["ipFamilyPolicy"] = "SingleStack" if u.families == V4 else "PreferDualStack"
+    if u.shape == "perpod":
+        spec["affinity"] = {"mode": "PerPod", "identity": "StatefulSetOrdinal"}
+    return {"apiVersion": "purelb.io/v2", "kind": "Egress", "metadata": {"name": f"u-{u.name}", "namespace": NS}, "spec": spec}
+
+
+def usage_service(u: Usage) -> dict:
+    fam = {"ipFamilyPolicy": "RequireDualStack"} if u.families == DUAL else \
+        {"ipFamilyPolicy": "SingleStack", "ipFamilies": list(u.families)}
+    return {"apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": f"u-{u.name}", "annotations": {"purelb.io/service-group": usage_group_name(u)}},
+            "spec": {"type": "LoadBalancer", "selector": {"usage": u.name}, "ports": [{"port": 80}], **fam}}
+
+
+def usage_workload(cluster: Cluster, u: Usage) -> None:
+    labels = {"usage": u.name}
+    template = {"metadata": {"labels": labels},
+                "spec": {"terminationGracePeriodSeconds": 1,
+                         "containers": [{"name": "c", "image": backend.IMAGE, "command": ["sleep", "infinity"]}]}}
+    spec = {"replicas": 1, "selector": {"matchLabels": labels}, "template": template}
+    if u.shape == "perpod":
+        cluster.apps.create_namespaced_stateful_set(NS, {"apiVersion": "apps/v1", "kind": "StatefulSet",
+                                                         "metadata": {"name": f"u-{u.name}"},
+                                                         "spec": {**spec, "serviceName": f"u-{u.name}"}})
+    else:
+        cluster.apps.create_namespaced_deployment(NS, {"apiVersion": "apps/v1", "kind": "Deployment",
+                                                       "metadata": {"name": f"u-{u.name}"}, "spec": spec})
+
+
+def usage_address_ready(cluster: Cluster, u: Usage) -> Optional[Dict[str, str]]:
+    """The row's addresses, once it has exactly its families and a pod."""
+    got = policy_addresses(cluster, f"u-{u.name}")
+    if sorted(got) != sorted(u.families):
+        return None
+    pods = cluster.core.list_namespaced_pod(NS, label_selector=f"usage={u.name}").items
+    return got if any(p.status.phase == "Running" for p in pods) else None
+
+
+@pytest.fixture
+def remote_sidecar(cluster: Cluster, sidecar: Dict[str, str]):  # noqa: F811
+    """A second sidecar for the external pool announced remotely: the first's
+    range is on a node subnet."""
+    def patch(container: dict) -> None:
+        cluster.patch_deployment(cluster.purelb_namespace, "allocator",
+                                 {"spec": {"template": {"spec": {"containers": [container]}}}})
+        cluster.wait_rollout(cluster.purelb_namespace, "allocator")
+
+    patch({"name": "test-sidecar-remote", "image": IMAGE, "imagePullPolicy": "Always",
+           "env": [{"name": "SIDECAR_SOCKET", "value": REMOTE_SOCKET}, {"name": "SIDECAR_PROVIDER", "value": PROVIDER},
+                   {"name": "SIDECAR_POOL_CIDR", "value": REMOTE_POOLS[0]}, {"name": "SIDECAR_POOL_CIDR6", "value": REMOTE_POOLS[1]}],
+           "volumeMounts": [{"name": SOCKET_VOLUME, "mountPath": SOCKET_DIR}]})
+    yield
+    patch({"name": "test-sidecar-remote", "$patch": "delete"})
+
+
+@pytest.fixture
+def usages(cluster: Cluster, env: Env, remote_sidecar: None):
+    """Every usage row up at once: one at a time, each would wait out its
+    predecessor's drain."""
+    def gone() -> bool:
+        items = cluster.custom.list_namespaced_custom_object(GROUP, VERSION, NS, "egresses")["items"]
+        return not [e for e in items if e["metadata"]["name"].startswith("u-")]
+
+    try:
+        applied = set()
+        for i, u in enumerate(USAGES):
+            # External rows share a group; applying it again can race the allocator's status write.
+            if usage_group_name(u) not in applied:
+                cluster.apply_cr(usage_group(u, i, env.sub))
+                applied.add(usage_group_name(u))
+            if u.shape in ("separate", "inherit"):
+                cluster.core.create_namespaced_service(NS, usage_service(u))
+            usage_workload(cluster, u)
+            cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", usage_policy(u, usage_dsts(u, env)))
+        yield USAGES
+    finally:
+        for u in USAGES:
+            for delete in (lambda: cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", f"u-{u.name}"),
+                           lambda: cluster.apps.delete_namespaced_deployment(f"u-{u.name}", NS),
+                           lambda: cluster.apps.delete_namespaced_stateful_set(f"u-{u.name}", NS)):
+                try:
+                    delete()
+                except ApiException as exc:
+                    if exc.status != 404:
+                        raise
+        wait_until(gone, timeout=420, interval=5, description="the usage rows' Egresses gone (finalizers, after the drains)")
+        for u in USAGES:
+            try:
+                cluster.core.delete_namespaced_service(f"u-{u.name}", NS)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+            cluster.delete_cr("servicegroup", usage_group_name(u))
+
+
+def test_every_usage_mode_leaves_from_its_address(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env,
+                                                  usages: List[Usage], agent_metrics) -> None:
+    """Each row's pod leaves from its policy's address, in each of the row's
+    families, in its node's slice where it has one; the address is held as the
+    pool type says (one holder; every node, and the router has the route);
+    the traffic is counted, and a dedicated address's placement is logged."""
+    addrs = {}
+    for u in usages:
+        try:
+            addrs[u] = wait_until(lambda u=u: usage_address_ready(cluster, u), timeout=240, interval=3,
+                                  description=f"{u.name}: its addresses and a running pod")
+        except Exception as exc:
+            raise AssertionError(f"{exc}\n  {policy(cluster, f'u-{u.name}').get('status')}\n  {conditions_summary(cluster)}") from None
+
+    failures = []
+    pods = {}
+    for u in usages:
+        pod = next(p for p in cluster.core.list_namespaced_pod(NS, label_selector=f"usage={u.name}").items
+                   if p.status.phase == "Running")
+        pods[u] = pod
+        ready = None
+        try:
+            ready = wait_until(lambda u=u: policy_condition(cluster, f"u-{u.name}", "Ready")[0] == "True", timeout=120, interval=2,
+                               description=f"{u.name} Ready")
+        except Exception:
+            failures.append(f"{u.name}: not Ready: {policy(cluster, f'u-{u.name}').get('status', {}).get('conditions')}")
+        if ready is None:
+            continue
+        for fam, a in addrs[u].items():
+            want = len(node_ips) if usage_routed(u) else 1
+            try:
+                wait_until(lambda a=a, want=want: len(announcers(cluster, a)) == want, timeout=60, interval=2,
+                           description=f"{u.name}: {a} held by {want}")
+                wait_until(lambda a=a, node=pod.spec.node_name: node_slice(cluster, node, a), timeout=120, interval=2,
+                           description=f"{u.name}: {pod.spec.node_name}'s slice of {a}")
+            except Exception as exc:
+                failures.append(str(exc))
+        if u.shape in ("separate", "inherit"):
+            svc = {i.ip for i in cluster.service(NS, f"u-{u.name}").status.load_balancer.ingress or []}
+            mine = set(addrs[u].values())
+            if u.shape == "inherit" and svc != mine:
+                failures.append(f"{u.name}: shares {mine}, the Service has {svc}")
+            if u.shape == "separate" and svc & mine:
+                failures.append(f"{u.name}: {svc & mine} is the Service's as well")
+    assert not failures, "\n".join(failures)
+
+    # Every SYN to the destinations, whatever its source, so a row whose SYN
+    # left from another address shows which; each connect binds its own
+    # source port, which an untranslated SYN keeps. SYNs only: the capture's
+    # own ssh session is to a destination's port 22.
+    dst_hosts = " or ".join(f"dst host {d}" for d in sorted({d for u in usages for d in usage_dsts(u, env).values()}))
+    syn_only = "((ip and tcp[tcpflags] & tcp-syn != 0) or (ip6 and ip6[53] & 2 != 0))"
+    own_port: Dict[Tuple[str, str], int] = {}
+    with router.capture("any", f"tcp dst port 22 and ({dst_hosts}) and {syn_only}", seconds=180) as cap:
+        for u in usages:
+            dsts = usage_dsts(u, env)
+            print(f"{u.name}: pod {pods[u].metadata.name} on {pods[u].spec.node_name}, {addrs[u]}")
+            for fam in u.families:
+                own_port[(u.name, fam)] = USAGE_PORT + len(own_port)
+                out = pod_exec(cluster, pods[u].metadata.name, CONNECT_PORT.format(dsts[fam], own_port[(u.name, fam)]))
+                if out.strip():  # it prints nothing when it connects
+                    failures.append(f"{u.name}: connecting to {dsts[fam]}: {out}")
+        time.sleep(2)
+    # Each pod node's egress table as the connects left it (its counters go
+    # with the fixtures), for a diagnosis; only when asked.
+    debug_dir = os.environ.get("PURELB_E2E_DEBUG_DIR")
+    if debug_dir:
+        os.makedirs(debug_dir, exist_ok=True)
+        for node in sorted({p.spec.node_name for p in pods.values()}):
+            with open(os.path.join(debug_dir, f"usage-nft-{node}.txt"), "w") as f:
+                f.write(ssh(node_ips[node], "sudo nft -a list table inet purelb_egress", check=False))
+        with open(os.path.join(debug_dir, "usage-router-capture.txt"), "w") as f:
+            f.write(cap.text)
+    syns = router_syns(cap.lines)
+    for u in usages:
+        node = pods[u].spec.node_name
+        for fam, a in addrs[u].items():
+            ports = [port for src, port, _ in syns if src == a]
+            if not ports:
+                # The CNI's masquerade may pick another source port, so an
+                # untranslated SYN is told by its source: one of the node's.
+                dst, sport = usage_dsts(u, env)[fam], own_port[(u.name, fam)]
+                mine = set(ssh(node_ips[node], "ip -o addr show scope global | awk '{print $4}' | cut -d/ -f1",
+                               check=False).split())
+                seen = sorted({f"{src}.{port}" for src, port, d in syns if d == dst and (src in mine or port == sport)})
+                failures.append(f"{u.name}: no SYN from {a} at the router (pod on {node}, connecting from port {sport}; "
+                                f"SYNs to {dst} from {node}'s addresses or that port: {seen or 'none'})")
+                continue
+            sl = node_slice(cluster, node, a)
+            if u.shape != "perpod":
+                size = sl.get("sliceSize") or 4096
+                if not sl["index"] * size <= ports[-1] <= (sl["index"] + 1) * size - 1:
+                    failures.append(f"{u.name}: {a} port {ports[-1]} outside {node}'s slice {sl['index']} ({size})")
+            try:
+                wait_until(lambda a=a, node=node: agent_metrics(node).counter("purelb_egress_packets_total", ip=a, direction="out",
+                                                                              role="pod_node") >= 1,
+                           timeout=60, description=f"{u.name}: {a}'s packets counted on {node}")
+            except Exception as exc:
+                failures.append(str(exc))
+            if usage_routed(u):
+                prefix = f"{a}/32" if fam == "IPv4" else ROUTED_V6[1]
+                if u.pool == "external-remote":
+                    prefix = f"{a}/{32 if fam == 'IPv4' else 128}"
+                if router.route(prefix) is None:
+                    failures.append(f"{u.name}: no route to {prefix} at the router")
+            if u.shape != "inherit":
+                holders = announcers(cluster, a)
+                if not any(f'"ip":"{a}"' in line and '"op":"placeEgress"' in line
+                           for line in agent_log(cluster, holders[0]).splitlines()):
+                    failures.append(f"{u.name}: no placeEgress line for {a} on {holders[0]}")
+        # The LB path: a Service's own address from the remote external pool.
+        if u.pool == "external-remote" and u.shape in ("separate", "inherit"):
+            for ing in cluster.service(NS, f"u-{u.name}").status.load_balancer.ingress or []:
+                host = f"{ing.ip}/{128 if ':' in ing.ip else 32}"
+                for n, ip in node_ips.items():
+                    if host not in ssh(ip, "ip -o addr show kube-lb0"):
+                        failures.append(f"{u.name}: the Service's {host} isn't on {n}'s kube-lb0")
+                if router.route(host) is None:
+                    failures.append(f"{u.name}: no route to the Service's {host} at the router")
+    assert not failures, "\n".join(failures)
+
+    # An external IPAM giving an address out twice: its state is per group, so
+    # another group over the same sidecar is handed the first addresses again.
+    since = utcnow()
+    allocator = cluster.pods(cluster.purelb_namespace, "component=allocator")[0]
+    victims = {a: u for u in usages if u.pool == "external" for a in addrs[u].values()}
+    dup = {"apiVersion": "purelb.io/v2", "kind": "ServiceGroup", "metadata": {"name": "u-dup", "namespace": "purelb-system"},
+           "spec": {"external": {"provider": PROVIDER, "socket": SOCKET, "announce": "local"},
+                    "egress": {"allowed": True, "affinityModes": ["Hash"], "sliceSize": 4096, "releaseQuarantine": "0s"}}}
+    cluster.apply_cr(dup)
+    body = egress_body("u-dup", "u-dup", [f"{env.local_dst4}/32", f"{env.local_dst6}/128"])
+    body["spec"]["podSelector"]["matchLabels"] = {"usage": "u-dup"}
+    cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", body)
+    try:
+        got = wait_until(lambda: policy_addresses(cluster, "u-dup") or None, timeout=60, description="the duplicate's addresses")
+        shared = next(a for a in got.values() if a in victims)
+        other = f"u-{victims[shared].name}"
+        for name in ("u-dup", other):
+            wait_until(lambda name=name: policy_condition(cluster, name, "AddressUnique") == ("False", "AddressInUse"),
+                       timeout=60, interval=2, description=f"{name} reporting {shared} given out twice")
+        assert "egressAddressInUse" in cluster.pod_logs(cluster.purelb_namespace, allocator.metadata.name, since, "allocator"), \
+            "the allocator logged it"
+    finally:
+        cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", "u-dup")
+    wait_until(lambda: policy_condition(cluster, other, "AddressUnique")[0] == "True", timeout=120, interval=2,
+               description=f"{other} clear once the duplicate has gone")
+    wait_until(lambda: not [e for e in cluster.custom.list_namespaced_custom_object(GROUP, VERSION, NS, "egresses")["items"]
+                            if e["metadata"]["name"] == "u-dup"], timeout=120, interval=2, description="the duplicate gone")
+    cluster.delete_cr("servicegroup", "u-dup")
+
+
 def test_mark_byte_moves_off_a_used_byte(cluster: Cluster, node_ips: Dict[str, str], env: Env, agent_metrics) -> None:
     """Another rule on the pod's node setting a bit of the mark byte after
     classify: with markField unset the node moves to the next free byte
@@ -1033,17 +1879,36 @@ def test_mark_byte_moves_off_a_used_byte(cluster: Cluster, node_ips: Dict[str, s
             "sudo nft 'add chain ip purelb_e2e_mark post { type filter hook postrouting priority 0; }' && "
             "sudo nft add rule ip purelb_e2e_mark post ip daddr 192.0.2.255 meta mark set meta mark or 0x1")
     try:
-        wait_nodes(cluster, lambda: mark_field() not in ("", "0x000000ff"), 120, f"{node} moving off 0x000000ff")
-        assert "moved egress's mark byte" in agent_log(cluster, node, since)
-        assert agent_metrics(node).counter("purelb_egress_mark_moves_total") == moves0 + 1
-        for dst in (env.routed_dst4, env.local_dst6):
-            out = pod_exec(cluster, pod.metadata.name, CONNECT.format(dst))
-            assert "Traceback" not in out, f"after the move, to {dst}: {out}"
+        # A node whose other rules use every other candidate byte (Calico
+        # eBPF uses two, the portmap plugin's hostPort rules a third) can't
+        # move: it keeps the byte and reports MarkConflict, saying why.
+        def moved_or_kept() -> Optional[str]:
+            if mark_field() not in ("", "0x000000ff"):
+                return "moved"
+            if "no other byte is free" in agent_log(cluster, node, since):
+                return "kept"
+            return None
+        wait_nodes(cluster, moved_or_kept, 120, f"{node} moving off 0x000000ff")
+        moved = moved_or_kept() == "moved"
+        if moved:
+            assert "moved egress's mark byte" in agent_log(cluster, node, since)
+            assert agent_metrics(node).counter("purelb_egress_mark_moves_total") == moves0 + 1
+            for dst in (env.routed_dst4, env.local_dst6):
+                out = pod_exec(cluster, pod.metadata.name, CONNECT.format(dst))
+                assert "Traceback" not in out, f"after the move, to {dst}: {out}"
+        else:
+            print(f"{node}: no other mark byte free, so it kept 0x000000ff and reports MarkConflict (D18)")
+            assert node_condition(cluster, node, "DatapathCompatible")[1] == "MarkConflict"
+            assert agent_metrics(node).counter("purelb_egress_mark_moves_total") == moves0
 
+        since = utcnow()
         apply_agent(cluster, True, mark_field="0x000000ff")
         wait_nodes(cluster, lambda: node_condition(cluster, node, "DatapathCompatible")[1] == "MarkConflict", 120,
                    f"{node} reporting MarkConflict")
         assert mark_field() == "0x000000ff", "an explicit markField is never moved"
+        if moved:  # kept, the conflict is the same one, logged once
+            wait_until(lambda: "markField is set" in agent_log(cluster, node, since), timeout=60,
+                       description="the agent saying why the byte stays")
         assert "ip purelb_e2e_mark post (sets mark 0x1)" in node_condition(cluster, node, "DatapathCompatible")[2]
         assert agent_metrics(node).get("purelb_egress_mark_conflict") == 1
         wait_until(lambda: policy_condition(cluster, "routed", "DatapathCompatible") == ("False", "MarkConflict"),
@@ -1107,14 +1972,835 @@ def test_forward_blocked_is_reported(cluster: Cluster, node_ips: Dict[str, str],
         assert "stopped" in loop()
 
 
-def test_flows_survive_an_agent_restart(cluster: Cluster, node_ips: Dict[str, str], env: Env) -> None:
+# ------------------------------------------------------- security (step 5)
+
+HARDENING = "purelb_egress_hardening_drops_total"
+DATAPATH = "purelb_egress_datapath_packets_total"
+CHAINS = ("announce_in", "out_src", "tun_fwd", "tun_in")
+FORGED = ("forged_tunnel", "forged_inner", "forged_inner_destination")
+# The datapath's drops that stand in for a hardening chain's on an eBPF-stage
+# node, where pod traffic and replies to its slices skip netfilter: the pod
+# stage's tunnel-port drop (tun_fwd's, resolution 15), its reply path finding
+# no flow (announce_in's, for a port of the node's own slice) and a selected
+# pod's unparseable packet (security fix (a)); and pl_pod_tag's source check.
+EBPF_DROPS = ("source_check", "tunnel_port", "nat_miss", "malformed")
+FAMS = ("ipv4", "ipv6")
+
+
+def family_of(address: str) -> str:
+    return "ipv6" if ":" in address else "ipv4"
+
+
+def own_v6(host: str, env: Env) -> str:
+    """The node's own global IPv6 address on its default-route interface:
+    not deprecated (egress addresses are placed deprecated, and their
+    finite lifetime makes them "dynamic" like a SLAAC address) and none of
+    env's egress addresses."""
+    cmd = ("dev=$(ip -6 route show default | awk '{for (i = 1; i < NF; i++) if ($i == \"dev\") {print $(i+1); exit}}'); "
+           "ip -6 -o addr show dev \"$dev\" scope global -deprecated | awk '{print $4}' | cut -d/ -f1")
+    out = [a for a in ssh(host, cmd, check=False).split() if a not in (env.v6, env.r6)]
+    return out[0] if out else ""
+
+
+def drop_counts(agent_metrics, nodes: List[str]) -> Dict[Tuple[str, str, str], float]:  # noqa: ANN001
+    """(node, chain or reason, family) -> the hardening chains' drops, the
+    datapath's forged and source-check counts, and its drops of every
+    reason ("bpf_drop")."""
+    out = {}
+    for n in nodes:
+        m = agent_metrics(n)
+        for f in FAMS:
+            for ch in CHAINS:
+                out[(n, ch, f)] = m.counter(HARDENING, chain=ch, family=f)
+            for r in FORGED + EBPF_DROPS:
+                out[(n, r, f)] = m.counter(DATAPATH, reason=r, family=f)
+            out[(n, "bpf_drop", f)] = m.counter(DATAPATH, action="drop", family=f)
+    return out
+
+
+def wait_drops(agent_metrics, nodes: List[str], before: Dict[Tuple[str, str, str], float],  # noqa: ANN001
+               want: Dict[Tuple[Tuple[str, ...], object, str], float], unchanged: List[Tuple[str, str, str]] = ()) -> Dict:
+    """Wait for each want entry -- (nodes, chain or reason or a tuple of
+    them, family): at least n more, summed over the nodes and names -- the
+    agents publishing after an
+    apply, at least every reconcile (30 s); then check `unchanged` didn't
+    move. Returns the deltas."""
+    last: Dict = {}
+
+    def met() -> bool:
+        now = drop_counts(agent_metrics, nodes)
+        last.clear()
+        last.update({k: now[k] - before[k] for k in now})
+        return all(sum(last[(n, x, f)] for n in ns for x in (c if isinstance(c, tuple) else (c,))) >= v
+                   for (ns, c, f), v in want.items())
+    try:
+        wait_until(met, timeout=75, interval=3, description="the drops counted")
+    except Exception as exc:
+        moved = {k: v for k, v in last.items() if v}
+        raise AssertionError(f"{exc}: wanted {want}, counted {moved}") from None
+    moved = {k: last[k] for k in unchanged if last[k]}
+    assert not moved, f"counted where nothing should have arrived: {moved}"
+    return last
+
+
+# On the router: a UDP datagram to host:port answered within 3 s.
+UDP_ASK = """
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+u = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM)
+u.settimeout(3)
+u.connect((host, port))
+u.send(b"hi")
+try:
+    print("ok" if u.recv(16) == b"hi" else "no")
+except OSError:
+    print("no")
+"""
+
+
+def router_udp_answered(router: Router, host: str, port: int) -> bool:
+    return ssh(router.host, f"python3 - {host} {port} <<'PY'\n{UDP_ASK}\nPY", timeout=30, check=False).strip() == "ok"
+
+
+def test_no_service_answers_on_an_egress_address(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                 env: Env, agent_metrics) -> None:
+    """D32: nothing on a node is reachable through an egress address, every
+    protocol: a NodePort (TCP and UDP), a hostPort, the kubelet, sshd and
+    an ICMP echo, from off the cluster, to the local addresses on their
+    holders and to the routed ones (on whichever advertiser the router
+    picks). The same ports on the holder's own addresses answer. Each
+    probe is dropped and counted in its family: by pl_announce when no
+    slice of this node covers its port (no_owner, or tunnelled to the
+    port's owner, whose announce_in drops it), else by announce_in."""
+    holders = {a: holder(cluster, a) for a in (env.v4, env.v6)}
+    name = "egress-e2e-svc"
+    pods = []
+    for i, node in enumerate(sorted(set(holders.values()))):
+        pod = f"{name}-{i}"
+        cluster.core.create_namespaced_pod(NS, {
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": pod, "labels": {"serve": name}},
+            "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": node},
+                     "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
+                                      "effect": "NoSchedule"}],
+                     "containers": [{"name": "c", "image": backend.IMAGE, "command": ["python3", "-c", SERVE],
+                                     "ports": [{"containerPort": 8080, "hostPort": 18200, "protocol": "TCP"}]}]}})
+        pods.append(pod)
+    svc = cluster.core.create_namespaced_service(NS, {
+        "apiVersion": "v1", "kind": "Service", "metadata": {"name": name},
+        "spec": {"type": "NodePort", "ipFamilyPolicy": "PreferDualStack", "selector": {"serve": name},
+                 "ports": [{"name": "t", "port": 8080, "protocol": "TCP"}, {"name": "u", "port": 8081, "protocol": "UDP"}]}})
+    try:
+        for pod in pods:
+            wait_until(lambda p=pod: running(cluster, NS, p), timeout=180, description=f"{pod} running")
+        ports = {p.name: p.node_port for p in svc.spec.ports}
+        tcp = {"NodePort": ports["t"], "hostPort": 18200, "kubelet": 10250, "sshd": 22}
+        # A CNI without hostPorts (no portmap in its chain, nothing of its
+        # own answering on the node's address) leaves nothing to refuse.
+        if not all("portmap" in cni_chain(node_ips[h])[1] for h in set(holders.values())):
+            h4 = node_ips[holders[env.v4]]
+            try:
+                wait_until(lambda: router.tcp_open(h4, 18200), timeout=60, interval=3, description="the hostPort answering")
+            except Exception:  # noqa: BLE001 - a timeout: no hostPort support
+                print(f"hostPort left out: this CNI has no portmap and {h4}:18200 doesn't answer")
+                del tcp["hostPort"]
+        targets = {env.v4: env.r4, env.v6: env.r6}
+        controls = {env.v4: node_ips[holders[env.v4]], env.v6: own_v6(node_ips[holders[env.v6]], env)}
+        assert controls[env.v6], f"{holders[env.v6]} has no IPv6 address of its own"
+        before = drop_counts(agent_metrics, list(node_ips))
+        sent = {f: 0 for f in FAMS}
+        for local, routed in targets.items():
+            own = controls[local]
+            for what, port in tcp.items():
+                assert wait_until(lambda o=own, p=port: router.tcp_open(o, p), timeout=60, interval=3,
+                                  description=f"{what} answering on {own}:{port}")
+                for t in (local, routed):
+                    assert not router.tcp_open(t, port), f"{what} answered on egress address {t}:{port}"
+            assert wait_until(lambda o=own: router_udp_answered(router, o, ports["u"]), timeout=60, interval=3,
+                              description=f"the UDP NodePort answering on {own}")
+            assert router.ping(own), f"{own} doesn't answer a ping"
+            for t in (local, routed):
+                assert not router_udp_answered(router, t, ports["u"]), f"the UDP NodePort answered on {t}"
+                assert not router.ping(t), f"egress address {t} answered a ping"
+            sent[family_of(local)] += 2 * (len(tcp) + 2)
+        # Every probe, at least its first packet; the local ones on the holder.
+        dropped = ("announce_in", "bpf_drop")
+        wait_drops(agent_metrics, list(node_ips), before, {
+            **{(tuple(node_ips), dropped, f): n for f, n in sent.items()},
+            **{((holders[a],), dropped, family_of(a)): len(tcp) + 2 for a in holders}})
+    finally:
+        cluster.core.delete_namespaced_service(name, NS)
+        for pod in pods:
+            delete_pod_now(cluster, NS, pod)
+
+
+# A hostNetwork pod's listener on port argv[1] of each address after it.
+LISTEN = """
+import socket, sys, threading
+def serve(addr):
+    s = socket.socket(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((addr, int(sys.argv[1])))
+    s.listen(8)
+    while True:
+        c, _ = s.accept()
+        c.close()
+threads = [threading.Thread(target=serve, args=(a,), daemon=True) for a in sys.argv[2:]]
+[t.start() for t in threads]
+[t.join() for t in threads]
+"""
+
+# A connection from src to dst:22, printing "connected" or the error.
+CONNECT_FROM = """
+import socket, sys
+src, dst = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_INET6 if ":" in dst else socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(4)
+s.bind((src, 0))
+try:
+    s.connect((dst, 22))
+    print("connected")
+except OSError as e:
+    print("error", e)
+"""
+
+
+def test_a_host_network_pod_cannot_use_an_egress_address(cluster: Cluster, node_ips: Dict[str, str],
+                                                        router: Router, env: Env, agent_metrics) -> None:
+    """D20, D32: a hostNetwork pod on the holder can bind to the egress
+    address but can't use it. A connection from it never leaves (out_src).
+    Its listener there, on a port of a slice the holder itself owns (the
+    selected pod moved onto it), so pl_announce passes the probes to the
+    host, is unreachable from off the cluster: announce_in drops them (on
+    an eBPF-stage holder its reply path, finding no flow: nat_miss). On
+    the node's own address both work. Counted per family on the holder."""
+    iface = router.interface_for_subnet(env.sub.v4.split("/")[0])
+    dst = {env.v4: env.local_dst4, env.v6: env.local_dst6}
+    own_exec = client.CoreV1Api(client.ApiClient(cluster.core.api_client.configuration))
+    try:
+        for a in (env.v4, env.v6):
+            h = holder(cluster, a)
+            own = node_ips[h] if a == env.v4 else own_v6(node_ips[h], env)
+            assert own, f"{h} has no IPv6 address of its own"
+            pin_pod(cluster, node=h)
+            wait_until(lambda h=h: client_pod(cluster).spec.node_name == h, timeout=180,
+                       description=f"the pod on {h}")
+            sl = wait_until(lambda h=h, a=a: node_slice(cluster, h, a), timeout=120,
+                            description=f"{h}'s Active slice of {a}")
+            size = int(sl.get("sliceSize") or 4096)
+            port = max(int(sl["index"]) * size, 1024) + 77  # in the holder's own slice
+            pod = f"egress-e2e-hostnet-{family_of(a)}"
+            cluster.core.create_namespaced_pod(NS, {
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": pod},
+                "spec": {"hostNetwork": True, "terminationGracePeriodSeconds": 1,
+                         "nodeSelector": {"kubernetes.io/hostname": h},
+                         "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
+                                          "effect": "NoSchedule"}],
+                         "containers": [{"name": "c", "image": backend.IMAGE,
+                                         "command": ["python3", "-c", LISTEN, str(port), a, own]}]}})
+            try:
+                wait_until(lambda p=pod: running(cluster, NS, p), timeout=180, description=f"{pod} running")
+
+                def run(src: str, p: str = pod, to: str = dst[a]) -> str:
+                    return stream(own_exec.connect_get_namespaced_pod_exec, p, NS,
+                                  command=["python3", "-c", CONNECT_FROM, src, to],
+                                  stderr=True, stdin=False, stdout=True, tty=False, _request_timeout=30).strip()
+                before = drop_counts(agent_metrics, [h])
+                assert wait_until(lambda: router.tcp_open(own, port), timeout=30, interval=2,
+                                  description=f"the listener on {own}:{port}")
+                assert not router.tcp_open(a, port), f"a hostNetwork listener answered on egress address {a}:{port}"
+                assert run(own) == "connected", f"from {own}"
+                with router.capture(iface, f"src host {a} and tcp dst port 22") as cap:
+                    got = run(a)
+                assert got.startswith("error"), f"a connection from egress address {a}: {got}"
+                assert cap.count() == 0, f"the router saw packets from {a}: {cap.lines}"
+                inbound = "nat_miss" if on_ebpf_stage(cluster, h) else "announce_in"
+                wait_drops(agent_metrics, [h], before, {
+                    ((h,), "out_src", family_of(a)): 1, ((h,), inbound, family_of(a)): 1})
+            finally:
+                delete_pod_now(cluster, NS, pod)
+    finally:
+        pin_pod(cluster)
+
+
+# Geneve packets to dst:port, carrying a UDP packet from isrc to idst:idport;
+# "ext8" sends them over IPv6 behind 8 destination-options headers (a raw
+# socket: NET_RAW, which containers have by default).
+GENEVE = """
+import socket, struct, sys
+mode, dst, port, isrc, idst, idport, n = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+def pton(a):
+    return socket.inet_pton(socket.AF_INET6 if ":" in a else socket.AF_INET, a)
+def csum(b):
+    b += b"\\0" * (len(b) % 2)
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b)); s = (s >> 16) + (s & 0xffff); s += s >> 16
+    return ~s & 0xffff
+body = b"purelb-e2e-forged"
+udp = struct.pack("!HHHH", 40000, idport, 8 + len(body), 0) + body
+if ":" in isrc:
+    proto, inner = 0x86DD, struct.pack("!IHBB16s16s", 0x60000000, len(udp), 17, 64, pton(isrc), pton(idst)) + udp
+else:
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, pton(isrc), pton(idst))
+    proto, inner = 0x0800, h[:10] + struct.pack("!H", csum(h)) + h[12:] + udp
+geneve = struct.pack("!BBHI", 0, 0, proto, 1 << 8) + inner
+if mode == "udp":
+    s = socket.socket(socket.AF_INET6 if ":" in dst else socket.AF_INET, socket.SOCK_DGRAM)
+    for _ in range(n):
+        s.sendto(geneve, (dst, port))
+else:
+    p = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    p.connect((dst, port))
+    src = p.getsockname()[0]
+    u = struct.pack("!HHHH", 40001, port, 8 + len(geneve), 0) + geneve
+    c = csum(pton(src) + pton(dst) + struct.pack("!IxxxB", len(u), 17) + u) or 0xffff
+    u = u[:6] + struct.pack("!H", c) + u[8:]
+    ext = b"".join(struct.pack("!BB", 60 if i < 7 else 17, 0) + bytes([1, 4, 0, 0, 0, 0]) for i in range(8))
+    pkt = struct.pack("!IHBB16s16s", 0x60000000, len(ext) + len(u), 60, 64, pton(src), pton(dst)) + ext + u
+    r = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    for _ in range(n):
+        r.sendto(pkt, (dst, 0))
+print("sent", n)
+"""
+FORGED_PORT = 18299
+
+
+def test_forged_geneve_is_refused(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env,
+                                  agent_metrics) -> None:
+    """D20, design 6.12: a pod (no privilege) sending Geneve packets whose
+    inner packet claims an egress address, to another node's tunnel port
+    and to its own node's, both families; and the same from off the
+    cluster. None reaches a tunnel: tun_fwd drops what the pod's node
+    would forward to a node's tunnel port, tun_in what isn't from a node;
+    pl_announce_tun's forged counters don't move, and nothing leaves for
+    the inner destination. Over IPv6 behind 8 extension headers (the
+    packet the eBPF stage can't parse, security fix (a)), the input rule
+    still refuses it, unless the CNI drops it first (Cilium: nothing
+    counted, nothing at the router). On an eBPF-stage pod node the pod stage stands in
+    for tun_fwd: pl_pod_tag drops the pod's packets to a node's tunnel port
+    (tunnel_port, resolution 15), and pl_pod_out the one it can't parse
+    (malformed). IPv6 to another node goes to its Node IPv6 address:
+    a node's other addresses aren't node addresses to PureLB, so a pod's
+    packet to one is egress traffic (where Nodes are IPv4 only, only the
+    router sends IPv6 to another node)."""
+    pod = client_pod(cluster)
+    pn = pod.spec.node_name
+    other = next(n for n in sorted(node_ips) if n != pn)
+    port = 6082
+    v6 = {n: own_v6(node_ips[n], env) for n in (pn, other)}
+    assert all(v6.values()), f"nodes without an IPv6 address of their own: {v6}"
+    node6 = next((x.address for x in cluster.core.read_node(other).status.addresses
+                  if x.type == "InternalIP" and ":" in x.address), "")
+    inner = {"ipv4": (env.r4, env.routed_dst4), "ipv6": (env.r6, env.routed_dst6)}
+    nodes = [pn, other]
+    ebpf = on_ebpf_stage(cluster, pn)
+    fwd = "tunnel_port" if ebpf else "tun_fwd"
+    n = 20
+
+    def send(where: str, mode: str, dst: str) -> None:
+        isrc, idst = inner[family_of(dst)]
+        args = f"{mode} {dst} {port} {isrc} {idst} {FORGED_PORT} {n}"
+        if where == "pod":
+            out = pod_exec(cluster, pod.metadata.name, f"python3 -c {shlex.quote(GENEVE)} {args}")
+        else:
+            out = ssh(router.host, f"sudo python3 - {args} <<'PY'\n{GENEVE}\nPY", check=False)
+        assert f"sent {n}" in out, f"{where} {mode} to {dst}: {out[-500:]}"
+
+    unchanged = [(x, r, f) for x in nodes for r in FORGED for f in FAMS]
+    with router.capture("any", f"udp dst port {FORGED_PORT}", seconds=400) as cap:
+        before = drop_counts(agent_metrics, nodes)
+        for dst in (node_ips[other], node_ips[pn], v6[pn]) + ((node6,) if node6 else ()):
+            send("pod", "udp", dst)
+        for dst in (node_ips[other], v6[other]):
+            send("router", "udp", dst)
+        want = {((pn,), fwd, "ipv4"): n, ((pn,), "tun_in", "ipv4"): n, ((other,), "tun_in", "ipv4"): n,
+                ((pn,), "tun_in", "ipv6"): n, ((other,), "tun_in", "ipv6"): n}
+        if node6:
+            want[((pn,), fwd, "ipv6")] = n
+        wait_drops(agent_metrics, nodes, before, want, unchanged)
+
+        before = drop_counts(agent_metrics, nodes)
+        for dst in (v6[pn],) + ((node6,) if node6 else ()):
+            send("pod", "ext8", dst)
+        want = {((pn,), "tun_in", "ipv6"): n}
+        if node6:
+            want[((pn,), "malformed" if ebpf else "tun_fwd", "ipv6")] = n
+        try:
+            wait_drops(agent_metrics, nodes, before, want, unchanged)
+        except AssertionError:
+            # A CNI may drop the packet itself before PureLB sees it
+            # (Cilium does): nothing counted anywhere, and the router's
+            # capture below must still be empty. Anything partial fails.
+            now = drop_counts(agent_metrics, nodes)
+            if any(now[k] != before[k] for k in now):
+                raise
+            print("the IPv6 packets behind 8 extension headers never reached PureLB: dropped by the CNI's datapath")
+    assert cap.count() == 0, f"an inner packet left for {FORGED_PORT}: {cap.lines}"
+
+
+# Raw UDP packets from src to dst:18298, `size` bytes of payload.
+SPOOF = """
+import socket, struct, sys
+src, dst, n, size = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+v6 = ":" in dst
+def pton(a):
+    return socket.inet_pton(socket.AF_INET6 if v6 else socket.AF_INET, a)
+def csum(b):
+    b += b"\\0" * (len(b) % 2)
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b)); s = (s >> 16) + (s & 0xffff); s += s >> 16
+    return ~s & 0xffff
+u = struct.pack("!HHHH", 41000, 18298, 8 + size, 0) + b"x" * size
+if v6:
+    c = csum(pton(src) + pton(dst) + struct.pack("!IxxxB", len(u), 17) + u) or 0xffff
+    pkt = struct.pack("!IHBB16s16s", 0x60000000, len(u), 17, 64, pton(src), pton(dst)) + u[:6] + struct.pack("!H", c) + u[8:]
+    s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_RAW)
+else:
+    c = csum(pton(src) + pton(dst) + struct.pack("!xBH", 17, len(u)) + u) or 0xffff
+    u = u[:6] + struct.pack("!H", c) + u[8:]
+    h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0, pton(src), pton(dst))
+    pkt = h[:10] + struct.pack("!H", csum(h)) + h[12:] + u
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+for _ in range(n):
+    s.sendto(pkt, (dst, 0))
+print("sent", n)
+"""
+
+
+def test_a_pod_cannot_spoof_its_source(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env,
+                                       agent_metrics) -> None:
+    """D2, D20: the selected pod sends raw packets claiming another pod's
+    address on the same node, then its policy's egress address, both
+    families: pl_pod_tag's source check drops every one on the pod's
+    node, counting it, and none reaches the router. Sent from the pod's
+    own address, the same packet leaves (as egress), so the path works."""
+    pod = client_pod(cluster)
+    pn = pod.spec.node_name
+    peer = "egress-e2e-peer"
+    cluster.core.create_namespaced_pod(NS, {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": peer},
+        "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": pn},
+                 "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
+                                  "effect": "NoSchedule"}],
+                 "containers": [{"name": "c", "image": backend.IMAGE, "command": ["sleep", "infinity"]}]}})
+    n, spoofed, honest = 20, 31, 17  # payload sizes tell them apart on the wire
+    try:
+        p = wait_until(lambda: running(cluster, NS, peer), timeout=180, description=f"{peer} running")
+        peer_ips = {family_of(i.ip): i.ip for i in p.status.pod_ips}
+        mine = {family_of(i.ip): i.ip for i in pod.status.pod_ips}
+        assert set(peer_ips) == set(mine) == set(FAMS), f"dual-stack pods: {peer_ips} {mine}"
+        dsts = {"ipv4": env.routed_dst4, "ipv6": env.routed_dst6}
+        sources = {"ipv4": [peer_ips["ipv4"], env.r4], "ipv6": [peer_ips["ipv6"], env.r6]}
+
+        def send(src: str, dst: str, size: int) -> None:
+            out = pod_exec(cluster, pod.metadata.name, f"python3 -c {shlex.quote(SPOOF)} {src} {dst} {n} {size}")
+            assert f"sent {n}" in out, f"from {src}: {out[-500:]}"
+        before = drop_counts(agent_metrics, [pn])
+        with router.capture("any", "udp dst port 18298", seconds=200) as cap:
+            for f, dst in dsts.items():
+                for src in sources[f]:
+                    send(src, dst, spoofed)
+                send(mine[f], dst, honest)
+            wait_drops(agent_metrics, [pn], before, {((pn,), "source_check", f): 2 * n for f in FAMS})
+            # The spoofed packets met the counts above before the last honest
+            # ones were sent: wait for those to reach the router too, or the
+            # capture can close first (IPv6's are the last sent).
+            def honest_seen(lines: List[str]) -> bool:
+                return all(any(f"length {honest}" in ln and ("ethertype IPv6" in ln) == (f == "ipv6") for ln in lines)
+                           for f in FAMS)
+            end = time.time() + 15
+            while time.time() < end and not honest_seen(cap.so_far()):
+                time.sleep(1)
+        assert not [ln for ln in cap.lines if f"length {spoofed}" in ln], \
+            f"spoofed packets reached the router: {cap.lines}"
+        for f in FAMS:
+            assert [ln for ln in cap.lines if f"length {honest}" in ln and ("ethertype IPv6" in ln) == (f == "ipv6")], \
+                f"{f}: the pod's own packets never reached the router: {cap.lines}"
+    finally:
+        delete_pod_now(cluster, NS, peer)
+
+
+def neigh_state(host: str, address: str) -> str:
+    """The neighbour entry's state for address, "" without one."""
+    out = ssh(host, f"ip -6 neigh show to {shlex.quote(address)}", check=False).split()
+    return out[-1] if out else ""
+
+
+def test_ipv6_neighbours_stay_reachable_under_the_output_drop(cluster: Cluster, node_ips: Dict[str, str],
+                                                              router: Router, env: Env, agent_metrics) -> None:
+    """out_src (D20) drops what the holder sources from an egress address,
+    but for its own NS and NA (hop limit 255) and replies. Under a flow
+    from the egress IPv6 address, the router's entry for it and the
+    holder's for the router are flushed: both resolve again, the holder
+    answering from the egress address, and through 75 s (past the
+    reachable time and a probe cycle) neither fails; the flow never stops
+    for more than 1 s and out_src drops nothing."""
+    h = holder(cluster, env.v6)
+    hip = node_ips[h]
+    iface = router.interface_for_subnet(env.sub.v4.split("/")[0])
+    pod = client_pod(cluster)
+    secs = 100
+    load = run_load(cluster, router, pod.metadata.name, [env.local_dst6], secs)
+    time.sleep(10)
+    before = drop_counts(agent_metrics, [h])
+    states: Dict[str, List[str]] = {"router": [], h: []}
+    with router.capture(iface, f"icmp6 and ip6[40] == 136 and src host {env.v6}", seconds=200) as cap:
+        ssh(router.host, f"sudo ip -6 neigh flush to {env.v6}")
+        ssh(hip, f"sudo ip -6 neigh flush to {env.local_dst6}")
+        end = time.time() + 75
+        while time.time() < end:
+            states["router"].append(neigh_state(router.host, env.v6))
+            states[h].append(neigh_state(hip, env.local_dst6))
+            time.sleep(1)
+    res = load()
+    res.assert_tcp_survived(env.local_dst6, secs)
+    for who, seen in states.items():
+        assert "FAILED" not in seen, f"{who}: {seen}"
+        assert not any(a == b == "INCOMPLETE" for a, b in zip(seen, seen[1:])), f"{who} unresolved: {seen}"
+        assert seen[-1] in ("REACHABLE", "STALE", "DELAY", "PROBE"), f"{who}: {seen}"
+    assert cap.count() >= 1, f"no NA from {env.v6} reached the router"
+    assert max(res.gaps(env.local_dst6)) <= 1.0, f"flows stopped: {res.gaps(env.local_dst6)}"
+    got = drop_counts(agent_metrics, [h])
+    assert got[(h, "out_src", "ipv6")] == before[(h, "out_src", "ipv6")], "out_src dropped IPv6 packets"
+    print(f"{h}: router {sorted(set(states['router']))}, holder {sorted(set(states[h]))}; {cap.count()} NAs")
+
+
+# --------------------------------------------------- critic checks (step 6)
+
+def moves_filter(addrs: List[str]) -> str:
+    """A capture filter for what an egress address must never source while
+    it moves: a TCP RST, or ICMP/ICMPv6 other than neighbour discovery."""
+    src = " or ".join(f"src host {a}" for a in addrs)
+    return (f"({src}) and ((ip and tcp and tcp[tcpflags] & tcp-rst != 0) or "
+            "(ip6 and ip6[6] == 6 and ip6[53] & 4 != 0) or icmp or "
+            "(icmp6 and ip6[40] != 135 and ip6[40] != 136))")
+
+
+def syn_sources(cluster: Cluster, router: Router, pod: str, dst: str) -> List[str]:
+    """The source addresses of the SYNs the router sees while `pod` (in NS)
+    tries to connect to dst:22."""
+    with router.capture("any", talk_filter(router, dst), seconds=60) as cap:
+        pod_exec(cluster, pod, CONNECT.format(dst) + " 2>/dev/null; true")
+        time.sleep(1)
+    return sorted({s for s, _, _ in router_syns(cap.lines)})
+
+
+def egress_address_spec(cluster: Cluster, address: str) -> dict:
+    for o in cluster.custom.list_namespaced_custom_object(GROUP, VERSION, cluster.purelb_namespace,
+                                                         "egressaddresses")["items"]:
+        if (o.get("spec") or {}).get("address") == address:
+            return o["spec"]
+    return {}
+
+
+def tunnel_mtu(cluster: Cluster, node_ips: Dict[str, str], node: str, inner6: bool) -> int:
+    """The tunnel's path MTU from node for an inner family (D13): its
+    underlay device's MTU less Geneve (8), UDP (8) and the outer IP header
+    (20, IPv6 40), and the inner Ethernet header (14) in L2 mode. The outer
+    family is the one pl_steer picks (datapath.PathMTU): IPv4 for IPv4
+    where both nodes have an IPv4 underlay, else IPv6 where both have IPv6.
+    A collect-metadata device's own MTU (65465) says nothing about the
+    path."""
+    states = node_states(cluster)
+
+    def cap(n: str) -> dict:
+        return ((states.get(n) or {}).get("status") or {}).get("capability") or {}
+    peer = next(n for n in sorted(node_ips) if n != node)
+    mine, theirs = cap(node).get("underlay") or {}, cap(peer).get("underlay") or {}
+    outer6 = not (not inner6 and mine.get("ipv4") and theirs.get("ipv4")) and bool(mine.get("ipv6") and theirs.get("ipv6"))
+    dst = theirs.get("ipv6") if outer6 else (theirs.get("ipv4") or node_ips[peer])
+    dev = ssh(node_ips[node], f"ip -o route get {dst} | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p'").strip()
+    mtu = int(ssh(node_ips[node], f"cat /sys/class/net/{dev}/mtu").strip())
+    return mtu - 16 - (40 if outer6 else 20) - (14 if cap(node).get("tunnelEncapsulation") == "L2" else 0)
+
+
+# A raw TCP SYN to dst:22 from the pod's address, advertising MSS argv[2]
+# (three, from three source ports).
+SYN = """
+import socket, struct, sys
+dst, mss = sys.argv[1], int(sys.argv[2])
+v6 = ":" in dst
+fam = socket.AF_INET6 if v6 else socket.AF_INET
+p = socket.socket(fam, socket.SOCK_DGRAM)
+p.connect((dst, 22))
+src = p.getsockname()[0]
+def pton(a):
+    return socket.inet_pton(fam, a)
+def csum(b):
+    b += b"\\0" * (len(b) % 2)
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b)); s = (s >> 16) + (s & 0xffff); s += s >> 16
+    return ~s & 0xffff
+s = socket.socket(fam, socket.SOCK_RAW, socket.IPPROTO_RAW)
+for sport in (43210, 43211, 43212):
+    tcp = struct.pack("!HHIIBBHHH", sport, 22, 1, 0, 6 << 4, 0x02, 64240, 0, 0) + struct.pack("!BBH", 2, 4, mss)
+    pseudo = pton(src) + pton(dst) + (struct.pack("!IxxxB", len(tcp), 6) if v6 else struct.pack("!xBH", 6, len(tcp)))
+    tcp = tcp[:16] + struct.pack("!H", csum(pseudo + tcp)) + tcp[18:]
+    if v6:
+        pkt = struct.pack("!IHBB16s16s", 0x60000000, len(tcp), 6, 64, pton(src), pton(dst)) + tcp
+    else:
+        h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, pton(src), pton(dst))
+        pkt = h[:10] + struct.pack("!H", csum(h)) + h[12:] + tcp
+    s.sendto(pkt, (dst, 0))
+print("sent")
+"""
+
+
+def test_syns_are_clamped_to_the_slots_path_mtu(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                env: Env) -> None:
+    """D13: a SYN advertising a full-size MSS (1460, 1440 for IPv6, as on
+    a 1500-byte link) leaves with its slot's: the path MTU, min(the
+    tunnel's, the address's pool MTU), less 40 for IPv4 and 60 for IPv6.
+    The pod on the local address's holder (direct path) and on another
+    node (the tunnel), to a local and a routed address in each family."""
+    h = holder(cluster, env.v4)
+    other = next(n for n in sorted(node_ips) if n != h)
+    me = my_address(router.host)
+    try:
+        for node in (h, other):
+            pin_pod(cluster, node=node)
+            pod = wait_until(lambda n=node: (lambda p: p if p.spec.node_name == n else None)(client_pod(cluster)),
+                             timeout=180, description=f"the pod on {node}")
+            eg0s = {False: tunnel_mtu(cluster, node_ips, node, False), True: tunnel_mtu(cluster, node_ips, node, True)}
+            for addr, dst in ((env.v4, env.local_dst4), (env.v6, env.local_dst6),
+                              (env.r4, env.routed_dst4), (env.r6, env.routed_dst6)):
+                eg0 = eg0s[":" in addr]
+                wait_until(lambda a=addr, n=node: node_slice(cluster, n, a), timeout=120,
+                           description=f"{node}'s Active slice of {addr}")
+                pool = int(egress_address_spec(cluster, addr).get("poolMTU") or 0)
+                mtu = min(eg0, pool) if pool else eg0
+                want = mtu - (60 if ":" in addr else 40)
+                big = 1440 if ":" in addr else 1460
+                with router.capture("any", f"tcp dst port 22 and src host {addr} and not src host {me}",
+                                    seconds=60) as cap:
+                    out = pod_exec(cluster, pod.metadata.name, f"python3 -c {shlex.quote(SYN)} {dst} {big}")
+                    assert "sent" in out, out[-500:]
+                    time.sleep(1)
+                got = sorted({int(m) for m in re.findall(r"mss (\d+)", cap.text)})
+                assert got == [want], f"{addr} from {node}: SYNs left with MSS {got}, want {want} " \
+                                      f"(tunnel path {eg0}, pool {pool}): {cap.lines[:3]}"
+    finally:
+        pin_pod(cluster)
+
+
+# From the pod: UDP to link and site multicast, the limited broadcast and
+# the local subnet's directed broadcast (argv[1]), each 10 times.
+MCAST = """
+import socket, sys
+bcast = sys.argv[1]
+idx = socket.if_nametoindex("eth0")
+for dst in ("224.0.0.251", "239.1.2.3", "255.255.255.255", bcast):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    for _ in range(10):
+        s.sendto(b"purelb-e2e", (dst, 5353))
+for dst in ("ff02::fb", "ff05::2"):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, idx)
+    for _ in range(10):
+        s.sendto(b"purelb-e2e", (dst, 5353, 0, idx))
+print("sent")
+"""
+
+
+def test_multicast_and_broadcast_never_leave_as_egress(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                      env: Env) -> None:
+    """Design 6.3: multicast, the limited broadcast and a directed broadcast
+    from a selected pod (whose local policy takes every destination) are
+    never translated: nothing sourced from an egress address reaches the
+    router, on the local pool's subnet or anywhere. From a pod on the local
+    address's holder (its traffic leaves directly), on another node of the
+    local pool's subnet, and on a node of another subnet, to which that
+    subnet's broadcast is an ordinary address (tunnelled to the holder,
+    which drops it and counts it as `broadcast`)."""
+    bcast = str(ipaddress.ip_network(env.sub.v4, strict=False).broadcast_address)
+    addrs = [env.v4, env.v6, env.r4, env.r6]
+    subnet = ipaddress.ip_network(env.sub.v4, strict=False)
+    h = holder(cluster, env.v4)
+
+    def attached(n: str) -> bool:  # any of its interfaces on the subnet (a node may be dual-homed)
+        return any(ipaddress.ip_interface(a).ip in subnet for a in
+                   ssh(node_ips[n], "ip -4 -o addr show | awk '{print $4}'").split())
+    on = sorted(n for n in node_ips if n != h and attached(n))
+    off = sorted(n for n in node_ips if not attached(n))
+    if not on or not off:
+        pytest.skip("needs another node on the local pool's subnet and a node on another")
+    try:
+        for node in (h, on[0], off[0]):
+            pin_pod(cluster, node=node)
+            pod = wait_until(lambda n=node: (lambda p: p if p.spec.node_name == n else None)(client_pod(cluster)),
+                             timeout=180, description=f"the pod on {node}")
+            # Its traffic is translated (else nothing could leak): the
+            # node's slice is Active and a connection leaves from the address.
+            wait_until(lambda n=node: node_slice(cluster, n, env.v4), timeout=120,
+                       description=f"{node}'s Active slice of {env.v4}")
+            wait_until(lambda: env.v4 in syn_sources(cluster, router, pod.metadata.name, env.local_dst4), timeout=120,
+                       interval=3, description=f"from {node}: SYNs to {env.local_dst4} from {env.v4}")
+            dropped = metrics.scrape_node(node_ips[h]).counter(DATAPATH, reason="broadcast", family="ipv4")
+            # (ARP: the holder answering for its address is no leak.)
+            with router.capture("any", "(" + " or ".join(f"src host {a}" for a in addrs) + ") and not tcp and not arp",
+                                seconds=60) as cap:
+                out = pod_exec(cluster, pod.metadata.name, f"python3 -c {shlex.quote(MCAST)} {bcast}")
+                assert "sent" in out, out[-500:]
+                time.sleep(3)
+            assert cap.count() == 0, f"from {node}: multicast or broadcast left from an egress address: {cap.lines[:5]}"
+            if node in off:
+                # Its 10 directed broadcasts reached the holder as transit.
+                wait_until(lambda: metrics.scrape_node(node_ips[h]).counter(DATAPATH, reason="broadcast", family="ipv4")
+                           >= dropped + 10, timeout=60, interval=3,
+                           description=f"{h} counting {node}'s directed broadcasts as dropped")
+    finally:
+        pin_pod(cluster)
+
+
+def test_a_static_pod_leaves_from_its_address(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                              env: Env) -> None:
+    """A static pod (a kubelet manifest; its mirror pod is what the API
+    shows) selected by an Egress: its traffic leaves from the policy's
+    address, its sandbox is recorded, and it isn't reported unrecorded."""
+    cp = control_plane(cluster)
+    node = sorted(n for n in node_ips if n not in cp)[-1]
+    host = node_ips[node]
+    manifest_dir = ssh(host, "sudo awk '/^staticPodPath:/ {print $2}' /var/lib/kubelet/config.yaml").strip()
+    assert manifest_dir, f"{node}'s kubelet has no staticPodPath"
+    path = f"{manifest_dir}/egress-e2e-static.yaml"
+    mirror = f"egress-e2e-static-{node}"
+    labels = {"app": "egress-e2e-static"}
+    policy = {"apiVersion": "purelb.io/v2", "kind": "Egress", "metadata": {"name": "static", "namespace": NS},
+              "spec": {"serviceGroup": ROUTED_SG, "podSelector": {"matchLabels": labels}, "priority": 20,
+                       "destinations": {"include": [{"cidrs": [f"{env.routed_dst4}/32", f"{env.routed_dst6}/128"]}]}}}
+    cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", policy)
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "egress-e2e-static", "namespace": NS, "labels": labels},
+           "spec": {"terminationGracePeriodSeconds": 1,
+                    "containers": [{"name": "c", "image": backend.IMAGE, "command": ["python3", "-c", TALK, env.routed_dst4]}]}}
+    try:
+        addrs = wait_until(lambda: (lambda a: a if len(a) == 2 else None)(policy_addresses(cluster, "static")),
+                           timeout=120, description="the static policy's addresses")
+        ssh(host, f"sudo tee {path} > /dev/null <<'EOF'\n{json.dumps(pod)}\nEOF")
+        wait_until(lambda: running(cluster, NS, mirror), timeout=180, description=f"the mirror pod {mirror} running")
+        wait_until(lambda: node_slice(cluster, node, addrs["IPv4"]), timeout=120,
+                   description=f"{node}'s Active slice of {addrs['IPv4']}")
+
+        def leaves() -> bool:
+            with router.capture("any", talk_filter(router, env.routed_dst4), seconds=30) as cap:
+                time.sleep(4)
+            return addrs["IPv4"] in {s for s, _, _ in router_syns(cap.lines)}
+        wait_until(leaves, timeout=90, interval=2, description=f"the static pod's SYNs from {addrs['IPv4']}")
+        assert records_of(host, mirror), f"no sandbox record for {mirror} on {node}"
+        assert not unrecorded_events(cluster, NS, mirror), f"{mirror} reported as unrecorded"
+    finally:
+        ssh(host, f"sudo rm -f {path}", check=False)
+        wait_until(lambda: not any(p.metadata.name == mirror for p in cluster.core.list_namespaced_pod(NS).items),
+                   timeout=120, description=f"{mirror} gone")
+        cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", "static")
+
+
+SREF = Usage("sref", "routed", "inherit", DUAL)
+SREF_INDEX = 16  # past every USAGES row's ranges
+
+
+@pytest.mark.parametrize("failure", ["FailClosed", "FailOpen"])
+def test_a_service_ref_follows_its_service(cluster: Cluster, router: Router, env: Env, failure: str) -> None:
+    """A serviceRef (Inherit) policy through each change to its Service
+    (§5.8). It leaves from the Service's address while the Service is a
+    LoadBalancer with a selector, following it to new addresses (back from
+    ClusterIP, pinned elsewhere in its pool), through externalTrafficPolicy
+    Local and a sharing key. With no selector, as a ClusterIP and deleted,
+    the policy reports why (Contained=False) and nothing leaves from the
+    address; the policy then selects no pod, so under either failure policy
+    the pod's traffic leaves as unselected traffic does (from its node), not
+    dropped: whoever can change the Service can relabel the pods out of any
+    policy, so holding them would protect nothing."""
+    u, name = SREF, f"u-{SREF.name}"
+    group = usage_group(u, SREF_INDEX, env.sub)
+    pools = {"IPv4": group["spec"]["remote"]["v4pool"]["pool"], "IPv6": group["spec"]["remote"]["v6pool"]["pool"]}
+    cluster.apply_cr(group)
+    cluster.core.create_namespaced_service(NS, usage_service(u))
+    usage_workload(cluster, u)
+    pol = usage_policy(u, usage_dsts(u, env))
+    pol["spec"]["failurePolicy"] = failure
+    cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", pol)
+    dsts = usage_dsts(u, env)
+
+    def pod() -> str:
+        return wait_until(lambda: next((p.metadata.name for p in cluster.core.list_namespaced_pod(
+            NS, label_selector=f"usage={u.name}").items if p.status.phase == "Running" and
+            p.metadata.deletion_timestamp is None), None), timeout=180, description="the sref pod running")
+
+    def svc_addrs() -> Dict[str, str]:
+        try:
+            s = cluster.core.read_namespaced_service(name, NS)
+        except ApiException:
+            return {}
+        return {("IPv6" if ":" in i.ip else "IPv4"): i.ip for i in (s.status.load_balancer.ingress or [])}
+
+    def follows(step: str) -> Dict[str, str]:
+        got = wait_until(lambda: (lambda a: a if len(a) == 2 and policy_addresses(cluster, name) == a and
+                                  policy_condition(cluster, name, "Contained")[0] == "True" else None)(svc_addrs()),
+                         timeout=120, description=f"{step}: the policy on the Service's addresses")
+        for f, a in got.items():
+            wait_until(lambda f=f, a=a: a in syn_sources(cluster, router, pod(), dsts[f]), timeout=90, interval=3,
+                       description=f"{step}: SYNs to {dsts[f]} from {a}")
+        return got
+
+    def lost(step: str, reason: str, old: Dict[str, str]) -> None:
+        wait_until(lambda: policy_condition(cluster, name, "Contained") == ("False", reason), timeout=120,
+                   description=f"{step}: Contained=False {reason}")
+        for f in ("IPv4", "IPv6"):
+            srcs = syn_sources(cluster, router, pod(), dsts[f])
+            assert old[f] not in srcs, f"{step}: SYNs still from {old[f]}"
+            assert srcs, f"{step}: {failure}, unselected, but the pod's SYNs didn't leave"
+
+    def other(f: str, a: str) -> str:
+        first, last = pools[f].split("-")
+        return last if a == first else first
+    try:
+        a = follows("created")
+        cluster.core.patch_namespaced_service(name, NS, {"spec": {"selector": None}})
+        lost("no selector", "ServiceHasNoSelector", a)
+        cluster.core.patch_namespaced_service(name, NS, {"spec": {"selector": {"usage": u.name}}})
+        a = follows("selector back")
+
+        cluster.core.patch_namespaced_service(name, NS, {"spec": {"type": "ClusterIP"}})
+        lost("ClusterIP", "ServiceNotLoadBalancer", a)
+        moved = {f: other(f, a[f]) for f in a}
+        cluster.core.patch_namespaced_service(name, NS, {
+            "metadata": {"annotations": {"purelb.io/addresses": f"{moved['IPv4']},{moved['IPv6']}"}},
+            "spec": {"type": "LoadBalancer"}})
+        a = follows("LoadBalancer again, pinned elsewhere")
+        assert a == moved, f"the Service came back on {a}, pinned to {moved}"
+
+        cluster.core.patch_namespaced_service(name, NS, {"spec": {"externalTrafficPolicy": "Local"}})
+        follows("externalTrafficPolicy Local")
+        cluster.core.patch_namespaced_service(name, NS, {"metadata": {"annotations": {"purelb.io/allow-shared-ip": "sref"}}})
+        follows("a sharing key")
+
+        cluster.core.delete_namespaced_service(name, NS)
+        lost("deleted", "ServiceNotFound", a)
+    finally:
+        cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", name)
+        cluster.apps.delete_namespaced_deployment(name, NS)
+        try:
+            cluster.core.delete_namespaced_service(name, NS)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+        wait_until(lambda: not any(e["metadata"]["name"] == name for e in cluster.custom.list_namespaced_custom_object(
+            GROUP, VERSION, NS, "egresses")["items"]), timeout=420, interval=5, description=f"{name} gone")
+        cluster.delete_cr("servicegroup", usage_group_name(u))
+
+
+def test_flows_survive_an_agent_restart(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                        env: Env) -> None:
     """The pod on the node holding the local IPv4 address, which also
     advertises the routed ones, its flows direct: restarting that node's
     agent repoints its slots through the tunnel to the holders that remain
     before withdrawing (D7); the pod's routed pings keep going, its local
     ones lose only the address's two takeovers (off the node with its
     Lease, back with the next agent); the next agent takes the node's
-    addresses and direct paths back."""
+    addresses and direct paths back. Throughout, none of the pod's packets
+    reaches the router from anything but its egress addresses: a datagram
+    every 5 ms to each destination shows a window of even a few tens of
+    milliseconds (found on netkit: the new agent's first apply, before
+    the pods were planned, turned off the stage's lookup of pods by source
+    address, and their packets left untranslated, rewritten by the CNI's
+    masquerade to the node's address, until the pods were planned)."""
     h = holder(cluster, env.v4)
     pin_pod(cluster, node=h)
     try:
@@ -1122,41 +2808,1204 @@ def test_flows_survive_an_agent_restart(cluster: Cluster, node_ips: Dict[str, st
                          description=f"the pod on {h}")
         wait_until(lambda: all(node_slice(cluster, h, a) for a in (env.v4, env.r4, env.r6)), timeout=120,
                    description=f"{h}'s Active slices")
-        log = follow_log(cluster, h)
-        pings = {name: in_background(lambda cmd=cmd: pod_exec(cluster, pod.metadata.name, cmd, timeout=90))
-                 for name, cmd in (("local IPv4", f"ping -i 0.2 -w 25 {env.local_dst4}"),
-                                   ("routed IPv4", f"ping -i 0.2 -w 25 {env.routed_dst4}"),
-                                   ("routed IPv6", f"ping -6 -i 0.2 -w 25 {env.routed_dst6}"))}
-        time.sleep(5)
-        old = agent_pod(cluster, h)
-        cluster.core.delete_namespaced_pod(old.metadata.name, cluster.purelb_namespace)
-        text = log()
-        repointed = {}
-        for ln in text.splitlines():
-            if '"op":"egressRepoint"' in ln and '"slot"' in ln:
-                m = json.loads(ln)
-                repointed[m["address"]] = m["holders"]
-        for a in (env.v4, env.r4, env.r6):
-            assert a in repointed, f"{a}'s slot not repointed: {repointed}\n{text[-2000:]}"
-            assert repointed[a] and h not in repointed[a], f"{a} repointed to {repointed[a]}"
-        for name, result in pings.items():
-            out = result()
-            gaps = ping_gaps(out)
-            if name.startswith("routed"):
-                # A routed address doesn't move: the repoint carries it.
-                assert ping_lost(out) <= 1, f"{name}: lost {gaps} (0.2 s apart; agent deleted at seq ~25)"
-            else:
-                # A local address moves off the node with its Lease and back
-                # when the next agent rejoins: two takeovers, as an LB
-                # address's (user, 2026-11-02), each bounded.
-                assert len(gaps) <= 2 and all(b - a + 1 <= 15 for a, b in gaps), \
-                    f"{name}: lost {gaps} (0.2 s apart): more than two takeovers of up to 3 s"
+        port = next(_ECHO_PORTS)
+        dsts = [env.local_dst4, env.routed_dst4, env.routed_dst6]
+        mine = [env.v4, env.v6, env.r4, env.r6]
+        with router.capture("any", leak_filter(port, mine), seconds=120) as leaks, \
+                router.capture("any", f"udp dst port {port} and dst host {env.routed_dst4} and src host {env.r4}",
+                               seconds=120) as sent:
+            flood = in_background(lambda: pod_exec(
+                cluster, pod.metadata.name, f"python3 -c {shlex.quote(FLOOD)} 40 {port} {' '.join(dsts)}",
+                timeout=100), wait=120)
+            log = follow_log(cluster, h)
+            pings = {name: in_background(lambda cmd=cmd: pod_exec(cluster, pod.metadata.name, cmd, timeout=90))
+                     for name, cmd in (("local IPv4", f"ping -i 0.2 -w 25 {env.local_dst4}"),
+                                       ("routed IPv4", f"ping -i 0.2 -w 25 {env.routed_dst4}"),
+                                       ("routed IPv6", f"ping -6 -i 0.2 -w 25 {env.routed_dst6}"))}
+            time.sleep(5)
+            old = agent_pod(cluster, h)
+            cluster.core.delete_namespaced_pod(old.metadata.name, cluster.purelb_namespace)
+            text = log()
+            repointed = {}
+            for ln in text.splitlines():
+                if '"op":"egressRepoint"' in ln and '"slot"' in ln:
+                    m = json.loads(ln)
+                    repointed[m["address"]] = m["holders"]
+            for a in (env.v4, env.r4, env.r6):
+                assert a in repointed, f"{a}'s slot not repointed: {repointed}\n{text[-2000:]}"
+                assert repointed[a] and h not in repointed[a], f"{a} repointed to {repointed[a]}"
+            for name, result in pings.items():
+                out = result()
+                gaps = ping_gaps(out)
+                if name.startswith("routed"):
+                    # A routed address doesn't move: the repoint carries it.
+                    assert ping_lost(out) <= 1, f"{name}: lost {gaps} (0.2 s apart; agent deleted at seq ~25)"
+                else:
+                    # A local address moves off the node with its Lease and back
+                    # when the next agent rejoins: two takeovers, as an LB
+                    # address's (user, 2026-11-02), each bounded.
+                    assert len(gaps) <= 2 and all(b - a + 1 <= 15 for a, b in gaps), \
+                        f"{name}: lost {gaps} (0.2 s apart): more than two takeovers of up to 3 s"
+            flooded = flood()
+        assert flooded.strip().startswith("sent"), f"the pod's sender: {flooded[-500:]}"
+        # The capture saw the sender's traffic, so an empty leak capture means none leaked.
+        assert sent.count() > 1000, f"the router saw {sent.count()} of the sender's datagrams to {env.routed_dst4}"
+        assert leaks.count() == 0, \
+            f"{leaks.count()} of the pod's packets left from no egress address across the restart: {leaks.lines[:5]}"
+        print(f"{h}: agent restarted; {sent.count()} datagrams to {env.routed_dst4} from {env.r4}, none untranslated")
         wait_until(lambda: (lambda p: p is not None and p.metadata.name != old.metadata.name and
                             p.status.phase == "Running")(agent_pod(cluster, h)), timeout=120,
                    description=f"{h}'s new agent")
         wait_until(lambda: announcers(cluster, env.v4) == [h], timeout=120, description=f"{h} holding {env.v4} again")
+        # Restart convergence (Verification 4): from the new agent's synced
+        # caches to its first full apply, at most 2 s.
+        conv = wait_until(lambda: next((json.loads(ln) for ln in agent_log(cluster, h).splitlines()
+                                        if '"msg":"datapath converged since the caches synced"' in ln), None),
+                          timeout=60, description=f"{h}'s new agent logging its convergence")
+        synced = next((json.loads(ln) for ln in agent_log(cluster, h).splitlines()
+                       if '"msg":"egress caches synced"' in ln), {})
+        print(f"GATE restart_convergence_cluster {go_seconds(conv['converged']) * 1000:.1f} ms "
+              f"(caches synced in {synced.get('sync')})")
+        assert go_seconds(conv["converged"]) <= 2.0, f"{h}: converged {conv['converged']} after its caches synced"
     finally:
         pin_pod(cluster)
+
+
+def node_back(cluster: Cluster, node: str, ip: str, boot: str, after: float) -> None:
+    """Wait for a node that was down to have booted again (a new boot id),
+    its agent's containers started since `after` and ready, and the node
+    egress-capable. Its EgressNodeState and its pods' container statuses
+    say capable and ready throughout: nothing rewrites a dead node's."""
+    wait_until(lambda: (lambda b: b and b != boot)(
+        ssh(ip, "cat /proc/sys/kernel/random/boot_id", timeout=10, check=False).strip()),
+        timeout=600, interval=10, description=f"{node} booted again")
+    def fresh(p) -> bool:  # noqa: ANN001
+        return p is not None and bool(p.status.container_statuses) and all(
+            c.ready and c.state.running and c.state.running.started_at.timestamp() > after
+            for c in p.status.container_statuses)
+    wait_until(lambda: fresh(agent_pod(cluster, node)), timeout=300, interval=5,
+               description=f"{node}'s agent restarted and ready")
+    wait_until(lambda: egress.capable_nodes(cluster).get(node), timeout=120, interval=5,
+               description=f"{node} egress-capable")
+
+
+@dataclass
+class CrashPool:
+    v4: str  # a local pool's addresses on a subnet of workers
+    v6: str
+    dst4: str  # the router's addresses on that subnet, which they serve
+    dst6: str
+
+
+@pytest.fixture(scope="module")
+def crash_pool(cluster: Cluster, topo: topology.Topology, router: Router, env: Env) -> CrashPool:
+    """A local pool whose holder can be crashed: env's when its subnet has
+    two workers, else its own on a subnet that has (CRASH_SG), with an
+    Egress taking the router's addresses there."""
+    w = worker_subnet(topo, cluster)
+    if w is None:
+        pytest.skip("needs a subnet with IPv6 and two nodes that don't run the control plane")
+    if w.v4 == env.sub.v4:
+        return CrashPool(env.v4, env.v6, env.local_dst4, env.local_dst6)
+    dst4, dst6 = router_addresses(router, router.interface_for_subnet(w.v4.split("/")[0]))
+    cluster.apply_cr(sg_body(CRASH_SG, {"local": {
+        "v4pool": {"name": "crash", "pool": w.egress_pool, "subnet": w.v4, "aggregation": "default"},
+        "v6pool": {"name": "crash6", "pool": w.egress_pool_v6, "subnet": w.v6, "aggregation": "default"}}}))
+    cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", egress_body(
+        "crash", CRASH_SG, [f"{dst4}/32", f"{dst6}/128"], priority=20))
+    got = wait_until(lambda: (lambda a: a if len(a) == 2 else None)(policy_addresses(cluster, "crash")),
+                     timeout=120, description="the crash policy's two addresses")
+    for a in got.values():
+        wait_until(lambda a=a: len(announcers(cluster, a)) == 1, timeout=120, description=f"one holder of {a}")
+    return CrashPool(got["IPv4"], got["IPv6"], dst4, dst6)
+
+
+# The shipped lease (PURELB_LEASE_DURATION): a crashed holder's addresses
+# move once its Lease has expired.
+LEASE = 10
+
+
+@pytest.mark.requires("power")
+@pytest.mark.parametrize("bfd", [True, False], ids=["with-bfd", "without-bfd"])
+def test_a_crashed_holder_and_advertiser(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env,
+                                         crash_pool: CrashPool, agent_metrics, bfd: bool) -> None:
+    """A node holding a local address, and advertising the routed ones,
+    crashes (powers itself off: nothing withdrawn, no Lease deleted) under
+    a load of long-lived flows from a pod on another node (D1, D7). Every
+    TCP connection survives (the pod node keeps the flows' state). The
+    local address moves once the node's Lease expires: its flows stop for
+    at most the lease plus 3 s (IPv6 plus DAD). The routed flows whose
+    replies the router sent through the node stop until the router drops
+    its paths: with BFD within 3 s, without it at the BGP hold time. The
+    new holder logs the placement and counts the replies it carries. A
+    node whose Lease is gone isn't a tunnel peer, so isn't counted down.
+    Powered on again, the node is egress-capable and, with BFD, its BFD
+    session comes back."""
+    # Never the control plane: crashing it takes the API down, and every
+    # case after with it (found on a one-subnet cluster, where env's pool is
+    # the crash pool and its holder may be the control plane). Either
+    # address will do, the variant's family first.
+    cp = control_plane(cluster)
+    crashed = next((a for a in ((crash_pool.v4, crash_pool.v6) if bfd else (crash_pool.v6, crash_pool.v4))
+                    if holder(cluster, a) not in cp), None)
+    if crashed is None:
+        pytest.skip(f"the control plane holds both crash pool addresses ({', '.join(sorted(cp))}): crashing it takes the API down")
+    victim = holder(cluster, crashed)
+    assert victim not in cp, f"{victim} runs the control plane"
+    ip = node_ips[victim]
+    held = {a for a in (crash_pool.v4, crash_pool.v6) if announcers(cluster, a) == [victim]}
+    def global6(host: str) -> set:
+        return {a.split("/")[0] for a in nodes.addresses_on(host) if ":" in a and not a.startswith("fe80")}
+    mine = global6(ip)
+    every6 = set().union(*(global6(h) for h in node_ips.values()))
+
+    def bfd_up() -> Optional[bool]:
+        return next((up for p, up in router_bfd_up(router).items() if p in mine), None)
+    with_bfd = [(c["metadata"]["name"], i, nb["bfd"]) for c in bgp_configs(cluster)
+                for i, nb in enumerate(c["spec"].get("neighbors") or []) if (nb.get("bfd") or {}).get("enabled")]
+    if bfd and not (with_bfd and bfd_up()):
+        pytest.skip(f"no BFD session between the router and {victim}: needs BFD on both")
+    r4p, r6p = f"{env.r4}/32", ROUTED_V6[1]
+    removed: List[Tuple[str, int, dict]] = []
+    started = False
+    try:
+        if not bfd:
+            for name, i, spec in with_bfd:
+                cluster.custom.patch_namespaced_custom_object(
+                    "bgp.purelb.io", "v1", cluster.purelb_namespace, "configs", name,
+                    [{"op": "remove", "path": f"/spec/neighbors/{i}/bfd"}], _content_type="application/json-patch+json")
+                removed.append((name, i, spec))
+            # The router takes each node's BFD going away as BFD Down and
+            # resets that node's BGP session: wait for every one of them to
+            # be down and every BGP session back before measuring.
+            # This cluster's peers only: the router may serve other clusters.
+            ours = every6 | {a.split("/")[0] for h in node_ips.values() for a in nodes.addresses_on(h)
+                             if not a.startswith("fe80")}
+            wait_until(lambda: not any(up for p, up in router_bfd_up(router).items() if p in ours), timeout=120,
+                       description="every node's BFD session off")
+        wait_until(lambda: len(router.nexthops(r4p)) == len(node_ips) and
+                   len(set(router.bgp_peers()) & every6) == len(node_ips), timeout=180,
+                   description=f"every node's BGP session up and its path to {r4p} on the router")
+        time.sleep(10)
+        assert len(router.nexthops(r4p)) == len(node_ips), f"the router's paths to {r4p} still changing"
+        hold = router.hold_time(next(iter(mine & set(router.bgp_peers())), ""))
+        hops6 = len(router.nexthops(r6p))
+        pin_pod(cluster, avoid=victim)
+        pod = wait_until(lambda: (lambda p: p if p.spec.node_name != victim else None)(client_pod(cluster)),
+                         timeout=180, description=f"the pod off {victim}")
+        pn = pod.spec.node_name
+        wait_until(lambda: all(node_slice(cluster, pn, a) for a in (crash_pool.v4, crash_pool.v6, env.r4, env.r6)),
+                   timeout=120, description=f"{pn}'s Active slices")
+        secs = 50 if bfd else 150
+        routed, local = [env.routed_dst4, env.routed_dst6], {crash_pool.v4: crash_pool.dst4, crash_pool.v6: crash_pool.dst6}
+        load = run_load(cluster, router, pod.metadata.name, routed + list(local.values()), secs, n=16)
+        time.sleep(10)
+        boot = ssh(ip, "cat /proc/sys/kernel/random/boot_id").strip()
+        since = utcnow()
+        # The node powers off within milliseconds of the command, and ssh to
+        # it then hangs until its timeout: send it from a thread and time
+        # from the send.
+        def crash() -> None:
+            try:
+                ssh(ip, "sudo sh -c 'sync; echo o > /proc/sysrq-trigger'", timeout=10, check=False)
+            except subprocess.TimeoutExpired:
+                pass  # the node went before ssh returned
+        # Until the move and the drop are timed, not the load's end: closing
+        # its sockets may reset.
+        moving = router.capture("any", moves_filter([crash_pool.v4, crash_pool.v6, env.r4, env.r6]), seconds=200)
+        moves = moving.__enter__()
+        crashed_at = time.time()
+        threading.Thread(target=crash, daemon=True).start()
+        # The move and the router's drop are timed independently: either may
+        # come first.
+        new, moved, dropped = None, None, None
+        deadline = crashed_at + (60 if bfd else 150)
+        while (new is None or dropped is None) and time.time() < deadline:
+            if new is None:
+                new = next((n for n in announcers(cluster, crashed) if n != victim), None)
+                if new is not None:
+                    moved = time.time() - crashed_at
+            if dropped is None and ip not in router.nexthops(r4p) and len(router.nexthops(r6p)) < hops6:
+                dropped = time.time() - crashed_at
+            time.sleep(0.25)
+        moving.__exit__(None, None, None)
+        assert moves.count() == 0, f"an egress address sent a RST or ICMP while moving: {moves.lines[:5]}"
+        wait_until(lambda: power.status(victim) == "stopped", timeout=60, interval=1, description=f"{victim} off")
+        assert new is not None, f"no other node took {crashed} within {deadline - crashed_at:.0f} s"
+        assert dropped is not None, f"the router kept {victim}'s paths for {deadline - crashed_at:.0f} s"
+        res = load()
+        # Read while it still holds the address: once the node is back the
+        # address may move home, and an agent exports only what it holds.
+        # As the announcer when it tunnels them to another pod node, as the
+        # pod node when the pod is on it.
+        snap = agent_metrics(new)
+        returned = sum(snap.counter("purelb_egress_packets_total", ip=crashed, direction="return", role=r)
+                       for r in ("announcer", "pod_node"))
+    finally:
+        if power.status(victim) == "stopped":
+            power.start(victim)
+            started = True
+        for name, i, spec in removed:
+            cluster.custom.patch_namespaced_custom_object(
+                "bgp.purelb.io", "v1", cluster.purelb_namespace, "configs", name,
+                [{"op": "add", "path": f"/spec/neighbors/{i}/bfd", "value": spec}], _content_type="application/json-patch+json")
+        pin_pod(cluster)
+        if started:
+            node_back(cluster, victim, ip, boot, crashed_at)
+    print(f"{victim} crashed (the pod on {pn}): {crashed} moved to {new} after {moved:.1f} s; the router dropped its paths after "
+          f"{dropped:.1f} s ({'with' if bfd else 'without'} BFD)")
+    for d in routed + list(local.values()):
+        res.assert_tcp_survived(d, secs)
+    gaps = {d: res.gaps(d) for d in routed + list(local.values())}
+    for a, d in local.items():
+        bound = (LEASE + 3 + (2 if ":" in a else 0)) if a in held else 1.0
+        assert max(gaps[d]) <= bound, f"{a} (held by {victim}: {a in held}): flows stopped for {gaps[d]} s, bound {bound}"
+    # Without BFD the router keeps the paths until the hold time it
+    # negotiated with the node runs out.
+    bound = 3.0 if bfd else hold + 3.0
+    hit = [g for d in routed for g in gaps[d] if g >= 0.6]
+    assert hit, f"no routed flow's replies went through {victim}, so the case tested nothing: {gaps}"
+    for d in routed:
+        assert max(gaps[d]) <= bound, f"routed flows to {d} stopped for {gaps[d]} s, bound {bound}"
+    assert any(f'"ip":"{crashed}"' in ln and '"placeEgress"' in ln for ln in agent_log(cluster, new, since).splitlines()), \
+        f"{new} didn't log placing {crashed}"
+    assert returned > 0, f"{new} counted no replies to {crashed}"
+    assert agent_metrics(pn).value("purelb_egress_tunnel_peers_down") == 0, \
+        f"{pn} counts a tunnel peer down: a node whose Lease is gone isn't probed, and {victim} is back"
+    for a in (crash_pool.v4, crash_pool.v6):
+        wait_until(lambda a=a: len(announcers(cluster, a)) == 1, timeout=120, description=f"one holder of {a}")
+    if bfd:
+        wait_until(lambda: bfd_up(), timeout=180, description=f"{victim}'s BFD session up again")
+
+
+@pytest.mark.requires("power")
+def test_routed_advertisers_follow_their_selector(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                  env: Env, agent_metrics) -> None:
+    """D7 (option C): a routed group's advertisers are its live
+    announcerNodeSelector nodes. Narrowed to three, only they hold the
+    routed addresses on kube-lb0 (IPv4 a host route, IPv6 the aggregate)
+    and the router has three paths per family; every other node withdraws
+    and logs it. A pod on a node outside the selector leaves from the
+    addresses through the tunnel, steered among the three. Under a load of
+    long-lived flows: one advertiser's agent restarting (it withdraws
+    before its Lease goes, and its new agent's Lease is marked ready only
+    once its routed addresses are placed, so no pod node steers to it
+    sooner) stops routed flows for at most 1 s, or 5 s when it is the
+    only advertiser on its router interface (a router with strict uRPF
+    drops what it forwards until its BGP session is back); another
+    advertiser crashing stops the flows whose replies or tunnel went
+    through it until the router drops its paths (BFD) and the pod node
+    stops steering to it once its Lease has lapsed (the lease plus 3 s),
+    with no RST or ICMP from the addresses, while the other two keep
+    advertising. With the selector gone every node advertises again."""
+    cp = {nd.metadata.name for nd in cluster.nodes()
+          if "node-role.kubernetes.io/control-plane" in (nd.metadata.labels or {})}
+    workers = sorted(n for n in node_ips if n not in cp)
+    if len(node_ips) < 4 or len(workers) < 3:
+        pytest.skip("needs four nodes, three of them not running the control plane")
+    pn = workers[-1]  # the pod's node, outside the selector
+    two = workers[:2]  # advertisers to restart and to crash
+    sel = sorted(two + [next(n for n in sorted(node_ips) if n not in two and n != pn)])
+    alloc = {p.spec.node_name for p in cluster.core.list_namespaced_pod(
+        cluster.purelb_namespace, label_selector="app=purelb,component=allocator").items}
+    victim = next((n for n in two if n not in alloc), two[-1])
+    restart = next(n for n in two if n != victim)
+    ip = node_ips[victim]
+
+    def global6(host: str) -> set:
+        return {a.split("/")[0] for a in nodes.addresses_on(host) if ":" in a and not a.startswith("fe80")}
+    mine = global6(ip)
+    # Every IPv4 address of the victim: the router's path may name any
+    # (it may be dual-homed).
+    mine4 = {a.split("/")[0] for a in nodes.addresses_on(ip) if ":" not in a}
+
+    def bfd_up() -> Optional[bool]:
+        return next((up for p, up in router_bfd_up(router).items() if p in mine), None)
+    if not bfd_up():
+        pytest.skip(f"no BFD session between the router and {victim}: needs BFD on both")
+    r4p, r6p = f"{env.r4}/32", ROUTED_V6[1]
+    routed = [env.routed_dst4, env.routed_dst6]
+
+    def advertising(want: List[str]) -> bool:
+        return (len(router.nexthops(r4p)) == len(want) and len(router.nexthops(r6p)) == len(want) and
+                all((nodes.address_detail(node_ips[n], env.r4) is not None) == (n in want) and
+                    (nodes.address_detail(node_ips[n], env.r6) is not None) == (n in want) for n in node_ips))
+    sg = cluster.get_cr("servicegroup", ROUTED_SG)
+    sg["spec"]["egress"]["announcerNodeSelector"] = {"matchExpressions": [
+        {"key": "kubernetes.io/hostname", "operator": "In", "values": sel}]}
+    started, boot, crashed_at = False, "", 0.0
+    try:
+        since = utcnow()
+        cluster.apply_cr(sg)
+        wait_until(lambda: advertising(sel), timeout=180, interval=3,
+                   description=f"only {sel} advertising {env.r4} and {env.r6}")
+        paths4 = set(router.nexthops(r4p))
+        assert paths4 & mine4, f"the router's paths to {r4p} {paths4} don't include {victim} ({mine4})"
+        for n in node_ips:
+            if n in sel:
+                continue
+            text = agent_log(cluster, n, since)
+            for a in (env.r4, env.r6):
+                assert any('"op":"withdrawEgress"' in ln and f'"ip":"{a}"' in ln for ln in text.splitlines()), \
+                    f"{n} didn't log withdrawing {a}"
+
+        # D7's relay fraction (Verification 4), reported only: the pod on an
+        # advertiser, its flows leave direct and the router's ECMP returns
+        # each reply through any of the three; a reply reaching another
+        # advertiser comes back through the tunnel. Chance alone sends
+        # (k-1)/k of them that way, but ECMP hashes whole flows, so with 32
+        # flows the fraction's spread (about 0.08) is the router's hash of
+        # the load's ports, not the datapath: a bound of (k-1)/k + 0.10
+        # failed about one run in five with nothing wrong.
+        third = next(n for n in sel if n not in two)
+        pin_pod(cluster, node=third)
+        pod = wait_until(lambda: (lambda p: p if p.spec.node_name == third else None)(client_pod(cluster)),
+                         timeout=180, description=f"the pod on {third}")
+        wait_until(lambda: all(node_slice(cluster, third, a) for a in (env.r4, env.r6)), timeout=120,
+                   description=f"{third}'s Active slices")
+
+        def returns() -> Dict[Tuple[str, str, str], float]:
+            return {(n, r, f): agent_metrics(n).counter(DATAPATH, reason=r, family=f)
+                    for n in sel for r in ("to_tunnel", "owner_local") for f in ("ipv4", "ipv6")}
+        before = returns()
+        run_load(cluster, router, pod.metadata.name, routed, 30, n=32)()
+        after = returns()
+        k = len(sel)
+        for f in ("ipv4", "ipv6"):
+            relayed = sum(after[n, "to_tunnel", f] - before[n, "to_tunnel", f] for n in sel if n != third)
+            local = after[third, "owner_local", f] - before[third, "owner_local", f]
+            assert relayed + local > 0, f"no {f} reply counted on the advertisers"
+            frac = relayed / (relayed + local)
+            print(f"GATE relay_fraction_{f} {frac:.3f} (k={k}: {relayed:.0f} of {relayed + local:.0f} replies "
+                  f"through another advertiser; chance alone {(k - 1) / k:.3f}; reported, no budget)")
+        pin_pod(cluster, node=pn)
+        pod = wait_until(lambda: (lambda p: p if p.spec.node_name == pn else None)(client_pod(cluster)),
+                         timeout=180, description=f"the pod on {pn}")
+        wait_until(lambda: all(node_slice(cluster, pn, a) for a in (env.r4, env.r6)), timeout=120,
+                   description=f"{pn}'s Active slices")
+        steered = agent_metrics(pn).counter(DATAPATH, reason="steered", family="ipv4")
+
+        # An advertiser's agent restarts: it withdraws, then its Lease goes.
+        # Once its routed addresses are placed, pod nodes tunnel through it
+        # again; a router with strict reverse-path filtering drops what it
+        # forwards until its BGP session is back, unless another
+        # advertiser's path reaches the router on the same interface.
+        peers = set(router.bgp_peers())
+
+        def router_dev(n: str) -> Set[str]:
+            """The router interfaces of n's BGP sessions (where its paths point)."""
+            have = {a.split("/")[0] for a in nodes.addresses_on(node_ips[n])}
+            return {m.group(1) for a in have & peers
+                    for m in [re.search(r"\bdev (\S+)", ssh(router.host, f"ip route get {a}", check=False))] if m}
+        shared = router_dev(restart) & set().union(*(router_dev(n) for n in sel if n != restart))
+        restart_bound, restart_why = (1.0, "another advertiser reaches the router on the same interface") if shared else \
+            (5.0, "the only advertiser on its router interface: strict uRPF drops its traffic until its BGP session is back")
+        print(f"{restart}'s restart bound {restart_bound} s: {restart_why}")
+        secs = 60
+        load = run_load(cluster, router, pod.metadata.name, routed, secs, n=16)
+        time.sleep(10)
+        old = agent_pod(cluster, restart)
+        cluster.core.delete_namespaced_pod(old.metadata.name, cluster.purelb_namespace)
+        wait_until(lambda: (lambda p: p is not None and p.metadata.name != old.metadata.name and
+                            p.status.phase == "Running")(agent_pod(cluster, restart)), timeout=120,
+                   description=f"{restart}'s new agent")
+        res = load()
+        for d in routed:
+            res.assert_tcp_survived(d, secs)
+            assert max(res.gaps(d)) <= restart_bound, \
+                f"{restart}'s agent restarting: routed flows to {d} stopped for {res.gaps(d)} s ({restart_why})"
+        # The new agent marked its Lease ready only after placing the
+        # routed addresses: until then pod nodes didn't steer to it.
+        lines = agent_log(cluster, restart).splitlines()
+        marked = next((i for i, ln in enumerate(lines) if "marking the lease ready" in ln), None)
+        assert marked is not None, f"{restart}'s new agent never marked its Lease ready"
+        for a in (env.r4, env.r6):
+            placed = next((i for i, ln in enumerate(lines) if f'"ip":"{a}"' in ln and '"op":"placeEgress"' in ln), None)
+            assert placed is not None and placed < marked, f"{restart}: {a} not placed before the Lease was marked ready"
+        lease = cluster.coordination.read_namespaced_lease(f"purelb-node-{restart}", cluster.purelb_namespace)
+        assert (lease.metadata.annotations or {}).get("purelb.io/egress-ready") == "true", f"{restart}'s Lease isn't marked"
+        wait_until(lambda: agent_metrics(pn).counter(DATAPATH, reason="steered", family="ipv4") > steered,
+                   timeout=60, interval=3, description=f"{pn} steering its routed traffic into the tunnel")
+        wait_until(lambda: advertising(sel), timeout=180, interval=3, description=f"{sel} advertising again")
+
+        # Another advertiser crashes (powers off: nothing withdrawn, no
+        # Lease deleted).
+        secs = 50
+        load = run_load(cluster, router, pod.metadata.name, routed, secs, n=16)
+        time.sleep(10)
+        boot = ssh(ip, "cat /proc/sys/kernel/random/boot_id").strip()
+
+        def crash() -> None:
+            try:
+                ssh(ip, "sudo sh -c 'sync; echo o > /proc/sysrq-trigger'", timeout=10, check=False)
+            except subprocess.TimeoutExpired:
+                pass  # the node went before ssh returned
+        moving = router.capture("any", moves_filter([env.r4, env.r6]), seconds=120)
+        moves = moving.__enter__()
+        crashed_at = time.time()
+        threading.Thread(target=crash, daemon=True).start()
+        dropped = None
+        while dropped is None and time.time() < crashed_at + 60:
+            if not set(router.nexthops(r4p)) & mine4 and len(router.nexthops(r6p)) < len(sel):
+                dropped = time.time() - crashed_at
+            time.sleep(0.25)
+        rest = paths4 - mine4
+        kept4, kept6 = set(router.nexthops(r4p)), len(router.nexthops(r6p))
+        res = load()
+        moving.__exit__(None, None, None)
+        assert moves.count() == 0, f"a routed address sent a RST or ICMP: {moves.lines[:5]}"
+        wait_until(lambda: power.status(victim) == "stopped", timeout=60, interval=1, description=f"{victim} off")
+        assert dropped is not None, f"the router kept {victim}'s paths for 60 s"
+        assert kept4 == rest and kept6 == len(rest), \
+            f"the other advertisers' paths: IPv4 {kept4} (want {rest}), IPv6 {kept6}"
+    finally:
+        if power.status(victim) == "stopped":
+            power.start(victim)
+            started = True
+        sg = cluster.get_cr("servicegroup", ROUTED_SG)
+        sg["spec"]["egress"].pop("announcerNodeSelector", None)
+        cluster.apply_cr(sg)
+        pin_pod(cluster)
+        if started:
+            node_back(cluster, victim, ip, boot, crashed_at)
+    gaps = {d: res.gaps(d) for d in routed}
+    print(f"{victim} crashed (the pod on {pn}, advertisers {sel}): the router dropped its paths after {dropped:.1f} s; "
+          f"routed gaps {gaps}")
+    for d in routed:
+        res.assert_tcp_survived(d, secs)
+    hit = [g for d in routed for g in gaps[d] if g >= 0.6]
+    assert hit, f"no routed flow went through {victim}, so the crash tested nothing: {gaps}"
+    bound = LEASE + 3.0
+    for d in routed:
+        assert max(gaps[d]) <= bound, f"routed flows to {d} stopped for {gaps[d]} s, bound {bound}"
+    wait_until(lambda: advertising(list(node_ips)), timeout=300, interval=5,
+               description="every node advertising again with the selector gone")
+    wait_until(lambda: bfd_up(), timeout=180, description=f"{victim}'s BFD session up again")
+
+
+def agent_container_pid(cluster: Cluster, node: str, host: str) -> int:
+    """The lbnodeagent container's main process on the node: the lowest
+    PID in the container's cgroup, found by its ID from the API (nodes
+    need no crictl)."""
+    pod = cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", node)
+    cid = next(s.container_id for s in pod.status.container_statuses if s.name == "lbnodeagent").split("://")[-1]
+    pids = ssh(host, f"sudo sh -c 'grep -l {cid} /proc/[0-9]*/cgroup'", check=False).split()
+    found = sorted(int(p.split("/")[2]) for p in pids if p.startswith("/proc/"))
+    assert found, f"no process in {node}'s lbnodeagent container {cid}"
+    return found[0]
+
+
+def test_an_agent_gone_past_its_addresses_lifetime(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                   env: Env, crash_pool: CrashPool) -> None:
+    """The holder's agent stops without withdrawing anything (frozen, then
+    its pod deleted while frozen, the node tainted so none replaces it)
+    and stays away past its addresses' 300 s lifetime. The pod on another
+    node moves to a new holder within the lease (+3 s, +2 s IPv6 DAD); the
+    frozen node's own selected pod keeps leaving on its pinned datapath
+    (routed: its BGP speaker still advertises); the kernel removes the old
+    holder's copies at their lifetime's end. Back, the agent adopts its
+    pins, and every address has one holder and no DAD failure."""
+    victim = holder(cluster, crash_pool.v4)
+    vip = node_ips[victim]
+    pin_pod(cluster, avoid=victim)
+    pod = wait_until(lambda: (lambda p: p if p.spec.node_name != victim else None)(client_pod(cluster)),
+                     timeout=180, description=f"the pod off {victim}")
+    frozen = "egress-e2e-frozen"
+    labels = {"app": frozen}
+    cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", {
+        "apiVersion": "purelb.io/v2", "kind": "Egress", "metadata": {"name": "frozen", "namespace": NS},
+        "spec": {"serviceGroup": ROUTED_SG, "podSelector": {"matchLabels": labels}, "priority": 20,
+                 "destinations": {"include": [{"cidrs": [f"{env.routed_dst4}/32", f"{env.routed_dst6}/128"]}]}}})
+    cluster.core.create_namespaced_pod(NS, {
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": frozen, "labels": labels},
+        "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": victim},
+                 "containers": [{"name": "c", "image": backend.IMAGE, "command": ["sleep", "infinity"]}]}})
+    tainted = False
+    try:
+        wait_until(lambda: running(cluster, NS, frozen), timeout=180, description=f"{frozen} running")
+        addrs = wait_until(lambda: (lambda a: a if len(a) == 2 else None)(policy_addresses(cluster, "frozen")),
+                           timeout=120, description="the frozen policy's addresses")
+        for n, a in ((pod.spec.node_name, crash_pool.v4), (pod.spec.node_name, crash_pool.v6),
+                     (victim, addrs["IPv4"]), (victim, addrs["IPv6"])):
+            wait_until(lambda n=n, a=a: node_slice(cluster, n, a), timeout=120, description=f"{n}'s slice of {a}")
+        pins = sorted(p for p in egress_pins(vip) if not p.startswith("pl_pod_tag-"))
+        secs = 420
+        local = [crash_pool.dst4, crash_pool.dst6]
+        routed = [env.routed_dst4, env.routed_dst6]
+        moving = run_load(cluster, router, pod.metadata.name, local, secs)
+        staying = run_load(cluster, router, frozen, routed, secs)
+        time.sleep(10)
+        pid = agent_container_pid(cluster, victim, vip)
+        ssh(vip, f"sudo kill -STOP {pid}")
+        stopped = time.time()
+        cluster.core.patch_node(victim, {"spec": {"taints": (cluster.core.read_node(victim).spec.taints or []) +
+                                                   [{"key": NO_AGENT, "effect": "NoSchedule"}]}})
+        tainted = True
+        cluster.core.delete_namespaced_pod(agent_pod(cluster, victim).metadata.name, cluster.purelb_namespace,
+                                           grace_period_seconds=1)
+        new = wait_until(lambda: next((n for n in announcers(cluster, crash_pool.v4) if n != victim), None),
+                         timeout=60, interval=1, description=f"another node holding {crash_pool.v4}")
+        # Past the lifetime: the kernel removes the frozen agent's copies.
+        wait_until(lambda: not any(nodes.has_address(vip, a) for a in (crash_pool.v4, crash_pool.v6)),
+                   timeout=stopped + 330 - time.time() + 30, interval=5,
+                   description=f"{victim}'s copies of the local addresses expired")
+        gone = time.time() - stopped
+        while time.time() < stopped + 330:
+            time.sleep(5)
+        tainted = False
+        cluster.core.patch_node(victim, {"spec": {"taints": [t for t in (cluster.core.read_node(victim).spec.taints or [])
+                                                            if t.key != NO_AGENT] or None}})
+        back = wait_until(lambda: (lambda p: p if p and p.status.phase == "Running" and all(
+            c.ready for c in p.status.container_statuses or []) else None)(agent_pod(cluster, victim)),
+            timeout=180, description=f"{victim}'s agent back")
+        since = back.status.start_time
+        wait_nodes(cluster, lambda: all_capable(cluster, node_ips), timeout=180, description="every node egress-capable")
+        m, s = moving(), staying()
+        for d in local + routed:
+            (m if d in local else s).assert_tcp_survived(d, secs)
+        for d in local:
+            bound = LEASE + 3 + (2 if ":" in d else 0)
+            assert max(m.gaps(d)) <= bound, f"flows to {d} stopped for {m.gaps(d)} s, bound {bound}"
+        for d in routed:
+            assert max(s.gaps(d)) <= 3.0, f"the frozen node's own flows to {d} stopped for {s.gaps(d)} s"
+        for a in (crash_pool.v4, crash_pool.v6, addrs["IPv4"], addrs["IPv6"]):
+            if a in (crash_pool.v4, crash_pool.v6):
+                wait_until(lambda a=a: len(announcers(cluster, a)) == 1, timeout=60, description=f"one holder of {a}")
+        assert sorted(p for p in egress_pins(vip) if not p.startswith("pl_pod_tag-")) == pins, \
+            f"{victim}'s pins changed while its agent was away"
+        assert "egress enabled on this node" in agent_log(cluster, victim, since)
+        for n in node_ips:
+            assert not [f for f in faults(cluster, n) if f[1] == "DADFailed"], f"{n}: {faults(cluster, n)}"
+        print(f"{victim}'s agent frozen: {crash_pool.v4} moved to {new}; its copies expired after {gone:.0f} s")
+    finally:
+        if tainted:
+            cluster.core.patch_node(victim, {"spec": {"taints": [t for t in (cluster.core.read_node(victim).spec.taints or [])
+                                                                if t.key != NO_AGENT] or None}})
+        delete_pod_now(cluster, NS, frozen)
+        cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", "frozen")
+        pin_pod(cluster)
+        wait_nodes(cluster, lambda: all_capable(cluster, node_ips), timeout=300, description="every node egress-capable")
+
+
+FLAP_LABEL = "purelb-e2e/flap"
+
+
+def test_an_ipv6_holder_link_flap_moves_its_address(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                    topo: topology.Topology, env: Env, agent_metrics) -> None:
+    """D7a with IPv6 DAD on: a dual-homed node (its InternalIP on another
+    subnet, its second NIC on env's) holds a local pool's addresses on its
+    second NIC (its pod prefers it). That link
+    goes down for 20 s: past the 2 s hold-down its subnet leaves the
+    Lease and the addresses move, the IPv6 one passing DAD on the new
+    holder; back up, past the 10 s hold-down, they come home. Each change
+    is counted; there's no DAD failure, one holder at the end, and the
+    pod's flows stop at most twice, briefly."""
+    sub = env.sub
+    second = next((s for s in topo.secondaries if s.v4 == sub.v4 and s.v6
+                   and topo.subnet_of(s.node).v4 != sub.v4 and s.node not in control_plane(cluster)), None)
+    if second is None:
+        pytest.skip(f"needs a node outside the control plane with a second NIC on {sub.v4} (IPv6 too)")
+    flap_node, flap_iface = second.node, second.interface
+    host = node_ips[flap_node]
+    group = sg_body("egress-e2e-flap", {"local": {
+        "v4pool": {"name": "flap4", "pool": sub.band(247, 247), "subnet": sub.v4, "aggregation": "default"},
+        "v6pool": {"name": "flap6", "pool": sub.v6_band("b", first=47, last=47), "subnet": sub.v6, "aggregation": "default"}}})
+    group["spec"]["egress"]["preferPodNodes"] = True
+    cluster.label_node(flap_node, FLAP_LABEL, "yes")
+    agent = {"apiVersion": "purelb.io/v2", "kind": "LBNodeAgent",
+             "metadata": {"name": "egress-e2e-flap", "namespace": cluster.purelb_namespace},
+             "spec": {"nodeSelector": {"matchLabels": {FLAP_LABEL: "yes"}},
+                      "local": guard.local_spec({"localInterface": "default", "dummyInterface": "kube-lb0",
+                                                 "interfaces": [topo.node_iface[flap_node], flap_iface], "garpConfig": {"enabled": True}}),
+                      "egress": {"enabled": True}}}
+    cluster.apply_cr(agent)
+    cluster.apply_cr(group)
+    cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", {
+        "apiVersion": "purelb.io/v2", "kind": "Egress", "metadata": {"name": "flap", "namespace": NS},
+        "spec": {"serviceGroup": "egress-e2e-flap", "podSelector": {"matchLabels": {"app": "egress-e2e"}}, "priority": 30,
+                 "destinations": {"include": [{"cidrs": [f"{env.local_dst4}/32", f"{env.local_dst6}/128"]}]}}})
+    up = True
+    try:
+        wait_until(lambda: sub.v4 in cluster.node_lease_subnets(flap_node), timeout=90,
+                   description=f"{flap_node}'s Lease with {sub.v4}")
+        pin_pod(cluster, node=flap_node)
+        pod = wait_until(lambda: (lambda p: p if p.spec.node_name == flap_node else None)(client_pod(cluster)),
+                         timeout=180, description=f"the pod on {flap_node}")
+        addrs = wait_until(lambda: (lambda a: a if len(a) == 2 else None)(policy_addresses(cluster, "flap")),
+                           timeout=120, description="the flap policy's addresses")
+        for a in addrs.values():
+            wait_until(lambda a=a: announcers(cluster, a) == [flap_node], timeout=120,
+                       description=f"{flap_node} holding {a} (its pod prefers it)")
+        secs = 120
+        dsts = [env.local_dst4, env.local_dst6]
+        load = run_load(cluster, router, pod.metadata.name, dsts, secs)
+        time.sleep(10)
+        before = agent_metrics(flap_node)
+        ssh(host, f"sudo ip link set {flap_iface} down")
+        up = False
+        for a in addrs.values():
+            wait_until(lambda a=a: (lambda h: h if h and flap_node not in h else None)(announcers(cluster, a)),
+                       timeout=30, interval=0.5, description=f"{a} off {flap_node}")
+        time.sleep(20)
+        ssh(host, f"sudo ip link set {flap_iface} up")
+        up = True
+        for a in addrs.values():
+            wait_until(lambda a=a: announcers(cluster, a) == [flap_node], timeout=60, interval=1,
+                       description=f"{a} back on {flap_node}")
+        res = load()
+        after = agent_metrics(flap_node)
+        for state in ("down", "up"):
+            metrics.assert_increased(before, after, "purelb_election_link_changes_total", interface=flap_iface, state=state)
+        for d in dsts:
+            res.assert_tcp_survived(d, secs)
+            bound = 8.0 if ":" in d else 6.0
+            for runs in res.runs(d):
+                outages = [r for r in runs if r > 0.2]
+                assert len(outages) <= 2 and all(r <= bound for r in outages), \
+                    f"flows to {d}: outages {outages} s, more than two moves of up to {bound} s"
+        for n in node_ips:
+            assert not [f for f in faults(cluster, n) if f[1] == "DADFailed"], f"{n}: {faults(cluster, n)}"
+        for a in addrs.values():
+            assert nodes.nodes_with_address(node_ips, a) == [flap_node], f"{a} on {nodes.nodes_with_address(node_ips, a)}"
+    finally:
+        if not up:
+            ssh(host, f"sudo ip link set {flap_iface} up", check=False)
+        pin_pod(cluster)
+        cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", "flap")
+        wait_until(lambda: not any(e["metadata"]["name"] == "flap" for e in cluster.custom.list_namespaced_custom_object(
+            GROUP, VERSION, NS, "egresses")["items"]), timeout=420, interval=5, description="the flap policy gone")
+        cluster.delete_cr("servicegroup", "egress-e2e-flap")
+        cluster.delete_cr("lbnodeagent", "egress-e2e-flap")
+        cluster.label_node(flap_node, FLAP_LABEL, None)
+
+
+PARTITION_TABLE = "purelb_e2e_partition"
+
+
+def test_an_api_partition_withdraws_routed_advertising(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                       env: Env, crash_pool: CrashPool) -> None:
+    """Resolution 17 and the lease-health decision: a worker that holds a
+    local address and advertises the routed ones is cut off from the API
+    server for 75 s. Once its lease is 3 lease durations unrenewed it
+    withdraws its routed advertising and the router drops its paths, the
+    pod's routed flows carrying on through the other advertisers; its
+    local address isn't withdrawn (the LB path's partition rule: recorded,
+    a separate LB question). Healed, it advertises again and each local
+    address has one holder."""
+    victim = holder(cluster, crash_pool.v4)
+    vip = node_ips[victim]
+    api = cluster.core.read_namespaced_endpoints("kubernetes", "default").subsets[0]
+    api_ips = [a.ip for a in api.addresses]
+    api_port = api.ports[0].port
+    pin_pod(cluster, avoid=victim)
+    pod = wait_until(lambda: (lambda p: p if p.spec.node_name != victim else None)(client_pod(cluster)),
+                     timeout=180, description=f"the pod off {victim}")
+    r4p = f"{env.r4}/32"
+    wait_until(lambda: vip in router.nexthops(r4p), timeout=60, description=f"{victim}'s path to {r4p}")
+    secs = 150
+    routed = [env.routed_dst4, env.routed_dst6]
+    load = run_load(cluster, router, pod.metadata.name, routed, secs)
+    time.sleep(10)
+    # Chain names that aren't nft keywords ("out", "fwd" are).
+    rules = "; ".join(f"add rule inet {PARTITION_TABLE} {h} ip daddr {ip} tcp dport {api_port} drop"
+                      for h in ("to_api", "fwd_api") for ip in api_ips)
+    cut = (f"sudo nft 'add table inet {PARTITION_TABLE}; "
+           f"add chain inet {PARTITION_TABLE} to_api {{ type filter hook output priority 0; }}; "
+           f"add chain inet {PARTITION_TABLE} fwd_api {{ type filter hook forward priority 0; }}; {rules}'")
+    healed = False
+    try:
+        ssh(vip, cut)
+        start = time.time()
+        wait_until(lambda: vip not in router.nexthops(r4p), timeout=90, interval=1,
+                   description=f"the router dropping {victim}'s path to {r4p}")
+        withdrawn = time.time() - start
+        assert withdrawn >= 2 * LEASE, f"withdrawn after {withdrawn:.0f} s, before its lease could be 3 durations old"
+        held = nodes.nodes_with_address(node_ips, crash_pool.v4)
+        while time.time() < start + 75:
+            time.sleep(2)
+        ssh(vip, f"sudo nft delete table inet {PARTITION_TABLE}")
+        healed = True
+        wait_until(lambda: vip in router.nexthops(r4p), timeout=120, interval=2,
+                   description=f"{victim} advertising {r4p} again")
+        res = load()
+        for d in routed:
+            res.assert_tcp_survived(d, secs)
+            assert max(res.gaps(d)) <= 3.0, f"routed flows to {d} stopped for {res.gaps(d)} s"
+        for a in (crash_pool.v4, crash_pool.v6):
+            wait_until(lambda a=a: len(nodes.nodes_with_address(node_ips, a)) == 1, timeout=120,
+                       description=f"one node holding {a}")
+        print(f"{victim} partitioned: routed withdrawn after {withdrawn:.0f} s; {crash_pool.v4} on {held} meanwhile")
+    finally:
+        if not healed:
+            ssh(vip, f"sudo nft delete table inet {PARTITION_TABLE}", check=False)
+        pin_pod(cluster)
+
+
+SWAP_FILE = "/etc/netplan/90-purelb-e2e-swap.yaml"
+
+
+def ssh6(node: Tuple[str, str], command: str, check: bool = True, timeout: float = 60) -> str:
+    """ssh to a node by its IPv6 SLAAC address (node: (IPv4 it had, IPv6)),
+    which a node IP swap leaves alone; its IPv4 names its host key."""
+    alias, v6 = node
+    proc = subprocess.run(["ssh", *nodes.SSH_OPTS, "-o", f"HostKeyAlias={alias}", v6, command],  # noqa: S603,S607
+                          capture_output=True, text=True, timeout=timeout)
+    if check and proc.returncode != 0:
+        raise AssertionError(f"ssh {v6} {command!r} exited {proc.returncode}: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def internal_ip(cluster: Cluster, node: str) -> str:
+    return next(a.address for a in cluster.core.read_node(node).status.addresses
+                if a.type == "InternalIP" and ":" not in a.address)
+
+
+def test_a_node_ip_swap(cluster: Cluster, node_ips: Dict[str, str], router: Router, topo: topology.Topology,
+                        env: Env, crash_pool: CrashPool) -> None:
+    """Two workers swap IPv4 addresses (as when DHCP renumbers them across
+    a reboot; here static addresses, then back to DHCP). Egress follows
+    the Node objects: once each node's InternalIP shows its new address
+    each swapped node's agent moves its metrics and health listener to it
+    without restarting, every agent tunnels to it, no peer is down, new
+    connections leave from their egress addresses, the load's TCP
+    connections survive and
+    its flows run clean again, and nothing more is misdelivered (no_node,
+    forged, not_announcer stop rising). Swapped back the same way.
+    The two are the last single-homed workers of a subnet, reached over
+    their own IPv6 addresses while their IPv4 ones move; their networking
+    must be netplan's, with systemd-resolved."""
+    cp = control_plane(cluster)
+    dual = {s.node for s in topo.secondaries}
+    SWAP = next((tuple(ws[-2:]) for ws in (sorted(n for n in s.nodes if n not in cp and n not in dual)
+                                           for s in topo.subnets) if len(ws) >= 2), None)
+    if SWAP is None:
+        pytest.skip("needs two single-homed workers on one subnet")
+    a, b = SWAP
+    orig = {n: node_ips[n] for n in SWAP}
+    v6 = {n: own_v6(node_ips[n], env) for n in SWAP}
+    if not all(v6.values()):
+        pytest.skip(f"needs {a} and {b} to have their own IPv6 addresses")
+    via = {n: (orig[n], v6[n]) for n in SWAP}
+    if not all(ssh6(via[n], "command -v netplan > /dev/null && test -r /run/systemd/resolve/resolv.conf && echo yes", check=False).strip()
+               for n in SWAP):
+        pytest.skip(f"needs netplan and systemd-resolved on {a} and {b}")
+    nic = {n: topo.node_iface[n] for n in SWAP}
+    mac = {n: ssh6(via[n], f"cat /sys/class/net/{nic[n]}/address").strip() for n in SWAP}
+    plen = {n: ssh6(via[n], f"ip -4 -o addr show {nic[n]} | awk '{{print $4}}'").split("/")[1].strip() for n in SWAP}
+    gw = ssh6(via[a], f"ip -4 route show default dev {nic[a]} | awk '{{print $3; exit}}'").strip()
+    dns = ssh6(via[a], "awk '/^nameserver/ {print $2}' /run/systemd/resolve/resolv.conf").split()
+    client_node = next(n for n in sorted(node_ips) if n not in SWAP and n not in cp)
+    pin_pod(cluster, node=client_node)
+    pod = wait_until(lambda: (lambda p: p if p.spec.node_name == client_node else None)(client_pod(cluster)),
+                     timeout=180, description=f"the pod on {client_node}")
+    dsts = {env.r4: env.routed_dst4, env.r6: env.routed_dst6, crash_pool.v4: crash_pool.dst4, crash_pool.v6: crash_pool.dst6}
+    for addr in dsts:
+        wait_until(lambda x=addr: node_slice(cluster, client_node, x), timeout=120,
+                   description=f"{client_node}'s slice of {addr}")
+    misdelivered = ("no_node", "forged_tunnel", "forged_inner", "forged_inner_destination", "not_announcer")
+
+    def plan(n: str, address: str) -> str:
+        return json.dumps({"network": {"version": 2, "ethernets": {nic[n]: {
+            "match": {"macaddress": mac[n]}, "set-name": nic[n], "dhcp4": False, "dhcp6": True,
+            "addresses": [f"{address}/{plen[n]}"], "routes": [{"to": "default", "via": gw}],
+            "nameservers": {"addresses": dns}}}}})
+
+    def apply_all() -> None:
+        for n in SWAP:
+            ssh6(via[n], "sudo sh -c 'nohup sh -c \"sleep 3; netplan apply\" > /dev/null 2>&1 &'")
+
+    def agent_restarts(n: str) -> int:
+        pod = agent_pod(cluster, n)
+        return sum(c.restart_count for c in pod.status.container_statuses if c.name == "lbnodeagent")
+    restarts = {n: agent_restarts(n) for n in SWAP}
+
+    def converge(want: Dict[str, str], step: str) -> None:
+        began = utcnow()
+        for n in SWAP:
+            wait_until(lambda n=n: ssh6(via[n], f"ip -4 -o addr show {nic[n]}", check=False).find(f" {want[n]}/") >= 0,
+                       timeout=90, interval=3, description=f"{step}: {n} on {want[n]}")
+            ssh6(via[n], f"sudo systemctl restart kubelet; ping -c 2 -W 1 {gw} > /dev/null; true")
+        for n in SWAP:
+            wait_until(lambda n=n: internal_ip(cluster, n) == want[n], timeout=120, interval=3,
+                       description=f"{step}: {n}'s InternalIP {want[n]}")
+        for n in SWAP:
+            # The agent drops its API connections, from the old address, as
+            # soon as the address goes, and its metrics and health listener
+            # follows the node's address, rather than kubelet killing the
+            # agent.
+            wait_until(lambda n=n: (lambda log: "reconnecting to the API" in log and
+                                    "moving the metrics and health listener" in log and
+                                    f'"to":"{want[n]}"' in log)(agent_log(cluster, n, since=began)), timeout=60, interval=3,
+                       description=f"{step}: {n}'s agent reconnected and listening on {want[n]}")
+            assert agent_restarts(n) == restarts[n], f"{step}: {n}'s agent restarted"
+        for n in SWAP:
+            for p in cluster.core.list_namespaced_pod("kube-flannel", field_selector=f"spec.nodeName={n}").items:
+                cluster.core.delete_namespaced_pod(p.metadata.name, "kube-flannel")
+        wait_ds(cluster, "kube-flannel", "kube-flannel-ds")
+        ips = {n: internal_ip(cluster, n) for n in node_ips}
+        wait_nodes(cluster, lambda: all_capable(cluster, node_ips), timeout=180, description=f"{step}: every node egress-capable")
+        wait_nodes(cluster, lambda: all(metrics.scrape_node(ip).counter("purelb_egress_tunnel_peers_down") == 0
+                                        for ip in ips.values()), timeout=180,
+                   description=f"{step}: every node reaching every tunnel peer")
+        for addr, dst in dsts.items():
+            wait_until(lambda x=addr, d=dst: x in syn_sources(cluster, router, pod.metadata.name, d), timeout=120,
+                       interval=3, description=f"{step}: new connections to {dst} from {addr}")
+        # Reconnected in time, no node's Lease lapsed: no agent saw a node
+        # leave the election, so none took over a swapped node's addresses
+        # (which left the router's neighbours on the taker). Changes that
+        # keep every node (a Lease's subnets moving with its address) are
+        # the election's ordinary work.
+        for n in node_ips:
+            left = [ln for ln in agent_log(cluster, n, since=began).splitlines()
+                    if "membershipChanged" in ln and json.loads(ln).get("newNodes", len(node_ips)) < len(node_ips)]
+            assert not left, f"{step}: {n} saw a node leave the election: {left[:2]}"
+        first = {n: metrics.scrape_node(ip) for n, ip in ips.items()}
+        time.sleep(30)
+        for n, ip in ips.items():
+            later = metrics.scrape_node(ip)
+            for r in misdelivered:
+                grew = later.counter(DATAPATH, reason=r) - first[n].counter(DATAPATH, reason=r)
+                assert grew == 0, f"{step}: {n} still counting {r} (+{grew}) after converging"
+
+    def run(step: str, change) -> None:  # noqa: ANN001
+        secs = 420
+        load = run_load(cluster, router, pod.metadata.name, list(dsts.values()), secs)
+        time.sleep(10)
+        change()
+        res = load()
+        for d in dsts.values():
+            res.assert_tcp_survived(d, secs)
+            for got in res.udp[d]:
+                missing = [i for i in range(res.sent - 100, res.sent - 10) if i not in set(got)]
+                assert not missing, f"{step}: flows to {d} still losing at the end: {len(missing)} of the last 90 probes"
+
+    swapped = False
+
+    def swap() -> None:
+        nonlocal swapped
+        ssh6(via[a], f"sudo sh -c 'umask 077; cat > {SWAP_FILE}' <<'EOF'\n{plan(a, orig[b])}\nEOF")
+        ssh6(via[b], f"sudo sh -c 'umask 077; cat > {SWAP_FILE}' <<'EOF'\n{plan(b, orig[a])}\nEOF")
+        swapped = True
+        apply_all()
+        converge({a: orig[b], b: orig[a]}, "swapped")
+
+    def back() -> None:
+        nonlocal swapped
+        for n in SWAP:
+            ssh6(via[n], f"sudo rm -f {SWAP_FILE}")
+        swapped = False
+        apply_all()
+        converge(orig, "back on DHCP")
+    try:
+        run("swapped", swap)
+        run("back on DHCP", back)
+    finally:
+        if swapped:
+            for n in SWAP:
+                ssh6(via[n], f"sudo rm {SWAP_FILE}; sudo netplan apply; sleep 5; sudo systemctl restart kubelet", check=False)
+            for n in SWAP:
+                wait_until(lambda n=n: internal_ip(cluster, n) == orig[n], timeout=180, interval=3,
+                           description=f"cleanup: {n}'s InternalIP {orig[n]}")
+                for p in cluster.core.list_namespaced_pod("kube-flannel", field_selector=f"spec.nodeName={n}").items:
+                    cluster.core.delete_namespaced_pod(p.metadata.name, "kube-flannel")
+            # flannel records each node's address: restarted on the old one,
+            # it would misroute pod traffic between the nodes.
+            for n in SWAP:
+                wait_until(lambda n=n: cluster.core.read_node(n).metadata.annotations.get(
+                    "flannel.alpha.coreos.com/public-ip") == orig[n], timeout=180, interval=3,
+                    description=f"cleanup: flannel's address for {n} back to {orig[n]}")
+        pin_pod(cluster)
+
+
+def restart_ds(cluster: Cluster, namespace: str, name: str) -> None:
+    """kubectl rollout restart: a new template annotation."""
+    cluster.apps.patch_namespaced_daemon_set(name, namespace, {"spec": {"template": {"metadata": {"annotations": {
+        "kubectl.kubernetes.io/restartedAt": utcnow().isoformat()}}}}})
+
+
+def wait_ds(cluster: Cluster, namespace: str, name: str, timeout: float = 600) -> None:
+    def done() -> bool:
+        d = cluster.apps.read_namespaced_daemon_set(name, namespace)
+        st = d.status
+        return ((st.observed_generation or 0) >= d.metadata.generation and
+                st.updated_number_scheduled == st.desired_number_scheduled and
+                st.number_ready == st.desired_number_scheduled and not st.number_unavailable)
+    wait_until(done, timeout=timeout, interval=3, description=f"DaemonSet {namespace}/{name} rolled out")
+
+
+def test_flows_survive_a_rolling_update(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env) -> None:
+    """The agents' DaemonSet restarted node by node (rollout restart) under
+    a load from the pod: every TCP connection survives; routed flows stop
+    for at most 1 s (each agent repoints before it withdraws, D7); a local
+    address moves at most twice (off its holder with that agent's Lease,
+    back with the next agent), each move at most 3 s (IPv6 5 s: DAD).
+    No egress address sends a TCP RST or ICMP meanwhile. Every node is
+    egress-capable afterwards with the pins it had, and each
+    new agent logged enabling egress."""
+    pod = client_pod(cluster)
+    def node_pins(ip: str) -> List[str]:
+        """The node's pins but its pods' devices' (a pod may be replaced meanwhile)."""
+        return sorted(p for p in egress_pins(ip) if not p.startswith("pl_pod_tag-"))
+    pins = {n: node_pins(ip) for n, ip in node_ips.items()}
+    secs = 300
+    routed, local = [env.routed_dst4, env.routed_dst6], [env.local_dst4, env.local_dst6]
+    load = run_load(cluster, router, pod.metadata.name, routed + local, secs)
+    time.sleep(10)
+    since = utcnow()
+    mine = [env.v4, env.v6, env.r4, env.r6]
+    # Through the rollout, not the load's end: closing its sockets may reset.
+    # The load's packets from no egress address too (untranslated, or the
+    # CNI's masquerade to the node's): the load sends in bursts, so a short
+    # window can fall between them; test_flows_survive_an_agent_restart's
+    # sender is the dense check.
+    with router.capture("any", moves_filter(mine), seconds=secs) as moves, \
+            router.capture("any", leak_filter(load.port, mine), seconds=secs) as leaks:
+        restart_ds(cluster, cluster.purelb_namespace, "lbnodeagent")
+        wait_ds(cluster, cluster.purelb_namespace, "lbnodeagent")
+    rolled = time.time()
+    res = load()
+    assert moves.count() == 0, f"an egress address sent a RST or ICMP during the update: {moves.lines[:5]}"
+    assert leaks.count() == 0, f"the load's packets left from no egress address during the update: {leaks.lines[:5]}"
+    assert rolled < res.start + secs - 5, f"the rollout took {rolled - res.start:.0f} s, outlasting the {secs} s load"
+    for d in routed + local:
+        res.assert_tcp_survived(d, secs)
+    for d in routed:
+        assert max(res.gaps(d)) <= 1.0, f"routed flows to {d} stopped for {res.gaps(d)} s"
+    for d in local:
+        bound = 5.0 if ":" in d else 3.0
+        for runs in res.runs(d):
+            moves = [r for r in runs if r > 0.2]
+            assert len(moves) <= 2 and all(r <= bound for r in moves), \
+                f"local flows to {d}: outages {moves} s, more than two moves of up to {bound} s"
+    wait_nodes(cluster, lambda: all_capable(cluster, node_ips), timeout=120, description="every node egress-capable")
+    for n, ip in node_ips.items():
+        assert node_pins(ip) == pins[n], f"{n}: pins changed over the update: {pins[n]} -> {node_pins(ip)}"
+        assert "egress enabled on this node" in agent_log(cluster, n, since), f"{n}'s new agent didn't enable egress"
+
+
+def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                 env: Env) -> None:
+    """The allocator stopped (scaled to 0) under a load: the flows keep
+    leaving from their slices and no address moves. A FailClosed pod on a
+    node with no Active slice of its address starts held (its node's claim
+    waits for the allocator, D17): none of its traffic reaches the router,
+    and the agent logs the hold. Once the allocator is back its traffic
+    leaves from the address."""
+    pod = client_pod(cluster)
+    target = next((n for n in sorted(node_ips) if n != pod.spec.node_name and not node_slice(cluster, n, env.r4)), None)
+    assert target, f"every node has an Active slice of {env.r4}: {[node_slice(cluster, n, env.r4) for n in node_ips]}"
+    addrs = (env.v4, env.v6, env.r4, env.r6)
+    before = {a: announcers(cluster, a) for a in addrs}
+    ns = cluster.purelb_namespace
+    replicas = cluster.apps.read_namespaced_deployment("allocator", ns).spec.replicas
+    name = "egress-e2e-noalloc"
+    secs = 200
+    dsts = [env.routed_dst4, env.routed_dst6, env.local_dst4, env.local_dst6]
+    load = run_load(cluster, router, pod.metadata.name, dsts, secs)
+    time.sleep(5)
+    scaled = False
+    try:
+        cluster.apps.patch_namespaced_deployment_scale("allocator", ns, {"spec": {"replicas": 0}})
+        scaled = True
+        cluster.wait_rollout(ns, "allocator")
+        added = utcnow()
+        with router.capture("any", talk_filter(router, env.routed_dst4), seconds=400) as held:
+            talker(cluster, name, NS, target, env.routed_dst4, {"app": "egress-e2e"})
+            wait_until(lambda: running(cluster, NS, name), timeout=120, description=f"{name} running, held")
+            time.sleep(30)
+            assert not node_slice(cluster, target, env.r4), f"{target} got a slice of {env.r4} with no allocator"
+            assert {a: announcers(cluster, a) for a in addrs} == before, "an address moved with the allocator down"
+        hold = [ln for ln in agent_log(cluster, target, added).splitlines()
+                if f"{NS}/{name}" in ln and "its traffic leaving the cluster is dropped until it is" in ln]
+        assert hold, f"{target} didn't log holding {name}"
+        assert not router_syns(held.lines), f"{name} was held, yet the router saw {router_syns(held.lines)[:5]}"
+        back = utcnow()
+        with router.capture("any", talk_filter(router, env.routed_dst4), seconds=400) as cap:
+            cluster.apps.patch_namespaced_deployment_scale("allocator", ns, {"spec": {"replicas": replicas}})
+            scaled = False
+            cluster.wait_rollout(ns, "allocator")
+            wait_until(lambda: node_slice(cluster, target, env.r4), timeout=120, description=f"{target}'s slice")
+            p = running(cluster, NS, name)
+            time.sleep(10)
+        res = load()
+    finally:
+        if scaled:
+            cluster.apps.patch_namespaced_deployment_scale("allocator", ns, {"spec": {"replicas": replicas}})
+            cluster.wait_rollout(ns, "allocator")
+        delete_pod_now(cluster, NS, name)
+    for d in dsts:
+        res.assert_tcp_survived(d, secs)
+        assert max(res.gaps(d)) <= 1.0, f"flows to {d} stopped for {res.gaps(d)} s"
+    srcs = {src for src, _, _ in router_syns(cap.lines)}
+    assert env.r4 in srcs, f"{name}'s traffic didn't leave from {env.r4}: {srcs}"
+    assert not srcs & {p.status.pod_ip, node_ips[target]}, f"{name}'s traffic left untranslated: {srcs}"
+    alloc = cluster.pods(ns, "component=allocator")[0]
+    assert "egress informers synced" in cluster.pod_logs(ns, alloc.metadata.name, back, "allocator"), \
+        "the allocator didn't log egress starting again"
+
+
+def test_a_cni_restart_keeps_flows_and_the_chain(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                env: Env) -> None:
+    """flannel's DaemonSet restarted under a load: its init container writes
+    its conflist again without the plugin, and purelb-cni chains it again
+    on every node (D34); every flow keeps going; the next pod goes through
+    the plugin (recorded, not reported) and leaves from the address."""
+    ds = next((d for d in cluster.apps.list_daemon_set_for_all_namespaces().items
+               if d.metadata.name == "kube-flannel-ds"), None)
+    if ds is None:
+        pytest.skip("needs flannel (kube-flannel-ds)")
+    pod = client_pod(cluster)
+    secs = 150
+    dsts = [env.routed_dst4, env.routed_dst6, env.local_dst4, env.local_dst6]
+    load = run_load(cluster, router, pod.metadata.name, dsts, secs)
+    time.sleep(10)
+    since = utcnow()
+    restart_ds(cluster, ds.metadata.namespace, ds.metadata.name)
+    wait_ds(cluster, ds.metadata.namespace, ds.metadata.name)
+    for n, ip in node_ips.items():
+        wait_until(lambda ip=ip: PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), timeout=60,
+                   description=f"{n}: the plugin chained again")
+    res = load()
+    for d in dsts:
+        res.assert_tcp_survived(d, secs)
+        assert max(res.gaps(d)) <= 1.0, f"flows to {d} stopped for {res.gaps(d)} s"
+    quiet = [n for n in node_ips if "the plugin is chained" not in cni_log(cluster, n, since)]
+    assert not quiet, f"purelb-cni didn't log chaining the plugin again on {quiet}"
+    name, n = "egress-e2e-after-cni", pod.spec.node_name
+    try:
+        with router.capture("any", talk_filter(router, env.routed_dst4), seconds=300) as cap:
+            talker(cluster, name, NS, n, env.routed_dst4, {"app": "egress-e2e"})
+            wait_until(lambda: running(cluster, NS, name), timeout=120, description=f"{name} running")
+            time.sleep(5)
+        assert records_of(node_ips[n], name), f"{n}: {name}'s sandbox not recorded"
+        assert not unrecorded_events(cluster, NS, name), f"{name} reported as started without the plugin"
+        srcs = {src for src, _, _ in router_syns(cap.lines)}
+        assert srcs == {env.r4}, f"{name}'s traffic left from {srcs}, not only {env.r4}"
+    finally:
+        delete_pod_now(cluster, NS, name)
+
+
+NO_AGENT = "purelb-e2e/no-agent"
+
+
+def test_a_forgotten_uninstall_never_bricks_the_node(cluster: Cluster, node_ips: Dict[str, str], router: Router,
+                                                     env: Env) -> None:
+    """D35: PureLB gone from a worker without the hook (its agent and
+    purelb-cni kept off by a taint, the plugin left in the chain): once the
+    snapshot is older than its bound (snapshotMaxAge 1m here) a FailClosed
+    pod starts there, passed through without egress, recorded, and the
+    plugin logs why. With the agent back, the pod's traffic leaves from the
+    address."""
+    pod = client_pod(cluster)
+    held = set(announcers(cluster, env.v4) + announcers(cluster, env.v6))
+    workers = [nd.metadata.name for nd in cluster.nodes()
+               if "node-role.kubernetes.io/control-plane" not in (nd.metadata.labels or {})]
+    n = next((w for w in sorted(workers) if w != pod.spec.node_name and w not in held), None)
+    if n is None:
+        pytest.skip(f"needs a worker apart from the pod's ({pod.spec.node_name}) and the holders ({sorted(held)})")
+    ip, name, snap = node_ips[n], "egress-e2e-orphan", "/var/lib/purelb/egress-snapshot.json"
+    ns = cluster.purelb_namespace
+    apply_agent(cluster, True, snapshot_max_age="1m")
+    tainted = False
+    try:
+        wait_until(lambda: (node_json(ip, snap) or {}).get("maxAgeSeconds") == 60, timeout=120,
+                   description=f"{n}'s snapshot bound 1m")
+        node = cluster.core.read_node(n)
+        cluster.core.patch_node(n, {"spec": {"taints": (node.spec.taints and [t.to_dict() for t in node.spec.taints] or []) +
+                                             [{"key": NO_AGENT, "value": "true", "effect": "NoSchedule"}]}})
+        tainted = True
+        for sel in ("component=lbnodeagent", "component=purelb-cni"):
+            p = cluster.pod_on_node(ns, sel, n)
+            if p is not None:
+                cluster.core.delete_namespaced_pod(p.metadata.name, ns)
+        wait_until(lambda: all(cluster.pod_on_node(ns, sel, n) is None
+                               for sel in ("component=lbnodeagent", "component=purelb-cni")),
+                   timeout=120, description=f"{n} with no agent and no purelb-cni")
+        gone = time.time()
+
+        def stale() -> bool:
+            s = node_json(ip, snap) or {}
+            written = s.get("written", "")
+            return bool(written) and time.time() - utcparse(written) > s.get("maxAgeSeconds", 0) + 2
+        wait_until(stale, timeout=150, interval=5, description=f"{n}'s snapshot past its bound")
+        with router.capture("any", talk_filter(router, env.routed_dst4), seconds=300) as orphan:
+            talker(cluster, name, NS, n, env.routed_dst4, {"app": "egress-e2e"}, tolerate=NO_AGENT)
+            p = wait_until(lambda: running(cluster, NS, name), timeout=120, description=f"{name} running with no agent")
+            time.sleep(5)
+        assert records_of(ip, name), f"{n}: {name}'s sandbox not recorded"
+        why = ssh(ip, f"sudo journalctl --since @{int(gone)} --no-pager -q | grep -F 'past its' || true", check=False)
+        assert "the pod starts without egress" in why, f"{n}: the plugin didn't log passing {name}: {why[-500:]}"
+        srcs = {src for src, _, _ in router_syns(orphan.lines)}
+        assert srcs and env.r4 not in srcs, f"{name} passed without egress, yet left from {srcs}"
+        node = cluster.core.read_node(n)
+        cluster.core.patch_node(n, {"spec": {"taints": [t.to_dict() for t in node.spec.taints or [] if t.key != NO_AGENT]}})
+        tainted = False
+        wait_until(lambda: (lambda a: a is not None and a.status.container_statuses and
+                            all(c.ready for c in a.status.container_statuses))(agent_pod(cluster, n)),
+                   timeout=180, description=f"{n}'s agent back")
+        wait_until(lambda: node_slice(cluster, n, env.r4), timeout=120, description=f"{n}'s slice of {env.r4}")
+        with router.capture("any", talk_filter(router, env.routed_dst4), seconds=120) as adopted:
+            time.sleep(15)
+        srcs = {src for src, _, _ in router_syns(adopted.lines)}
+        assert srcs == {env.r4}, f"with the agent back, {name}'s traffic left from {srcs}, not only {env.r4}"
+    finally:
+        if tainted:
+            node = cluster.core.read_node(n)
+            cluster.core.patch_node(n, {"spec": {"taints": [t.to_dict() for t in node.spec.taints or [] if t.key != NO_AGENT]}})
+        delete_pod_now(cluster, NS, name)
+        apply_agent(cluster, True)
+        wait_until(lambda: all(cluster.pod_on_node(ns, sel, n) is not None
+                               for sel in ("component=lbnodeagent", "component=purelb-cni")),
+                   timeout=180, description=f"{n}'s agent and purelb-cni back")
+
+
+CHART = "build/helm/purelb"
+
+
+def test_a_downgrade_is_refused_while_a_node_is_programmed(cluster: Cluster, node_ips: Dict[str, str], env: Env,
+                                                           tmp_path) -> None:
+    """The chart's downgrade check (D26, design 8.10), rendered against the
+    cluster: with a node's status.programmed naming a release newer than
+    the chart, the render fails naming the node; older, or empty (what the
+    disable case leaves), it passes. Only the check's template is rendered:
+    every other object exists already, not owned by a Helm release."""
+    import shutil
+    helm = shutil.which("helm")
+    if not helm:
+        pytest.skip("needs helm")
+    repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603,S607
+    chart = tmp_path / "purelb"
+    (chart / "templates").mkdir(parents=True)
+    for f in ("Chart.yaml", "values.yaml"):
+        shutil.copy(f"{repo}/{CHART}/{f}", chart / f)
+    shutil.copy(f"{repo}/{CHART}/templates/egress-downgrade-check.yaml", chart / "templates")
+    text = (chart / "Chart.yaml").read_text()
+    (chart / "Chart.yaml").write_text(re.sub(r"(?m)^appVersion: .*$", "appVersion: v0.17.0", text))
+    n = sorted(node_ips)[-1]
+    original = ((node_states(cluster).get(n) or {}).get("status") or {}).get("programmed", "")
+
+    def render(programmed: str) -> subprocess.CompletedProcess:
+        cluster.custom.patch_cluster_custom_object_status(GROUP, VERSION, "egressnodestates", n,
+                                                          {"status": {"programmed": programmed}})
+        return subprocess.run([helm, "template", "purelb", str(chart), "--kube-context", cluster.context,  # noqa: S603
+                               "--namespace", cluster.purelb_namespace, "--dry-run=server"],
+                              capture_output=True, text=True, timeout=120)
+    try:
+        # The agent rewrites status.programmed with its own release: try
+        # again when it did so between the patch and the render.
+        for _ in range(3):
+            newer = render("v99.0.0")
+            if newer.returncode:
+                break
+        assert newer.returncode, f"a node programmed by v99.0.0 didn't stop a v0.17.0 chart: {newer.stdout[-300:]}"
+        assert n in newer.stderr and "v99.0.0" in newer.stderr, newer.stderr
+        older = render("v0.16.6")
+        assert older.returncode == 0, f"an older release's node stopped the chart: {older.stderr}"
+        empty = render("")
+        assert empty.returncode == 0, f"a node with nothing programmed stopped the chart: {empty.stderr}"
+    finally:
+        cluster.custom.patch_cluster_custom_object_status(GROUP, VERSION, "egressnodestates", n,
+                                                          {"status": {"programmed": original}})
 
 
 def test_agent_start_reports_and_probes(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env,
@@ -1288,6 +4137,7 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     acks or conditions; the routed paths leave the router; the pod's open
     flow is reset and the holder's pool interface has src_valid_mark off
     again. Egress on again rebuilds all of it."""
+    cni_restarted = cni_restarts(cluster, node_ips)
     pod = client_pod(cluster)
     n = pod.spec.node_name
     # A pod just moved: its flows are egress's once its node's datapath
@@ -1363,6 +4213,7 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     wait_until(lambda: policy_condition(cluster, "local", "Announced") == ("False", "NoAnnouncer"), timeout=60,
                description="the policy reporting NoAnnouncer")
 
+    on = utcnow()
     apply_agent(cluster, True)
     wait_until(lambda: all_capable(cluster, node_ips), timeout=180, description="egress back on every node")
     for n, ip in node_ips.items():
@@ -1374,6 +4225,36 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
         wait_until(lambda a=a: len(announcers(cluster, a)) == 1, timeout=120, description=f"one holder of {a}")
     wait_until(lambda: len(router.nexthops(f"{env.r4}/32")) == len(node_ips), timeout=120,
                description="the routed paths back")
+    # The pod ran through it, so no ADD asks the plugin to probe: its node
+    # probes as the running pod's (user decision 2026-11-21), reaches its
+    # stage, and the pod's traffic leaves from the address again.
+    pn = pod.spec.node_name
+
+    def stage() -> str:
+        return (((node_states(cluster).get(pn) or {}).get("status") or {}).get("capability") or {}).get("podNodeStage", "")
+    if int(ssh(node_ips[pn], "ip -o link show type netkit | wc -l", check=False).strip() or 0):
+        # netkit: the agent's frames would skip the peer's programs, so it
+        # doesn't probe as a running pod; the node waits for a selected pod
+        # to start, whose ADD probes (user decision 2026-11-21).
+        time.sleep(15)
+        assert not stage(), f"{pn}: a stage with no pod started, on netkit"
+        assert "probing the pod stage as a running pod's" not in agent_log(cluster, pn, on), pn
+        starter = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "egress-e2e-starter", "labels": {"app": "egress-e2e"}},
+                   "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": pn},
+                            "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
+                                             "effect": "NoSchedule"}],
+                            "containers": [{"name": "c", "image": backend.IMAGE, "command": ["sleep", "infinity"]}]}}
+        cluster.core.create_namespaced_pod(NS, starter)
+        try:
+            wait_until(stage, timeout=90, description=f"{pn}: its stage, once a selected pod started")
+            assert "asking the plugin for the stage probe" in agent_log(cluster, pn, on), f"{pn}: the starting pod's ADD probed"
+        finally:
+            cluster.core.delete_namespaced_pod("egress-e2e-starter", NS, grace_period_seconds=0)
+    else:
+        wait_until(stage, timeout=90, description=f"{pn}: its stage, with no pod started")
+        assert "probing the pod stage as a running pod's" in agent_log(cluster, pn, on), f"{pn}: probed as {pod.metadata.name}'s"
+    assert '"msg":"stage probe"' in agent_log(cluster, pn, on), f"{pn}: the probe settled"
+    wait_until(leaves_as_egress, timeout=120, interval=5, description=f"the pod on {pn} leaving from {env.v4} again")
     # Each node's settings check out.
     live = subprocess.run([str(guard.PLUGIN), "validate", "--live", "--context", kube_context, "-o", "json"],  # noqa: S603
                           capture_output=True, text=True, timeout=300)
@@ -1405,6 +4286,23 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
             "purelb_egress_node_conditions_false", condition="DatapathCompatible", reason="ChainMissing") == 0,
             timeout=30, description=f"{node}: not reporting ChainMissing")
 
+    # Every enable copies the plugin binary, which is bigger than the
+    # installer's memory limit.
+    for _ in range(3):
+        apply_agent(cluster, False)
+        wait_until(lambda: not any(egress.capable_nodes(cluster).values()), timeout=180, description="egress off on every node")
+        since = utcnow()
+        owned = {node for node, ip in node_ips.items()
+                 if (node_json(ip, "/run/purelb/cni-status.json") or {}).get("reason") == "CNIOwned"}
+        apply_agent(cluster, True)
+        wait_until(lambda: all_capable(cluster, node_ips), timeout=180, description="egress back on every node")
+        for node, ip in node_ips.items():
+            wait_until(lambda ip=ip: PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), timeout=120,
+                       description=f"{node}: the plugin chained again")
+            if node not in owned:
+                wait_until(lambda node=node: "plugin binary installed" in cni_log(cluster, node, since), timeout=60,
+                           description=f"{node}: the binary copied")
+
     # Break-glass: the node's agent is gone and egress is still programmed.
     # cleanup refuses while the LBNodeAgent enables egress, removes all of it
     # with --force, and the agent coming back rebuilds it.
@@ -1427,7 +4325,14 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
         assert egress_pins(ip) == [], f"{n}: egress pins left by cleanup"
         assert "does not exist" in ssh(ip, f"ip link show {TUNNEL} 2>&1 || true", check=False), f"{n}: tunnel left"
         assert "purelb_egress" not in ssh(ip, "sudo nft list tables", check=False), f"{n}: nft table left"
-        assert PLUGIN not in cni_chain(ip)[1] and not has_plugin_binary(ip), f"{n}: plugin left"
+        if n in owned:
+            # The CNI's own configuration chains the plugin (Cilium's
+            # cni.configMap): entry and binary stay, said as a warning.
+            assert "WARN" in cleaned.stdout and "CNI's own configuration" in cleaned.stdout, cleaned
+            assert PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), f"{n}: the CNI-owned entry needs its binary"
+        else:
+            assert "WARN" not in cleaned.stdout, cleaned
+            assert PLUGIN not in cni_chain(ip)[1] and not has_plugin_binary(ip), f"{n}: plugin left"
         for f in ("/var/lib/purelb/egress-snapshot.json", "/var/lib/purelb/cni-desired.json", RECORDS):
             assert ssh(ip, f"sudo test -e {f} && echo yes || true", check=False).strip() != "yes", f"{n}: {f} left"
     finally:
@@ -1438,6 +4343,12 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     wait_until(lambda: PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), timeout=120, description=f"{n}: chained again")
     for a in (env.v4, env.v6):
         wait_until(lambda a=a: len(announcers(cluster, a)) == 1, timeout=120, description=f"one holder of {a}")
+    # All those copies stayed inside the installer's memory limit: a kill
+    # would restart it and could leave a partial copy.
+    assert cni_restarts(cluster, node_ips) == cni_restarted, "purelb-cni restarted during the test"
+    for node, ip in node_ips.items():
+        assert ssh(ip, f"sudo find {CNI_BIN} -maxdepth 1 -name '.purelb-egress-*'", check=False).strip() == "", \
+            f"{node}: a partial copy of the plugin left"
 
 
 def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_ips: Dict[str, str], router: Router,
@@ -1490,7 +4401,9 @@ def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_i
         # the plugin for some seconds: a window the user accepted (2026-11-03).
         # It must then be held and reported. Every other CNI closes it.
         boot_window = "antrea" in cni_chain(ip)[0] and bool(stray)
-        assert boot_window or not stray, f"through the reboot the pod's SYNs left from {stray}, not only {env.r4}"
+        # The router's lines, with its timestamps: when, against the reboot.
+        when = [ln for ln in cap.lines if any(f" {s}." in ln for s in stray)][:10]
+        assert boot_window or not stray, f"through the reboot the pod's SYNs left from {stray}, not only {env.r4}: {when}"
         assert any(src == env.r4 for src, _, _ in syns[-20:]), f"the pod's traffic not back on {env.r4}: {syns[-5:]}"
         assert PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), f"{n}: the plugin not chained again"
         reported = [e for e in unrecorded_events(cluster, NS, name)
@@ -1501,9 +4414,24 @@ def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_i
             assert records_of(ip, name), f"{n}: the pod's new sandbox has no record: it bypassed the plugin"
             assert not reported, "reported as started without the plugin"
         # The table is rewritten many times during a boot: the probe still
-        # counts every datagram it sent, and finds the same stage.
+        # counts every datagram it sent, and finds the same stage. In the
+        # boot window the pod's sandbox started before the plugin, so it
+        # sent no ADD and asked no probe: the node classifies by source
+        # address until a selected pod's ADD probes.
+        if boot_window:
+            print(f"{n}: the pod's sandbox started before the plugin (the boot window): no probe from it")
+            return
         probe = wait_until(probed, timeout=60, description=f"{n}'s stage after the reboot")
-        assert probe["stage"] == stage, f"{n}: {stage} before the reboot: {probe}"
+        if stage == "SourceIP" and probe["stage"] == "Mark":
+            # The probe ran before the CNI's dataplane cleared pl_pod_tag's
+            # mark (Calico eBPF, finishing its start after the boot): the
+            # first FailClosed flow without the mark moves the node back to
+            # source addresses, classified by them meanwhile (Backstop, user
+            # decision 2026-11-20).
+            wait_until(lambda: "classifying every pod by source address" in agent_log(cluster, n), timeout=120,
+                       description=f"{n} back to classifying by source address")
+        else:
+            assert probe["stage"] == stage, f"{n}: {stage} before the reboot: {probe}"
         if stage != "Bypassed":
             counts = re.findall(r"IPv[46] (\d+)/(\d+)/(\d+)", probe["detail"])
             assert counts and all(c == ("3", "3", "3") or (stage == "SourceIP" and c[0] == c[2] == "3") for c in counts), \

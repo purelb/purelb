@@ -208,17 +208,7 @@ def _apply_agent(cluster: Cluster, topo: topology.Topology,
             },
         }
     )
-    cluster.restart_daemonset(cluster.purelb_namespace, "lbnodeagent")
-    # The rollout replaces one node at a time and holds each new pod for
-    # minReadySeconds (30s) before moving on, so it scales with the nodes:
-    # allow startup + 30s per node, plus slack.
-    wait_until(
-        lambda: cluster.daemonset_ready(
-            cluster.purelb_namespace, "lbnodeagent", expect_nodes=len(topo.node_ips)
-        ) or None,
-        timeout=len(topo.node_ips) * 75.0 + 60.0, interval=3.0,
-        description="every lbnodeagent to come back with the new GARP config",
-    )
+    cluster.restart_lbnodeagents(len(topo.node_ips))
 
     def all_scrapable() -> Optional[bool]:
         for node in topo.node_ips:
@@ -295,11 +285,10 @@ def garp_enabled(cluster: Cluster, topo: topology.Topology, lbnodeagent: str,
     second fixture; teardown restores the plain spec either way.
 
     Module-scoped, and it reconfigures only when the config actually
-    changes. Each change costs a DaemonSet rollout -- ~100s, since pods
-    are replaced one at a time and the wait is now for the rollout to
-    genuinely complete -- and a function-scoped version paid that twice
-    per test even though three of the four tests here want identical
-    settings. Eight rollouts became three, with no loss of isolation: the
+    changes. Each change restarts every agent, and a function-scoped
+    version paid that twice per test even though three of the four tests
+    here want identical settings. Eight restarts became three, with no
+    loss of isolation: the
     only test that wants something different asks for it, and the
     comparison applies it.
     """

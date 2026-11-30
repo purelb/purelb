@@ -52,8 +52,8 @@ func init() {
 // sandboxes started while no agent answered. Queue goroutine only.
 func (a *Agent) syncRecords(s *session, pn *podNode) {
 	var tagged map[netip.Addr]datapath.PodDev
-	if t := a.tagged.Load(); t != nil {
-		tagged = *t
+	if tv := a.tags.Load(); tv != nil {
+		tagged = tv.tagged
 	}
 	var wired []*corev1.Pod
 	present := map[types.UID]bool{}
@@ -119,7 +119,7 @@ func (a *Agent) unrecorded(pods []*corev1.Pod) []*corev1.Pod {
 	var out []*corev1.Pod
 	for _, pod := range pods {
 		if !slices.ContainsFunc(podIPs(pod), func(ip netip.Addr) bool {
-			return have[key{string(pod.UID), ip}] || have[key{pod.Namespace + "/" + pod.Name, ip}]
+			return have[key{sandboxUID(pod), ip}] || have[key{pod.Namespace + "/" + pod.Name, ip}]
 		}) {
 			out = append(out, pod)
 		}

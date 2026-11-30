@@ -47,7 +47,8 @@ func TestStageOf(t *testing.T) {
 		{"tagged and forwarded", map[string]datapath.ProbeCount{"4": pc(1, 1, 1), "6": pc(2, 2, 2)}, both, cnisock.StageMark, "IPv4 1/1/1, IPv6 2/2/2"},
 		{"untagged", map[string]datapath.ProbeCount{"4": pc(1, 0, 1), "6": pc(1, 1, 1)}, both, cnisock.StageSourceIP, "IPv4 pod traffic reached classify without"},
 		{"some untagged", map[string]datapath.ProbeCount{"4": pc(2, 1, 2)}, v4, cnisock.StageSourceIP, "IPv4"},
-		{"not forwarded", map[string]datapath.ProbeCount{"4": pc(1, 1, 1), "6": pc(0, 0, 0)}, both, cnisock.StageBypassed, "IPv6 pod traffic never reached the forward hook"},
+		{"neither forwarded", map[string]datapath.ProbeCount{"4": pc(0, 0, 0), "6": pc(0, 0, 0)}, both, cnisock.StageBypassed, "IPv4, IPv6 pod traffic never reached the forward hook"},
+		{"one family forwarded, inconclusive", map[string]datapath.ProbeCount{"4": pc(3, 3, 3), "6": pc(0, 0, 0)}, both, "", "IPv6 pod traffic never reached the forward hook, the other family's did"},
 		{"seen, not forwarded", map[string]datapath.ProbeCount{"4": pc(1, 1, 0)}, v4, cnisock.StageBypassed, "IPv4 1/1/0"},
 		{"an unprobed family ignored", map[string]datapath.ProbeCount{"4": pc(1, 1, 1)}, v4, cnisock.StageMark, "IPv4 1/1/1"},
 	} {
@@ -162,7 +163,7 @@ func TestProbeReportFailClosedWaits(t *testing.T) {
 	<-open.done // its background watch reads probeSettle
 }
 
-// The stage found, the datapath is told at once (found on t2-cilium: it waited
+// The stage found, the datapath is told at once (found on a Cilium cluster: it waited
 // for the next reconcile, and the FailClosed pod for it).
 func TestSettledAppliesAtOnce(t *testing.T) {
 	a := New(log.NewNopLogger(), testNode, "purelb-system")
@@ -244,4 +245,150 @@ func TestProbeReport(t *testing.T) {
 	a.prober.Store(nil)
 	a.settled()
 	assert.Nil(t, a.stage.Load())
+
+	// One family forwarded, the other never: inconclusive, no stage; the
+	// next selected pod probes again (user decision 2026-11-20).
+	a.probeCounts = func() (map[string]datapath.ProbeCount, error) {
+		return map[string]datapath.ProbeCount{"4": pc(3, 3, 3)}, nil
+	}
+	tk, resp, _ = report(ips)
+	assert.Equal(t, cnisock.ResultReady, resp.Result)
+	assert.Nil(t, tk.result.Load())
+	assert.True(t, tk.failed.Load())
+	a.settled()
+	assert.Nil(t, a.stage.Load(), "no stage")
+	assert.Nil(t, a.prober.Load(), "the next selected pod is asked")
+
+	// The counters count for the session: the probe asked again is judged
+	// by what its own datagrams added, here nothing in either family (an
+	// eBPF-stage node whose first IPv4 datagram went up the stack once, at
+	// boot: found on a test cluster).
+	tk = &probeTicket{container: "c1", at: time.Now(), base: map[string]datapath.ProbeCount{"4": pc(3, 3, 3)}}
+	a.prober.Store(tk)
+	a.settleProbe(tk, "ns/p", map[string]bool{"4": true, "6": true})
+	require.NotNil(t, tk.result.Load())
+	assert.Equal(t, cnisock.StageBypassed, tk.result.Load().stage, "nothing since it was asked")
+}
+
+// What each family counted since base; a counter that went back (recreated)
+// counts from zero.
+func TestProbeCountsSince(t *testing.T) {
+	base := map[string]datapath.ProbeCount{"4": pc(3, 3, 3), "6": pc(2, 0, 2)}
+	assert.Equal(t, map[string]datapath.ProbeCount{"4": pc(3, 2, 3), "6": pc(1, 0, 1)},
+		since(map[string]datapath.ProbeCount{"4": pc(6, 5, 6), "6": pc(1, 0, 1)}, base))
+	assert.Equal(t, map[string]datapath.ProbeCount{"4": pc(1, 1, 1)}, since(map[string]datapath.ProbeCount{"4": pc(1, 1, 1)}, nil))
+}
+
+// A node classifying by mark moves to source addresses once a FailClosed
+// pod's new flow arrived without the mark; nothing else moves it.
+func TestMarkCleared(t *testing.T) {
+	mark, src := &stageResult{stage: cnisock.StageMark}, &stageResult{stage: cnisock.StageSourceIP}
+	assert.True(t, markCleared(map[string]uint64{"4": 1}, mark))
+	assert.True(t, markCleared(map[string]uint64{"6": 2}, mark))
+	assert.False(t, markCleared(map[string]uint64{"4": 0, "6": 0}, mark), "none untagged")
+	assert.False(t, markCleared(map[string]uint64{"4": 3}, src), "already by source address")
+	assert.False(t, markCleared(map[string]uint64{"4": 3}, nil), "no stage yet")
+}
+
+// A node with no stage and no ADD to ask the plugin probes as a running
+// pod's (user decision 2026-11-21): a selected pod with a pod-set and no
+// hold, its veth tagged as planned, no ADD of it waiting; one at a time,
+// not again for probeTimeout after a failure; judged as the plugin's.
+func TestProbeRunning(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	a.now = func() time.Time { return now }
+	add := func(string, bool) {}
+	a.enqueue.Store(&add)
+	defer func(d time.Duration) { probeSettle = d }(probeSettle)
+	probeSettle = 2 * time.Second
+	type sent struct {
+		dev datapath.PodDevice
+		ips []netip.Addr
+	}
+	calls := make(chan sent, 4)
+	var injectErr atomic.Pointer[error]
+	a.injectProbe = func(d datapath.PodDevice, ips []netip.Addr) error {
+		calls <- sent{d, ips}
+		if e := injectErr.Load(); e != nil {
+			return *e
+		}
+		return nil
+	}
+	var counts atomic.Pointer[map[string]datapath.ProbeCount]
+	zero := map[string]datapath.ProbeCount{}
+	counts.Store(&zero)
+	a.probeCounts = func() (map[string]datapath.ProbeCount, error) { return *counts.Load(), nil }
+
+	ip := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	a4, a6, b4, h4, k4, u4, w4 := ip("10.1.0.1"), ip("fd04::1"), ip("10.1.0.2"), ip("10.1.0.3"), ip("10.1.0.4"),
+		ip("10.1.0.5"), ip("10.1.0.6")
+	sel := func(ips ...netip.Addr) podState { return podState{selected: true, podSet: 3, ips: ips} }
+	held := sel(h4)
+	held.hold = true
+	pn := &podNode{pods: map[string]podState{
+		"p/held": held, "p/netkit": sel(k4), "p/plain": {ips: []netip.Addr{u4}}, "p/waiting": sel(w4),
+		"p/wrongset": sel(b4), "q/dual": sel(a4, a6)}}
+	tagged := map[netip.Addr]datapath.PodDev{a4: {PodSet: 3}, a6: {PodSet: 3}, b4: {PodSet: 2}, h4: {PodSet: 3, Hold: true},
+		k4: {PodSet: 3}, u4: {}, w4: {PodSet: 3}}
+	veth := func(n string, i int) datapath.PodDevice { return datapath.PodDevice{Ifindex: i, Name: n, Kind: "veth"} }
+	devs := map[netip.Addr]datapath.PodDevice{a4: veth("vq", 7), a6: veth("vq", 7), b4: veth("vb", 8), h4: veth("vh", 9),
+		k4: {Ifindex: 10, Name: "nk", Kind: "netkit"}, u4: veth("vu", 11), w4: veth("vw", 12)}
+	tv := &tagView{tagged: tagged, devs: devs}
+	a.waiters.Store("c-w", &waiter{namespace: "p", name: "waiting"})
+
+	// The stage known, or a sandbox probing: nothing sent.
+	a.stage.Store(&stageResult{stage: cnisock.StageMark})
+	a.probeRunning(pn, tv)
+	a.stage.Store(nil)
+	a.prober.Store(&probeTicket{container: "c1", at: now})
+	a.probeRunning(pn, tv)
+	assert.Equal(t, "c1", a.prober.Load().container)
+	a.prober.Store(nil)
+	assert.Empty(t, calls)
+
+	// The one eligible pod, both its families, on its veth.
+	a.probeRunning(pn, tv)
+	c := <-calls
+	assert.Equal(t, 7, c.dev.Ifindex)
+	assert.Equal(t, []netip.Addr{a4, a6}, c.ips)
+	tk := a.prober.Load()
+	require.NotNil(t, tk)
+	assert.Equal(t, "q/dual", tk.pod)
+	a.probeRunning(pn, tv)
+	assert.Same(t, tk, a.prober.Load(), "one at a time")
+	all := map[string]datapath.ProbeCount{"4": pc(3, 3, 3), "6": pc(3, 3, 3)}
+	counts.Store(&all)
+	require.Eventually(t, func() bool { return tk.result.Load() != nil || tk.failed.Load() }, 5*time.Second, 5*time.Millisecond)
+	a.settled()
+	require.NotNil(t, a.stage.Load())
+	assert.Equal(t, cnisock.StageMark, a.stage.Load().stage, "judged as the plugin's")
+
+	// A failed send: the ticket fails, and the next waits probeTimeout.
+	a.stage.Store(nil)
+	counts.Store(&zero)
+	failure := errors.New("no live frames")
+	injectErr.Store(&failure)
+	now = now.Add(probeTimeout)
+	a.probeRunning(pn, tv)
+	<-calls
+	tk = a.prober.Load()
+	require.NotNil(t, tk)
+	require.Eventually(t, tk.failed.Load, 5*time.Second, 5*time.Millisecond)
+	a.settled()
+	assert.Nil(t, a.prober.Load())
+	assert.Nil(t, a.stage.Load())
+	a.probeRunning(pn, tv)
+	assert.Nil(t, a.prober.Load(), "not again before probeTimeout")
+	now = now.Add(probeTimeout)
+	injectErr.Store(nil)
+	a.probeRunning(pn, tv)
+	select {
+	case <-calls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not sent again after probeTimeout")
+	}
+	tk = a.prober.Load()
+	require.NotNil(t, tk)
+	require.Eventually(t, func() bool { return tk.result.Load() != nil || tk.failed.Load() }, 5*time.Second, 5*time.Millisecond)
 }

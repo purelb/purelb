@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"syscall"
@@ -34,6 +35,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"purelb.io/internal/bpfpin"
 )
 
 const (
@@ -99,10 +102,50 @@ func tcpSeg(sport, dport uint16, flags uint8) []byte {
 	return b
 }
 
+// A pod's flow behind IPv6 extension headers is classified on the ports after
+// them, and its source and port are translated; one the walk can't finish is
+// dropped, not sent untranslated.
+func TestPodOutExtensionHeaders(t *testing.T) {
+	const hopByHop, dest = 0, 60
+	f := families[1]
+	s := newStageH(t)
+	pkt := func(kinds ...uint8) []byte {
+		return frame(0x86dd, nil, ipv6(s.pod[true], f.server, kinds[0], append(ipv6Ext(protoTCP, kinds...), tcpSeg(40000, 443, flagSYN)...)))
+	}
+	ret, data, _ := s.out(pkt(hopByHop, dest))
+	require.Equal(t, uint32(tcxRedirect), ret)
+	assert.Equal(t, f.egress.AsSlice(), data[14+8:14+24], "translated")
+	port := binary.BigEndian.Uint16(data[14+40+16:])
+	assert.GreaterOrEqual(t, port, uint16(stageFirst))
+	assert.LessOrEqual(t, port, uint16(stageLast))
+	assert.Equal(t, uint64(1), s.count("nat_new", true))
+
+	before := s.count("malformed", true)
+	ret, _, _ = s.out(pkt(dest, dest, dest, dest, dest, dest, dest, dest))
+	assert.Equal(t, uint32(tcxDrop), ret, "past the walk: never untranslated")
+	assert.Equal(t, before+1, s.count("malformed", true))
+
+	// Too short for its header, either family.
+	for _, f := range families {
+		before := s.count("malformed", f.v6)
+		ret, _, _ := s.out(s.pkt(f, protoUDP, []byte{1, 2, 3, 4}))
+		assert.Equal(t, uint32(tcxDrop), ret, "%s: short", f.name)
+		assert.Equal(t, before+1, s.count("malformed", f.v6), f.name)
+	}
+
+	// An unselected pod's packets aren't ours to judge (goal 7).
+	require.NoError(t, s.o.SetPodDev(stageIfindex, PodDev{V4: pod4, V6: pod6}))
+	before = s.total()
+	ret, _, _ = s.out(pkt(dest, dest, dest, dest, dest, dest, dest, dest))
+	assert.Equal(t, tcxNext, ret, "unselected")
+	assert.Equal(t, before, s.total(), "uncounted")
+}
+
 const (
 	flagSYN = 0x02
 	flagACK = 0x10
 	flagFIN = 0x01
+	flagRST = 0x04
 )
 
 func (s *stageH) srcOf(f family, data []byte) (netip.Addr, uint16) {
@@ -429,13 +472,13 @@ func TestNatUpkeep(t *testing.T) {
 	}
 	now, err := MonotonicNow()
 	require.NoError(t, err)
-	n, err := s.o.NatGC(now)
+	n, _, err := s.o.NatGC(now)
 	require.NoError(t, err)
 	assert.Zero(t, n, "nothing idle")
-	n, err = s.o.NatGC(now + natUDPNew + time.Second)
+	n, _, err = s.o.NatGC(now + natUDPNew + time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n, "the unanswered UDP flow; the TCP SYN has longer")
-	n, err = s.o.NatGC(now + natTCPSyn + time.Second)
+	n, _, err = s.o.NatGC(now + natTCPSyn + time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
 	assert.Zero(t, entries(t, s.o), "both entries of both flows")
@@ -446,6 +489,53 @@ func TestNatUpkeep(t *testing.T) {
 	require.Len(t, flows, 1)
 	require.NoError(t, s.o.NatDelete(flows[0]))
 	assert.Zero(t, entries(t, s.o))
+}
+
+// The cleanup keeps a flow its scan found idle when the same tuple opens
+// again before the delete: a pod that resets a connection can reuse its
+// source port at once (no TIME_WAIT), and its SYN reuses the closed flow's
+// entries. Deleting by the scan alone lost the new flow: its next packet
+// passed untranslated (nat_midstream). Both families.
+func TestNatGCKeepsReopenedFlow(t *testing.T) {
+	s := newStageH(t)
+	for _, f := range families {
+		syn := s.pkt(f, protoTCP, tcpSeg(40010, 443, flagSYN))
+		s.out(syn)
+		s.out(s.pkt(f, protoTCP, tcpSeg(40010, 443, flagRST)))
+		now, err := MonotonicNow()
+		require.NoError(t, err)
+		later := now + natClosing + time.Second
+		flows, err := s.o.NatFlows()
+		require.NoError(t, err)
+		var idle []NatFlow
+		for _, fl := range flows {
+			if fl.Pod == s.pod[f.v6] && later-fl.Seen > natTimeout(fl.Proto, fl.State) {
+				idle = append(idle, fl)
+			}
+		}
+		require.Len(t, idle, 1, "%s: the reset flow is idle at the scan", f.name)
+
+		ret, _, _ := s.out(syn) // the same tuple opened again
+		require.Equal(t, uint32(tcxRedirect), ret, f.name)
+		gone, err := s.o.natDeleteIdle(idle[0], later)
+		require.NoError(t, err)
+		assert.False(t, gone, "%s: used since the scan", f.name)
+		assert.Equal(t, 2, entries(t, s.o), "%s: both entries kept", f.name)
+
+		mid := s.count("nat_midstream", f.v6)
+		ret, data, _ := s.out(s.pkt(f, protoTCP, tcpSeg(40010, 443, flagACK)))
+		assert.Equal(t, uint32(tcxRedirect), ret, f.name)
+		src, _ := s.srcOf(f, data)
+		assert.Equal(t, f.egress, src, "%s: still translated", f.name)
+		assert.Equal(t, mid, s.count("nat_midstream", f.v6), f.name)
+
+		// Idle again and unused: deleted.
+		deleted, skipped, err := s.o.NatGC(later + natTCPSyn)
+		require.NoError(t, err)
+		assert.Equal(t, 1, deleted, f.name)
+		assert.Zero(t, skipped, f.name)
+		assert.Zero(t, entries(t, s.o), f.name)
+	}
 }
 
 func entries(t *testing.T, o *Objects) int {
@@ -852,6 +942,18 @@ func podStageCase(t *testing.T, v6 bool) {
 		}
 	}))
 
+	// A pod's packet to its node's directed broadcast never reaches
+	// pl_pod_out: the node's local table delivers it there, so it is neither
+	// translated nor sent out (transit's drop isn't needed on this path).
+	if !v6 {
+		heard := listenUDP(t, s.srv, 5353)
+		before := s.counts()["nat_new"][0]
+		sendUDP(t, s.pod, "172.30.10.255", 5353, 5)
+		time.Sleep(300 * time.Millisecond)
+		assert.Zero(t, heard(), "the server heard a pod's broadcast")
+		assert.Equal(t, before, s.counts()["nat_new"][0], "a pod's broadcast was translated")
+	}
+
 	// A cluster destination isn't egress: the far end sees the pod.
 	var seen string
 	require.NoError(t, s.pod.in(func() error {
@@ -998,7 +1100,7 @@ func TestNetnsEBPFStageTunnel(t *testing.T) {
 	for _, inner6 := range []bool{false, true} {
 		for _, under6 := range []bool{false, true} {
 			for _, l2 := range []bool{false, true} {
-				c := tunCase{inner6, under6, l2}
+				c := tunCase{inner6: inner6, under6: under6, l2: l2}
 				t.Run(c.String(), func(t *testing.T) { stageTunnelCase(t, c) })
 			}
 		}
@@ -1158,6 +1260,60 @@ func newStageTunnel(t *testing.T, c tunCase) (pod, srv *host, objA, objB *Object
 	return pod, srv, objA, objB
 }
 
+// A netkit peer link's info names the pod-side device, not the host side it
+// was attached to (measured on 6.12): LinkDevice says so, and the next
+// AttachNetkitPeer takes the pinned link over in place instead of taking it
+// for stale and attaching another (which, done on every apply, re-attached
+// every netkit pod's program, at a cost growing with the pods).
+func TestNetnsNetkitPeerLinkAdopted(t *testing.T) {
+	netnsOrSkip(t)
+	if !bpfpin.Usable("/sys/fs/bpf") {
+		skipOrFailNetns(t, "no bpffs at /sys/fs/bpf")
+	}
+	dir, err := os.MkdirTemp("/sys/fs/bpf", "datapath-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	pod, nd := newHost(t, "pod"), newHost(t, "node")
+	for _, n := range []string{"d1", "d2", "d3"} { // the host side's index isn't the pod side's
+		require.NoError(t, nd.nl.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: n}}))
+	}
+	nk := &netlink.Netkit{LinkAttrs: netlink.LinkAttrs{Name: "nk0"}, Mode: netlink.NETKIT_MODE_L3,
+		Policy: netlink.NETKIT_POLICY_FORWARD, PeerPolicy: netlink.NETKIT_POLICY_FORWARD}
+	peer := netlink.NewLinkAttrs()
+	peer.Name = "eth0"
+	peer.Namespace = netlink.NsFd(int(pod.ns))
+	nk.SetPeerAttrs(&peer)
+	if err := nd.nl.LinkAdd(nk); err != nil {
+		t.Skipf("no netkit on this kernel (it needs 6.7): %v", err)
+	}
+	host, podIdx := nd.link(t, "nk0").Attrs().Index, pod.link(t, "eth0").Attrs().Index
+	require.NotEqual(t, host, podIdx)
+	o := load(t)
+	attach := func() link.Link {
+		var l link.Link
+		require.NoError(t, nd.in(func() error {
+			var err error
+			l, err = AttachNetkitPeer(dir, "pl_pod_tag-nk0", host, o.PlPodTag)
+			return err
+		}))
+		t.Cleanup(func() { _ = l.Close() })
+		return l
+	}
+	first := attach()
+	info, err := first.Info()
+	require.NoError(t, err)
+	assert.Equal(t, podIdx, int(info.Netkit().Ifindex), "the link names the pod side")
+	assert.Equal(t, int(info.Netkit().Ifindex), LinkDevice(nd.nl, host, info))
+
+	second := attach()
+	again, err := second.Info()
+	require.NoError(t, err)
+	assert.Equal(t, info.ID, again.ID, "the pinned link taken over, not replaced")
+	still, err := first.Info()
+	require.NoError(t, err)
+	assert.Equal(t, podIdx, int(still.Netkit().Ifindex), "and still attached")
+}
+
 // A netkit pod: pl_pod_tag at the peer hook, replies by bpf_redirect_peer to
 // the primary, the pod found by source address when no ingress device names
 // it.
@@ -1312,9 +1468,10 @@ func TestEBPFStageCost(t *testing.T) {
 	t.Logf("pl_pod_out, established TCP: +%v", once(func(int) []byte { return established })-base)
 	require.Equal(t, before+2000, s.count("nat_out", false), "the path timed is the flow's")
 	require.Equal(t, uint64(1), s.count("nat_new", false))
-	t.Logf("pl_pod_out, new flow (1 policy, 2,000 flows): +%v",
-		once(func(i int) []byte { return s.pkt(f, protoTCP, tcpSeg(uint16(10000+i), 443, flagSYN)) })-base)
+	nf := once(func(i int) []byte { return s.pkt(f, protoTCP, tcpSeg(uint16(10000+i), 443, flagSYN)) }) - base
+	t.Logf("pl_pod_out, new flow (1 policy, 2,000 flows): +%v", nf)
 	require.Equal(t, uint64(2001), s.count("nat_new", false))
+	t.Logf("GATE stage_new_flow %d ns", nf.Nanoseconds())
 }
 
 // pl_pod_inbound runs on every packet delivered to a socket on an eBPF-stage
@@ -1368,4 +1525,54 @@ func TestPodSrcReusedAddress(t *testing.T) {
 	require.NoError(t, o.PodSrc.Lookup(&k4, &ifx), "the newer pod's")
 	assert.Equal(t, uint32(4), ifx)
 	assert.Error(t, o.PodSrc.Lookup(&k6, &ifx), "the old pod's alone goes")
+}
+
+// TestNetnsHeadProgram finds a chain's first program with one query: none
+// on an empty chain, the one there, and the first of two (the kernel
+// answers ENOSPC for a one-id buffer, the first id filled).
+func TestNetnsHeadProgram(t *testing.T) {
+	netnsOrSkip(t)
+	h := newHost(t, "head")
+	require.NoError(t, h.nl.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "d0"}}))
+	idx := h.link(t, "d0").Attrs().Index
+	o := load(t)
+	id := func(p *ebpf.Program) ebpf.ProgramID {
+		info, err := p.Info()
+		require.NoError(t, err)
+		v, ok := info.ID()
+		require.True(t, ok)
+		return v
+	}
+	head := func() (ebpf.ProgramID, bool) {
+		var got ebpf.ProgramID
+		var ok bool
+		require.NoError(t, h.in(func() error {
+			var err error
+			got, ok, err = headProgram(idx, ebpf.AttachTCXIngress)
+			return err
+		}))
+		return got, ok
+	}
+	_, ok := head()
+	assert.False(t, ok, "an empty chain")
+	attach := func(p *ebpf.Program) {
+		require.NoError(t, h.in(func() error {
+			l, err := link.AttachTCX(link.TCXOptions{Program: p, Interface: idx, Attach: ebpf.AttachTCXIngress, Anchor: link.Head()})
+			if err == nil {
+				t.Cleanup(func() { _ = l.Close() })
+			}
+			return err
+		}))
+	}
+	attach(o.PlPodTag)
+	got, ok := head()
+	assert.True(t, ok)
+	assert.Equal(t, id(o.PlPodTag), got)
+	attach(o.PlSteer)
+	got, ok = head()
+	assert.True(t, ok)
+	assert.Equal(t, id(o.PlSteer), got, "the first of two")
+	var at bool
+	require.NoError(t, h.in(func() error { at = AtHead(idx, ebpf.AttachTCXIngress, o.PlPodTag); return nil }))
+	assert.False(t, at, "pl_pod_tag overtaken")
 }

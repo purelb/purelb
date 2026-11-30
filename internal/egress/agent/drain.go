@@ -35,8 +35,42 @@ var ctDeleted = prometheus.NewCounterVec(prometheus.CounterOpts{
 		"(its drain reached the maximum, or it was removed), a deleted pod's (§5.6), and every one at teardown.",
 }, []string{"reason"})
 
+// ctInsertFailed is the netfilter stage's NAT exhaustion: the kernel's
+// conntrack insert_failed, which is node-wide and has no family (the eBPF
+// stage's own is nat_insert_failed_total{family}).
+var ctInsertFailed = prometheus.NewCounter(prometheus.CounterOpts{
+	Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "conntrack_insert_failed_total",
+	Help: "On netfilter-stage nodes while the pod stage runs: new connections conntrack couldn't confirm, node-wide " +
+		"and not only egress. An egress slice out of free ports fails this way.",
+})
+
 func init() {
-	prometheus.MustRegister(ctDeleted)
+	prometheus.MustRegister(ctDeleted, ctInsertFailed)
+}
+
+// readInsertFailed is conntrack's insert_failed; tests replace it.
+var readInsertFailed = datapath.ConntrackInsertFailed
+
+// syncInsertFailed moves conntrack_insert_failed_total by the kernel's
+// insert_failed since the last read. The first read while the pod stage runs
+// only takes the count, so failures from before it (or from another agent)
+// aren't counted. Datapath goroutine only.
+func (a *Agent) syncInsertFailed(st *dpState) {
+	if st.table == nil || st.table.Pods == nil {
+		st.ctInsertRead = false
+		return
+	}
+	n, err := readInsertFailed()
+	if err != nil {
+		logging.Debug(a.logger, "op", "egressConntrack", "node", a.node, "error", err, "msg", "reading conntrack's statistics")
+		return
+	}
+	if st.ctInsertRead && n > st.ctInsertFailed {
+		ctInsertFailed.Add(float64(n - st.ctInsertFailed))
+		logging.Info(a.logger, "op", "egressConntrack", "node", a.node, "insertFailed", n-st.ctInsertFailed,
+			"msg", "conntrack refused new connections; an egress slice may be out of free ports")
+	}
+	st.ctInsertFailed, st.ctInsertRead = n, true
 }
 
 // ctInUse reports whether conntrack may still carry mark field value id
@@ -91,9 +125,11 @@ func (a *Agent) syncConntrack(st *dpState, w dpWant) {
 	for _, id := range w.retired {
 		flows, err := datapath.CtFlows(shift, id)
 		if err == nil && len(flows) > 0 {
-			if err = datapath.CtFlush(shift, id); err == nil {
-				ctDeleted.WithLabelValues("slotRetired").Add(float64(len(flows)))
-				logging.Info(a.logger, "op", "egressConntrack", "node", a.node, "slot", id, "flows", len(flows),
+			var n int
+			n, err = datapath.CtDeleteFlows(flows)
+			if n > 0 {
+				ctDeleted.WithLabelValues("slotRetired").Add(float64(n))
+				logging.Info(a.logger, "op", "egressConntrack", "node", a.node, "slot", id, "flows", n,
 					"msg", "reset the flows left on a retired slot")
 			}
 		}
