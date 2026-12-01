@@ -31,6 +31,8 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
@@ -195,6 +197,14 @@ func (r *Reconciler) start(stop <-chan struct{}, kube kubernetes.Interface, pure
 		r.synced.Store(true)
 		return nil
 	}
+	if kind := unreadable(kube, purelb, r.namespace); kind != "" {
+		r.enabled = false
+		logging.Info(r.logger, "op", "egressStart", "kind", kind,
+			"msg", "the egress CRDs are installed but this allocator may not list "+kind+
+				": egress isn't installed (Helm egress.enabled=false, or a manifest without egress); egress is off")
+		r.synced.Store(true)
+		return nil
+	}
 
 	if r.recorder == nil {
 		sch := runtime.NewScheme()
@@ -304,6 +314,43 @@ func (r *Reconciler) start(stop <-chan struct{}, kube kubernetes.Interface, pure
 		}
 	}()
 	return nil
+}
+
+// unreadable returns the first kind egress watches that this allocator
+// may not list, "" when it may list them all. Helm installs the egress
+// CRDs with every release (crds/ can't be templated) and a manifest
+// install without egress leaves an earlier install's, but egress's RBAC
+// comes only with egress: without it the informers would retry for good,
+// and allocation waits for them. Any other error is left to the
+// informers, which retry it: a passing API fault mustn't turn egress off.
+func unreadable(kube kubernetes.Interface, purelb versioned.Interface, ns string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	opts := metav1.ListOptions{Limit: 1}
+	v2 := purelb.PurelbV2()
+	for _, l := range []struct {
+		kind string
+		list func() error
+	}{
+		{"egresses", func() error { _, err := v2.Egresses("").List(ctx, opts); return err }},
+		{"clusteregresses", func() error { _, err := v2.ClusterEgresses().List(ctx, opts); return err }},
+		{"egressnodestates", func() error { _, err := v2.EgressNodeStates().List(ctx, opts); return err }},
+		{"lbnodeagents", func() error { _, err := v2.LBNodeAgents("").List(ctx, opts); return err }},
+		{"egressendpoints", func() error { _, err := v2.EgressEndpointses(ns).List(ctx, opts); return err }},
+		{"egressmembers", func() error { _, err := v2.EgressMemberses(ns).List(ctx, opts); return err }},
+		{"egressaddresses", func() error { _, err := v2.EgressAddresses(ns).List(ctx, opts); return err }},
+		{"pods", func() error { _, err := kube.CoreV1().Pods("").List(ctx, opts); return err }},
+		{"namespaces", func() error { _, err := kube.CoreV1().Namespaces().List(ctx, opts); return err }},
+		{"nodes", func() error { _, err := kube.CoreV1().Nodes().List(ctx, opts); return err }},
+		{"services", func() error { _, err := kube.CoreV1().Services("").List(ctx, opts); return err }},
+		{"leases", func() error { _, err := kube.CoordinationV1().Leases(ns).List(ctx, opts); return err }},
+		{"statefulsets", func() error { _, err := kube.AppsV1().StatefulSets("").List(ctx, opts); return err }},
+	} {
+		if k8serrors.IsForbidden(l.list()) {
+			return l.kind
+		}
+	}
+	return ""
 }
 
 // crdsInstalled reports whether the API server serves the Egress kind.

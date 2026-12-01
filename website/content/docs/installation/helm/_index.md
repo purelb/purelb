@@ -101,4 +101,4 @@ Existing services retain their allocated addresses during the upgrade.
 
 ## Egress
 
-`egress.enabled` (default `true`) installs [egress]({{< relref "/docs/configuration/egress" >}})'s RBAC and the `purelb-cni` DaemonSet, idle until an LBNodeAgent enables it. Helm always installs the egress CRDs, since it can't template `crds/`. On RKE2 and k3s, set the `purelb-cni` CNI paths in the chart's values.
+`egress.enabled` (default `true`) installs [egress]({{< relref "/docs/configuration/egress" >}})'s RBAC and the `purelb-cni` DaemonSet, idle until an LBNodeAgent enables it. Helm always installs the egress CRDs, since it can't template `crds/`; with `egress.enabled: false` the allocator and agents find no egress RBAC, log that egress isn't installed, and run without it. They decide at startup: changing the value restarts the allocator unless `priorityClassName` is set, in which case restart it yourself. On RKE2 and k3s, set the `purelb-cni` CNI paths in the chart's values.

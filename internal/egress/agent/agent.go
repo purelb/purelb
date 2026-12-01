@@ -30,6 +30,7 @@ import (
 	"github.com/go-kit/log"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
@@ -403,6 +404,20 @@ func (a *Agent) start(stop <-chan struct{}, kube kubernetes.Interface, purelb ve
 	}
 	if !a.crds {
 		logging.Info(a.logger, "op", "egressStart", "msg", "egress CRDs not installed; egress is off")
+		return nil
+	}
+	// Helm installs the egress CRDs with every release, and a manifest
+	// install without egress leaves an earlier install's; egress's RBAC
+	// comes only with egress. Without it every status write is refused
+	// and retried for good.
+	ctx, cancel := apiContext()
+	_, err = purelb.PurelbV2().EgressNodeStates().Get(ctx, a.node, metav1.GetOptions{})
+	cancel()
+	if k8serrors.IsForbidden(err) {
+		a.crds = false
+		logging.Info(a.logger, "op", "egressStart", "msg",
+			"the egress CRDs are installed but this agent may not read its EgressNodeState: egress isn't installed "+
+				"(Helm egress.enabled=false, or a manifest without egress); egress is off")
 		return nil
 	}
 	b := record.NewBroadcaster()

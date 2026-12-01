@@ -27,9 +27,12 @@ import (
 	"github.com/stretchr/testify/require"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	coreallocator "purelb.io/internal/allocator"
 	"purelb.io/internal/egress"
@@ -166,6 +169,61 @@ func TestStartWithoutCRDs(t *testing.T) {
 	assert.Nil(t, r.Keys())
 	assert.NoError(t, r.Sync("egress/ns/e"))
 	assert.Empty(t, q.keys)
+}
+
+// The egress CRDs without egress's RBAC (Helm installs the CRDs with
+// every release, egress.enabled=false or not; a manifest without egress
+// leaves an earlier install's): egress is off and synced at once, so
+// allocation isn't held for informers that can never list. Any other
+// error leaves egress on, for the informers to retry.
+func TestStartWithoutEgressRBAC(t *testing.T) {
+	for _, c := range []struct {
+		name, resource string
+		kube, passing  bool
+	}{
+		{name: "egresses refused", resource: "egresses"},
+		{name: "pods refused", resource: "pods", kube: true},
+		{name: "a passing fault", resource: "egresses", passing: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			kube := kubefake.NewSimpleClientset()
+			kube.Resources = []*metav1.APIResourceList{{GroupVersion: purelbv2.SchemeGroupVersion.String(),
+				APIResources: []metav1.APIResource{{Name: "egresses"}}}}
+			purelb := purelbfake.NewSimpleClientset()
+			calls := 0
+			fail := func(k8stesting.Action) (bool, runtime.Object, error) {
+				if c.passing {
+					if calls++; calls > 1 {
+						return false, nil, nil
+					}
+					return true, nil, k8serrors.NewInternalError(fmt.Errorf("etcd timeout"))
+				}
+				return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: c.resource}, "", fmt.Errorf("RBAC"))
+			}
+			if c.kube {
+				kube.PrependReactor("list", c.resource, fail)
+			} else {
+				purelb.PrependReactor("list", c.resource, fail)
+			}
+			alloc := coreallocator.New(log.NewNopLogger())
+			alloc.SetClient(nopEvents{})
+			r := New(log.NewNopLogger(), alloc, testNS)
+			r.recorder = &recorder{}
+			alloc.SetEgress(r)
+			stop := make(chan struct{})
+			t.Cleanup(func() { close(stop) })
+			require.NoError(t, r.start(stop, kube, purelb, (&queue{}).add))
+			if c.passing {
+				assert.True(t, r.enabled, "a passing fault doesn't turn egress off")
+				require.Eventually(t, r.Synced, 5*time.Second, 10*time.Millisecond, "the informers retry it")
+				return
+			}
+			assert.True(t, r.Synced(), "synced at once: allocation isn't held")
+			assert.False(t, r.enabled)
+			assert.Nil(t, r.Keys())
+			assert.NoError(t, r.Sync("egress/ns/e"))
+		})
+	}
 }
 
 // With them, every existing policy is queued once the informers sync, and
