@@ -89,8 +89,11 @@ type Table struct {
 // 6.12).
 type Hardening struct {
 	TunnelPort uint16
-	// Nodes are every node's underlay addresses, this node's included.
+	// Nodes are every node's underlay addresses, this node's included;
+	// Self this node's, the only addresses its peers send tunnel traffic
+	// to.
 	Nodes []netip.Addr
+	Self  []netip.Addr
 	// Egress are the egress addresses; ServicePorts the Service ports of
 	// those shared with a Service, which stay open to new connections.
 	Egress       []netip.Addr
@@ -386,7 +389,10 @@ func (b *builder) vmap(name string) []expr.Any {
 //	             but for its own NS/NA and replies
 //	tun_fwd      forward (D20): no forwarded packet reaches a node's
 //	             tunnel port
-//	tun_in       input (D20): the tunnel port accepts nodes only
+//	tun_in       input (D20): the tunnel port accepts nodes only, and
+//	             only at this node's underlay addresses (a pod's packet
+//	             to another of its addresses passes tun_fwd, and the
+//	             CNI's masquerade gives it a node's source)
 //	tun_raw,     raw (prerouting, output): node-to-node tunnel packets
 //	tun_raw_out  skip conntrack
 func (b *builder) hardening(h Hardening) error {
@@ -400,6 +406,8 @@ func (b *builder) hardening(h Hardening) error {
 		{"egress6", nftables.TypeIP6Addr, false},
 		{"nodes4", nftables.TypeIPAddr, false},
 		{"nodes6", nftables.TypeIP6Addr, false},
+		{"self4", nftables.TypeIPAddr, false},
+		{"self6", nftables.TypeIP6Addr, false},
 		{"svcports4", svcPortType4, true},
 		{"svcports6", svcPortType6, true},
 	} {
@@ -448,6 +456,7 @@ func (b *builder) hardening(h Hardening) error {
 	for _, f := range nftFamilies {
 		nodes := "nodes" + f.n
 		b.rule(fwd, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), drop("tun_fwd", f))...)
+		b.rule(tin, cat(f.match(), udpPort(port), f.daddr(1), b.lookup("self"+f.n, true), drop("tun_in", f))...)
 		b.rule(tin, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, true), drop("tun_in", f))...)
 		b.rule(raw, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, false), []expr.Any{&expr.Notrack{}})...)
 		b.rule(rawOut, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), []expr.Any{&expr.Notrack{}})...)
@@ -499,6 +508,9 @@ func hardeningElems(h Hardening) map[string][]nftables.SetElement {
 	}
 	for _, a := range h.Nodes {
 		add("nodes", a, a.AsSlice())
+	}
+	for _, a := range h.Self {
+		add("self", a, a.AsSlice())
 	}
 	for _, p := range h.ServicePorts {
 		// Each field of a concatenated key is padded to 4 bytes.

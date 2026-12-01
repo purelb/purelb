@@ -2228,6 +2228,7 @@ def test_a_host_network_pod_cannot_use_an_egress_address(cluster: Cluster, node_
 GENEVE = """
 import socket, struct, sys
 mode, dst, port, isrc, idst, idport, n = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+isport = int(sys.argv[8]) if len(sys.argv) > 8 else 40000
 def pton(a):
     return socket.inet_pton(socket.AF_INET6 if ":" in a else socket.AF_INET, a)
 def csum(b):
@@ -2235,7 +2236,7 @@ def csum(b):
     s = sum(struct.unpack("!%dH" % (len(b) // 2), b)); s = (s >> 16) + (s & 0xffff); s += s >> 16
     return ~s & 0xffff
 body = b"purelb-e2e-forged"
-udp = struct.pack("!HHHH", 40000, idport, 8 + len(body), 0) + body
+udp = struct.pack("!HHHH", isport, idport, 8 + len(body), 0) + body
 if ":" in isrc:
     proto, inner = 0x86DD, struct.pack("!IHBB16s16s", 0x60000000, len(udp), 17, 64, pton(isrc), pton(idst)) + udp
 else:
@@ -2280,7 +2281,10 @@ def test_forged_geneve_is_refused(cluster: Cluster, node_ips: Dict[str, str], ro
     (malformed). IPv6 to another node goes to its Node IPv6 address:
     a node's other addresses aren't node addresses to PureLB, so a pod's
     packet to one is egress traffic (where Nodes are IPv4 only, only the
-    router sends IPv6 to another node)."""
+    router sends IPv6 to another node). And from an unselected pod to an
+    advertiser's address that isn't a Node address, the inner packet what
+    transit from the pod's node would carry: its node masquerades it to a
+    node source, so the peer's tun_in refuses it by its destination."""
     pod = client_pod(cluster)
     pn = pod.spec.node_name
     other = next(n for n in sorted(node_ips) if n != pn)
@@ -2333,7 +2337,68 @@ def test_forged_geneve_is_refused(cluster: Cluster, node_ips: Dict[str, str], ro
             if any(now[k] != before[k] for k in now):
                 raise
             print("the IPv6 packets behind 8 extension headers never reached PureLB: dropped by the CNI's datapath")
+
+        # To a peer's address that isn't a Node address (a second
+        # interface's), from an unselected pod: tun_fwd and the eBPF stage
+        # know only Node addresses, and the pod's node masquerades the
+        # packet to a node source, so only the peer's tun_in, by the
+        # destination, refuses it. The inner packet is what transit from
+        # the pod's node carries: a routed address the peer advertises, from
+        # a port in the pod's node's slice of it.
+        peer, extra = other_node_address(cluster, node_ips, pn, announcers(cluster, env.r4))
+        if not extra:
+            print("no advertiser of the routed address has an IPv4 address that isn't a Node address: round skipped")
+        else:
+            sl = wait_until(lambda: node_slice(cluster, pn, env.r4), timeout=120,
+                            description=f"{pn}'s Active slice of {env.r4}")
+            sport = int(sl["index"]) * int(sl.get("sliceSize") or 4096) + 77
+            plain = "egress-e2e-plain"
+            cluster.core.create_namespaced_pod(NS, {
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": plain, "labels": {"app": plain}},
+                "spec": {"terminationGracePeriodSeconds": 1, "nodeSelector": {"kubernetes.io/hostname": pn},
+                         "tolerations": [{"key": "node-role.kubernetes.io/control-plane", "operator": "Exists",
+                                          "effect": "NoSchedule"}],
+                         "containers": [{"name": "c", "image": backend.IMAGE, "command": ["sleep", "infinity"]}]}})
+            try:
+                wait_until(lambda: running(cluster, NS, plain), timeout=180, description=f"{plain} running")
+                transit = lambda: agent_metrics(peer).counter(DATAPATH, reason="transit", family="ipv4")  # noqa: E731
+                t0, before = transit(), drop_counts(agent_metrics, [peer])
+                args = f"udp {extra} {port} {env.r4} {env.routed_dst4} {FORGED_PORT} {n} {sport}"
+                own = client.CoreV1Api(client.ApiClient(cluster.core.api_client.configuration))
+                out = stream(own.connect_get_namespaced_pod_exec, plain, NS,
+                             command=["sh", "-c", f"python3 -c {shlex.quote(GENEVE)} {args}"],
+                             stderr=True, stdin=False, stdout=True, tty=False, _request_timeout=60)
+                assert f"sent {n}" in out, f"to {peer}'s {extra}: {out[-500:]}"
+                try:
+                    wait_drops(agent_metrics, [peer], before, {((peer,), "tun_in", "ipv4"): n},
+                               [(peer, r, f) for r in FORGED for f in FAMS])
+                finally:
+                    print(f"forged Geneve to {peer}'s {extra} from {plain} on {pn}: "
+                          f"{transit() - t0:.0f} forwarded as transit")
+                assert transit() == t0, f"{peer} forwarded forged packets from {env.r4} as transit"
+            finally:
+                delete_pod_now(cluster, NS, plain)
     assert cap.count() == 0, f"an inner packet left for {FORGED_PORT}: {cap.lines}"
+
+
+def other_node_address(cluster: Cluster, node_ips: Dict[str, str], avoid: str, among: List[str]) -> Tuple[str, str]:
+    """A node of `among` other than `avoid` and a global IPv4 address it
+    has that isn't one of its Node addresses (a second interface's; not
+    one PureLB placed: kube-lb0's, or noprefixroute) on a subnet holding
+    another node's InternalIP, so a pod's packet to it leaves its node on
+    the underlay, masqueraded to a node source (an overlay address such as
+    flannel.1's would carry the pod's own), or ("", "")."""
+    for n in among:
+        if n == avoid or n not in node_ips:
+            continue
+        known = {a.address for a in cluster.core.read_node(n).status.addresses}
+        out = ssh(node_ips[n], "ip -4 -o addr show scope global | awk '$2 != \"kube-lb0\" && !/noprefixroute/ {print $4}'",
+                  check=False)
+        for cidr in out.split():
+            a, net = cidr.split("/")[0], ipaddress.ip_network(cidr, strict=False)
+            if a not in known and any(m != n and ipaddress.ip_address(ip) in net for m, ip in node_ips.items()):
+                return n, a
+    return "", ""
 
 
 # Raw UDP packets from src to dst:18298, `size` bytes of payload.

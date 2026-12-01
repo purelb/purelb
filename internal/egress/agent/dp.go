@@ -812,6 +812,9 @@ func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, clust
 		for _, ip := range []netip.Addr{n.v4, n.v6} {
 			if ip.IsValid() {
 				t.Hardening.Nodes = append(t.Hardening.Nodes, ip)
+				if n.name == w.self {
+					t.Hardening.Self = append(t.Hardening.Self, ip)
+				}
 			}
 		}
 	}
