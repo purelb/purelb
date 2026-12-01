@@ -34,6 +34,7 @@ type Controller interface {
 	SetClient(*k8s.Client)
 	SetConfig(*purelbv2.Config) k8s.SyncState
 	SetBalancer(*v1.Service, []*discoveryv1.EndpointSlice) k8s.SyncState
+	ServiceWritten(was, is *v1.Service)
 	DeleteBalancer(name, pool string) k8s.SyncState
 	MarkSynced()
 	Shutdown()

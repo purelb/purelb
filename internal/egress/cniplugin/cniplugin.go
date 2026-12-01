@@ -253,7 +253,7 @@ func (p plugin) add(args *skel.CmdArgs) error {
 		return fmt.Errorf("the PureLB agent answered %q", resp.Result)
 	}
 	if resp.Probe {
-		if err := c.probe(args.Netns); err != nil {
+		if err := c.probe(args.Netns, resp.Gate); err != nil {
 			logging.Info(c.logger, "op", "cniAdd", "pod", c.pod(), "error", err, "duration", time.Since(start).String(),
 				"msg", "the agent refused the pod for now; kubelet retries")
 			return err
@@ -265,17 +265,26 @@ func (p plugin) add(args *skel.CmdArgs) error {
 
 // probe sends the stage probe the agent asked for from the pod's network
 // namespace and reports it (design 6.1). Failing to doesn't fail the ADD: without
-// a report the agent asks another pod. Only the agent's answer can: a FailClosed
-// pod isn't to start before the node's stage is in place (user decision
-// 2026-11-03).
-func (c *call) probe(netnsPath string) error {
+// a report the agent asks another pod. Unless gate: a FailClosed pod isn't to
+// start before the node's stage is in place (user decision 2026-11-03), and
+// only the agent's answer to its report says it is, so without that answer
+// the ADD fails and kubelet retries.
+func (c *call) probe(netnsPath string, gate bool) error {
 	sent, err := sendProbe(netnsPath, c.req.IPs)
 	if err != nil {
 		logging.Info(c.logger, "op", "cniProbe", "pod", c.pod(), "error", err, "msg", "the stage probe wasn't sent in every family")
 	}
 	if len(sent) == 0 {
+		if gate {
+			return fmt.Errorf("the stage probe wasn't sent, and this pod waits for the node's pod stage; kubelet retries: %w", err)
+		}
 		return nil
 	}
+	return c.report(sent, gate)
+}
+
+// report tells the agent the probe was sent from sent and takes its answer.
+func (c *call) report(sent []string, gate bool) error {
 	report := *c
 	report.req.Op, report.req.IPs = cnisock.OpProbe, sent
 	resp, _, err := report.ask(probeTimeout)
@@ -286,7 +295,10 @@ func (c *call) probe(netnsPath string) error {
 		err = errors.New(resp.Error)
 	}
 	if err != nil {
-		logging.Info(c.logger, "op", "cniProbe", "pod", c.pod(), "error", err, "msg", "the stage probe wasn't reported")
+		logging.Info(c.logger, "op", "cniProbe", "pod", c.pod(), "error", err, "gate", gate, "msg", "the stage probe wasn't reported")
+		if gate {
+			return fmt.Errorf("the stage probe wasn't reported, and this pod waits for the node's pod stage; kubelet retries: %w", err)
+		}
 		return nil
 	}
 	logging.Info(c.logger, "op", "cniProbe", "pod", c.pod(), "ips", strings.Join(sent, ","), "msg", "stage probe sent")

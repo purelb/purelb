@@ -125,6 +125,9 @@ type Response struct {
 	Result  string `json:"result,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Probe   bool   `json:"probe,omitempty"`
+	// Gate, with Probe: the pod starts only once the agent answers the
+	// probe's report (a FailClosed pod); anything else fails the ADD.
+	Gate bool `json:"gate,omitempty"`
 	// Retry, on a PROBE's answer: fail the ADD, the pod isn't to start yet.
 	Retry      bool `json:"retry,omitempty"`
 	MinVersion int  `json:"minVersion,omitempty"`

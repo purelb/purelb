@@ -181,7 +181,7 @@ func (r *Reconciler) pins(run *run, entry string, mine []address) ([]net.IP, boo
 		}
 		ip := net.IP(a.AsSlice())
 		ent, in := r.alloc.PoolEntryOf(run.group.Name, ip)
-		if (!in && !r.alloc.PoolIsExternal(run.group.Name)) || (entry != "" && ent != entry) {
+		if (!in && !r.alloc.PoolIsExternal(run.group.Name)) || (in && entry != "" && ent != entry) {
 			run.conds.fail(condAllocated, reasonPinUnavailable, "%s isn't in ServiceGroup %s pool %q", s, run.group.Name, entry)
 			return nil, false
 		}

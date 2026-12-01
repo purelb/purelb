@@ -109,8 +109,9 @@ type waiter struct {
 type cniVerdict struct {
 	result, err string
 	final       bool
-	// probe asks the plugin for the stage probe (ADD).
-	probe bool
+	// probe asks the plugin for the stage probe (ADD); gate, that the pod
+	// start only once its report is answered (a FailClosed pod).
+	probe, gate bool
 	// note, when set, is logged at Info with the answer.
 	note string
 }
@@ -235,7 +236,7 @@ func (a *Agent) cniAnswer(req cnisock.Request, v *cniVerdict) cnisock.Response {
 	}
 	if v.probe {
 		logging.Info(a.logger, append(kv, "msg", "asking the plugin for the stage probe")...)
-		return cnisock.Response{Result: v.result, Probe: true}
+		return cnisock.Response{Result: v.result, Probe: true, Gate: v.gate}
 	}
 	switch {
 	case result == cnisock.ResultHeld:
