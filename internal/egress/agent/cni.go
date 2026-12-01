@@ -292,20 +292,27 @@ func sandboxUID(pod *corev1.Pod) string {
 func cniDecide(s *session, pn *podNode, c *purelbv2.EgressCapability, tv *tagView, w *waiter) *cniVerdict {
 	key := w.namespace + "/" + w.name
 	obj, ok, _ := s.pods.GetByKey(key)
-	if pod, isPod := obj.(*corev1.Pod); !ok || !isPod || (w.uid != "" && sandboxUID(pod) != w.uid) {
+	pod, isPod := obj.(*corev1.Pod)
+	seen := ok && isPod && (w.uid == "" || sandboxUID(pod) == w.uid)
+	st, planned := pn.pods[key]
+	// A pod the cache has but the plan doesn't (the plan ran before the
+	// pod reached the cache), or planned as another pod of its name, waits
+	// as one not seen yet: its plan is queued, and queues this decision.
+	if !seen || !planned || st.uid != sandboxUID(pod) {
 		switch {
 		case pn.failClosedNS[w.namespace]:
-			return nil // not seen yet, and may be one a FailClosed policy selects
+			return nil // not planned yet, and may be one a FailClosed policy selects
 		case pn.policyNS[w.namespace] && time.Now().Before(w.unseenUntil):
-			return nil // not seen yet: a moment for the pod watch
+			return nil // not planned yet: a moment for the pod watch and the plan
 		case pn.policyNS[w.namespace]:
 			return &cniVerdict{result: cnisock.ResultPass, final: true,
-				note: "the pod watch hasn't shown the pod yet: it starts unclassified, and is classified once it does"}
+				note: "the pod isn't planned yet: it starts unclassified, and is classified once it is"}
+		case !seen:
+			return &cniVerdict{result: cnisock.ResultPass, final: true}
 		}
-		return &cniVerdict{result: cnisock.ResultPass, final: true}
+		return &cniVerdict{result: cnisock.ResultReady, final: true} // no policy covers its namespace
 	}
-	st, ok := pn.pods[key]
-	if !ok || !st.selected {
+	if !st.selected {
 		return &cniVerdict{result: cnisock.ResultReady, final: true}
 	}
 	if c == nil {

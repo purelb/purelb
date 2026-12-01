@@ -60,6 +60,9 @@ type podSet struct {
 
 // podState is what a pod node does with one of its pods.
 type podState struct {
+	// uid is the sandbox UID of the pod planned (sandboxUID), so a CNI ADD
+	// isn't answered from the plan of another pod of the name.
+	uid    string
 	ips    []netip.Addr
 	podSet uint8 // 0: no pod-set, its traffic isn't egress
 	// hold: a FailClosed policy selects it and its slot isn't Active yet,
@@ -220,7 +223,7 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 		if !onNode(pod) || pod.Spec.HostNetwork || in.ended[name] {
 			continue
 		}
-		st := podState{ips: podIPs(pod), dev: in.devs[name].dev, mac: in.devs[name].mac}
+		st := podState{uid: sandboxUID(pod), ips: podIPs(pod), dev: in.devs[name].dev, mac: in.devs[name].mac}
 		if ips, ok := in.ips[name]; ok {
 			st.ips = ips
 		}
