@@ -397,3 +397,28 @@ func TestPodSetsInBudget(t *testing.T) {
 	g.reconcile(t, "egress/voice/sip")
 	assert.Contains(t, states(g.ep(t)), "n1", "one left")
 }
+
+// The egress-capable label the allocator wrote is remembered per Node
+// object (name and UID): a Node deleted and registered again under the
+// name, without the label, is labelled again.
+func TestReRegisteredNodeGetsTheLabelBack(t *testing.T) {
+	old := node("n1", false)
+	old.UID = "uid-n1-a"
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, old)
+	g.status(t, "n1", capable)
+	g.syncNode(t, "n1")
+	n, err := g.kube.CoreV1().Nodes().Get(context.Background(), "n1", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "true", n.Labels[purelbv2.EgressCapableLabel], "labelled")
+
+	require.NoError(t, g.kube.CoreV1().Nodes().Delete(context.Background(), "n1", metav1.DeleteOptions{}))
+	again := node("n1", false)
+	again.UID = "uid-n1-b"
+	_, err = g.kube.CoreV1().Nodes().Create(context.Background(), again, metav1.CreateOptions{})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	g.syncNode(t, "n1")
+	n, err = g.kube.CoreV1().Nodes().Get(context.Background(), "n1", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "true", n.Labels[purelbv2.EgressCapableLabel], "the re-registered Node, still reporting egress-capable, is labelled again")
+}

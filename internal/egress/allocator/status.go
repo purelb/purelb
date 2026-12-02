@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -362,15 +363,25 @@ func (r *Reconciler) sliceEvents(run *run, ep *purelbv2.EgressEndpoints, from, t
 func (r *Reconciler) syncNodeLabel(node string) {
 	obj, ok, _ := r.nodes.GetByKey(node)
 	if !ok {
+		// Gone: forget what was written to it, whatever its UID, so a Node
+		// registered again under the name is labelled afresh.
+		for k := range r.lastStatus {
+			if strings.HasPrefix(k, "Node/"+node+"/") {
+				delete(r.lastStatus, k)
+			}
+		}
 		return
 	}
 	n := obj.(*corev1.Node)
+	// The Node's UID is in the key: one registered again under the name is
+	// another object, with no label until it is written.
+	key := "Node/" + node + "/" + string(n.UID)
 	capable := false
 	if ns, err := r.nodeStates.Get(node); err == nil && ns.Status.Capability != nil {
 		capable = ns.Status.Capability.EgressCapable
 	}
 	labelled := n.Labels[purelbv2.EgressCapableLabel] == "true"
-	if capable == labelled || r.statusWritten("Node/"+node, capable) {
+	if capable == labelled || r.statusWritten(key, capable) {
 		return
 	}
 	var value interface{} // null removes the label
@@ -379,7 +390,7 @@ func (r *Reconciler) syncNodeLabel(node string) {
 	}
 	patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"labels": map[string]interface{}{purelbv2.EgressCapableLabel: value}}})
 	logging.Info(r.logger, "op", "egressNodeLabel", "node", node, "capable", capable)
-	r.write(nodePrefix+node, "Node/"+node, false, func(ctx context.Context) error {
+	r.write(nodePrefix+node, key, false, func(ctx context.Context) error {
 		_, err := r.kube.CoreV1().Nodes().Patch(ctx, node, types.MergePatchType, patch, metav1.PatchOptions{})
 		return err
 	})
