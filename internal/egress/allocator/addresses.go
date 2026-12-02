@@ -38,6 +38,10 @@ const (
 	reasonPinUnavailable    = "PinUnavailable"
 	reasonFamilyUnavailable = "FamilyUnavailable"
 	reasonIPAMUnavailable   = "IPAMUnavailable"
+	// reasonServiceAddressShared: the serviceRef Service's address is also
+	// another namespace's Service address (sharing keys are cluster-wide),
+	// which the policy's pods mustn't send from.
+	reasonServiceAddressShared = "ServiceAddressShared"
 )
 
 // address is one address the policy holds or references.
@@ -202,6 +206,11 @@ func (r *Reconciler) referenceService(run *run, have []address) []address {
 			continue
 		}
 		ip := net.IP(a.AsSlice())
+		if other := r.serviceElsewhere(a.Unmap(), run.p.ref.Namespace); other != "" {
+			run.conds.fail(condAllocated, reasonServiceAddressShared,
+				"Service %s address %s is also Service %s's, in another namespace", run.svc.Name, ing.IP, other)
+			continue
+		}
 		if _, err := r.alloc.AllocateEgress(run.group.Name, coreallocator.AllocRequest{
 			Key: key, Explicit: []net.IP{ip}, Reference: true}); err != nil {
 			run.conds.fail(condAllocated, reasonPinUnavailable, "can't hold Service %s address %s: %v", run.svc.Name, ing.IP, err)
@@ -311,4 +320,23 @@ func (r *Reconciler) heldAddresses(p *policy) []address {
 			key: egress.SidecarKey(p.ref, ep.Spec.Identity), entry: ep.Spec.Pool})
 	}
 	return out
+}
+
+// serviceElsewhere names a LoadBalancer Service outside namespace whose
+// address is ip, "" when there is none. Service sharing keys are
+// cluster-wide (an LB feature), so one tenant's Service can share
+// another's address; egress from it would send as the other tenant.
+func (r *Reconciler) serviceElsewhere(ip netip.Addr, namespace string) string {
+	for _, o := range r.services.List() {
+		svc, ok := o.(*corev1.Service)
+		if !ok || svc.Namespace == namespace || svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+			continue
+		}
+		for _, ing := range svc.Status.LoadBalancer.Ingress {
+			if a, err := netip.ParseAddr(ing.IP); err == nil && a.Unmap() == ip {
+				return svc.Namespace + "/" + svc.Name
+			}
+		}
+	}
+	return ""
 }

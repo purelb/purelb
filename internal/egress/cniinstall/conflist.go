@@ -123,9 +123,19 @@ func splice(b []byte, start, end int, with []byte) []byte {
 // primary is the CNI configuration the runtime uses: the lexically first
 // .conf, .conflist or .json file in dir (libcni's order); "" if none.
 func primary(dir string) (string, error) {
+	files, err := configFiles(dir)
+	if err != nil || len(files) == 0 {
+		return "", err
+	}
+	return files[0], nil
+}
+
+// configFiles are dir's CNI configuration files (.conf, .conflist, .json),
+// in libcni's order.
+func configFiles(dir string) ([]string, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var names []string
 	for _, e := range ents {
@@ -136,9 +146,10 @@ func primary(dir string) (string, error) {
 			}
 		}
 	}
-	if len(names) == 0 {
-		return "", nil
-	}
 	slices.Sort(names)
-	return filepath.Join(dir, names[0]), nil
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = filepath.Join(dir, n)
+	}
+	return out, nil
 }

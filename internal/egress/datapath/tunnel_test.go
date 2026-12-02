@@ -453,6 +453,10 @@ func tunnelCase(t *testing.T, c tunCase) {
 	}
 	assert.NotZero(t, cb["probe_reflected"][pfam], "B reflected the probe")
 	assert.NotZero(t, ca["probe_reply"][pfam], "A recorded the reply")
+
+	if c == (tunCase{}) {
+		hostGeneveRefused(t, a, pod, srv, egress4, server)
+	}
 }
 
 // listenUDP counts the IPv4 datagrams h receives on port, broadcasts

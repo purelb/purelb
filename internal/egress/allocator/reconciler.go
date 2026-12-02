@@ -31,6 +31,8 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
@@ -78,8 +80,9 @@ type Reconciler struct {
 	// synced is set once egress can replay: its informers synced, or its
 	// CRDs aren't installed. Read by the allocator's populate gate.
 	synced atomic.Bool
-	// enabled is whether the egress CRDs exist. Set in Start.
-	enabled bool
+	// enabled is whether egress is installed: its CRDs served and
+	// readable. Set before synced, once discovery has answered.
+	enabled atomic.Bool
 
 	kube    kubernetes.Interface
 	purelb  versioned.Interface
@@ -104,6 +107,12 @@ type Reconciler struct {
 	// lastStatus is the status last submitted per write key (queue
 	// goroutine only).
 	lastStatus map[string]interface{}
+	// failing is each object whose writes are being refused (writeDone).
+	// Queue goroutine only.
+	failing map[string]failure
+	// statusAt is when each policy's status was last submitted
+	// (statusDebounce). Queue goroutine only.
+	statusAt map[string]time.Time
 	// deferred are EgressEndpoints write keys a reconcile left alone
 	// because a write to them was in flight, with the queue key to rerun
 	// when it finishes. Queue goroutine only.
@@ -153,7 +162,8 @@ func New(logger log.Logger, alloc *coreallocator.Allocator, namespace string) *R
 	return &Reconciler{logger: logger, alloc: alloc, namespace: namespace, writeOwner: map[string]writeOwner{},
 		behind: map[string]map[string]time.Time{}, drainSince: map[string]map[int32]time.Time{},
 		timers: map[string]time.Time{}, now: time.Now, split: map[string]time.Time{}, splitReported: map[string]bool{},
-		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{},
+		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{}, failing: map[string]failure{},
+		statusAt: map[string]time.Time{},
 		creating: map[string]*purelbv2.EgressEndpoints{}}
 }
 
@@ -180,21 +190,61 @@ func (r *Reconciler) start(stop <-chan struct{}, kube kubernetes.Interface, pure
 	r.enqueue = enqueue
 	r.kube, r.purelb = kube, purelb
 
-	var err error
-	r.enabled, err = crdsInstalled(kube)
+	installed, err := crdsInstalled(kube)
 	if err != nil {
-		// Without knowing, allocation would wait forever; fail open to
-		// "no egress" and say so.
+		// Unknown: egress may hold addresses, so allocation waits (as for
+		// the informers) while discovery is retried. Turning egress off
+		// would let a Service be given an egress address.
 		logging.Info(r.logger, "op", "egressStart", "error", err,
-			"msg", "could not discover the egress CRDs; egress is off until the allocator restarts")
-		r.synced.Store(true)
+			"msg", "could not discover the egress CRDs; allocation waits while discovery is retried")
+		go r.rediscover(stop, kube, purelb)
 		return nil
 	}
-	if !r.enabled {
+	return r.begin(stop, kube, purelb, installed)
+}
+
+// rediscover retries a discovery that failed at start, backing off to
+// discoverMax, then starts egress as start would have.
+func (r *Reconciler) rediscover(stop <-chan struct{}, kube kubernetes.Interface, purelb versioned.Interface) {
+	for delay := discoverFirst; ; delay = min(2*delay, discoverMax) {
+		select {
+		case <-stop:
+			return
+		case <-time.After(delay):
+		}
+		installed, err := crdsInstalled(kube)
+		if err != nil {
+			logging.Debug(r.logger, "op", "egressStart", "error", err, "msg", "discovering the egress CRDs")
+			continue
+		}
+		logging.Info(r.logger, "op", "egressStart", "installed", installed, "msg", "egress CRDs discovered")
+		if err := r.begin(stop, kube, purelb, installed); err != nil {
+			logging.Info(r.logger, "op", "egressStart", "error", err, "msg", "starting egress")
+		}
+		return
+	}
+}
+
+// The discovery retry's backoff.
+var discoverFirst, discoverMax = time.Second, 30 * time.Second
+
+// begin starts egress once discovery has answered: off (synced at once)
+// without the CRDs or the RBAC to read them, else the informers and the
+// writer.
+func (r *Reconciler) begin(stop <-chan struct{}, kube kubernetes.Interface, purelb versioned.Interface, installed bool) error {
+	if !installed {
 		logging.Info(r.logger, "op", "egressStart", "msg", "egress CRDs not installed; egress is off")
 		r.synced.Store(true)
 		return nil
 	}
+	if kind := unreadable(kube, purelb, r.namespace); kind != "" {
+		logging.Info(r.logger, "op", "egressStart", "kind", kind,
+			"msg", "the egress CRDs are installed but this allocator may not list "+kind+
+				": egress isn't installed (Helm egress.enabled=false, or a manifest without egress); egress is off")
+		r.synced.Store(true)
+		return nil
+	}
+	r.enabled.Store(true)
 
 	if r.recorder == nil {
 		sch := runtime.NewScheme()
@@ -209,7 +259,7 @@ func (r *Reconciler) start(stop <-chan struct{}, kube kubernetes.Interface, pure
 		r.recorder = b.NewRecorder(sch, corev1.EventSource{Component: "purelb-egress"})
 	}
 
-	r.writer = newWriter(writers, func(key string, priority bool) { enqueue(writePrefix+key, priority) })
+	r.writer = newWriter(writers, func(key string, priority bool) { r.enqueue(writePrefix+key, priority) })
 	r.writer.run(stop)
 
 	pf := externalversions.NewSharedInformerFactory(purelb, resync)
@@ -297,18 +347,61 @@ func (r *Reconciler) start(stop <-chan struct{}, kube kubernetes.Interface, pure
 			return
 		}
 		r.synced.Store(true)
-		currentStatus.Store(&statusListers{egresses: r.egresses, clusterEgresses: r.clusterEgresses, nodeStates: r.nodeStates})
+		currentStatus.Store(&statusListers{egresses: r.egresses, clusterEgresses: r.clusterEgresses, nodeStates: r.nodeStates,
+			leases: r.leases, namespace: r.namespace})
 		logging.Info(r.logger, "op", "egressStart", "msg", "egress informers synced")
 		for _, k := range r.Keys() {
-			enqueue(k, false)
+			r.enqueue(k, false)
 		}
 	}()
 	return nil
 }
 
-// crdsInstalled reports whether the API server serves the Egress kind.
+// unreadable returns the first kind egress watches that this allocator
+// may not list, "" when it may list them all. Helm installs the egress
+// CRDs with every release (crds/ can't be templated) and a manifest
+// install without egress leaves an earlier install's, but egress's RBAC
+// comes only with egress: without it the informers would retry for good,
+// and allocation waits for them. Any other error is left to the
+// informers, which retry it: a passing API fault mustn't turn egress off.
+func unreadable(kube kubernetes.Interface, purelb versioned.Interface, ns string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	opts := metav1.ListOptions{Limit: 1}
+	v2 := purelb.PurelbV2()
+	for _, l := range []struct {
+		kind string
+		list func() error
+	}{
+		{"egresses", func() error { _, err := v2.Egresses("").List(ctx, opts); return err }},
+		{"clusteregresses", func() error { _, err := v2.ClusterEgresses().List(ctx, opts); return err }},
+		{"egressnodestates", func() error { _, err := v2.EgressNodeStates().List(ctx, opts); return err }},
+		{"lbnodeagents", func() error { _, err := v2.LBNodeAgents("").List(ctx, opts); return err }},
+		{"egressendpoints", func() error { _, err := v2.EgressEndpointses(ns).List(ctx, opts); return err }},
+		{"egressmembers", func() error { _, err := v2.EgressMemberses(ns).List(ctx, opts); return err }},
+		{"egressaddresses", func() error { _, err := v2.EgressAddresses(ns).List(ctx, opts); return err }},
+		{"pods", func() error { _, err := kube.CoreV1().Pods("").List(ctx, opts); return err }},
+		{"namespaces", func() error { _, err := kube.CoreV1().Namespaces().List(ctx, opts); return err }},
+		{"nodes", func() error { _, err := kube.CoreV1().Nodes().List(ctx, opts); return err }},
+		{"services", func() error { _, err := kube.CoreV1().Services("").List(ctx, opts); return err }},
+		{"leases", func() error { _, err := kube.CoordinationV1().Leases(ns).List(ctx, opts); return err }},
+		{"statefulsets", func() error { _, err := kube.AppsV1().StatefulSets("").List(ctx, opts); return err }},
+	} {
+		if k8serrors.IsForbidden(l.list()) {
+			return l.kind
+		}
+	}
+	return ""
+}
+
+// crdsInstalled reports whether the API server serves the Egress kind; a
+// group it doesn't serve at all (404) is "not installed", any other error
+// is unknown.
 func crdsInstalled(kube kubernetes.Interface) (bool, error) {
 	res, err := kube.Discovery().ServerResourcesForGroupVersion(purelbv2.SchemeGroupVersion.String())
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -494,7 +587,7 @@ func (r *Reconciler) allPolicies() []string {
 
 // Keys returns every policy key, for ForceSync.
 func (r *Reconciler) Keys() []string {
-	if !r.enabled || !r.synced.Load() {
+	if !r.synced.Load() || !r.enabled.Load() {
 		return nil
 	}
 	return append(append(append(r.allPolicies(), r.nodeKeys()...), r.tombstoneKeys()...), r.addressKeys()...)
@@ -511,7 +604,7 @@ func (r *Reconciler) Synced() bool {
 
 // Sync processes one queue key on the allocator's queue goroutine.
 func (r *Reconciler) Sync(key string) error {
-	if !r.enabled || !r.synced.Load() {
+	if !r.synced.Load() || !r.enabled.Load() {
 		return nil
 	}
 	if obj, ok := strings.CutPrefix(key, writePrefix); ok {
@@ -553,10 +646,29 @@ type writeOwner struct {
 }
 
 // write submits a write of the object key, owned by the queue key owner.
+// An object whose last writes were refused waits out its backoff: its
+// owner is reconciled again when the backoff ends (writeDone).
 func (r *Reconciler) write(owner, key string, priority bool, w func(context.Context) error) {
+	if f, ok := r.failing[key]; ok && time.Now().Before(f.until) {
+		// Not written: what statusWritten recorded for it isn't so.
+		delete(r.lastStatus, key)
+		return
+	}
 	r.writeOwner[key] = writeOwner{key: owner, priority: priority}
 	r.writer.submit(key, priority, w)
 }
+
+// failure is an object's run of refused writes: how many, and until when
+// the next waits.
+type failure struct {
+	n     int
+	until time.Time
+}
+
+// The backoff of an object whose writes are refused: a lasting refusal (a
+// stale CRD's validation, a webhook) is retried at most every
+// writeBackoffMax, not as fast as the API answers.
+var writeBackoffFirst, writeBackoffMax = 250 * time.Millisecond, 5 * time.Minute
 
 // writeDone collects a finished write's outcome. A failed write requeues
 // its owner, which recomputes and rewrites it from fresh informer state.
@@ -576,10 +688,27 @@ func (r *Reconciler) writeDone(obj string) error {
 	}
 	if err != nil {
 		delete(r.lastStatus, obj)
-		logging.Info(r.logger, "op", "egressWrite", "object", obj, "error", err)
-		if owner.key != "" {
-			r.enqueue(owner.key, owner.priority)
+		f := r.failing[obj]
+		f.n++
+		d := writeBackoffMax
+		if f.n < 32 {
+			d = min(writeBackoffFirst<<(f.n-1), writeBackoffMax)
 		}
+		f.until = time.Now().Add(d) // the API's time, not the gating clock (r.now)
+		r.failing[obj] = f
+		if f.n == 1 {
+			logging.Info(r.logger, "op", "egressWrite", "object", obj, "error", err, "msg", "write refused; retrying with backoff")
+		} else {
+			logging.Debug(r.logger, "op", "egressWrite", "object", obj, "error", err, "failures", f.n, "retryIn", d.String())
+		}
+		if owner.key != "" {
+			time.AfterFunc(d, func() { r.enqueue(owner.key, owner.priority) })
+		}
+		return nil
+	}
+	if f, ok := r.failing[obj]; ok {
+		delete(r.failing, obj)
+		logging.Info(r.logger, "op", "egressWrite", "object", obj, "failures", f.n, "msg", "written after refusals")
 	}
 	return nil
 }

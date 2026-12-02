@@ -1,0 +1,22 @@
+{{- /*
+Egress turned off with nodes still programmed: with egress.enabled false
+the chart leaves out egress's RBAC and the purelb-cni DaemonSet, so an
+agent can no longer tear its node's egress down (its datapath, pins, CNI
+chain entry and plugin binary stay). This fails an install or upgrade,
+before anything changes, while any node's EgressNodeState names a release
+in status.programmed. It can't stop a manifest install without egress:
+disable egress first. lookup returns nothing without a cluster (helm
+template), so the check passes there.
+*/}}
+{{- if and (not .Values.egress.enabled) (not .Values.skipEgressOffCheck) }}
+{{- $states := lookup "purelb.io/v2" "EgressNodeState" "" "" }}
+{{- $nodes := list }}
+{{- range $s := (($states | default dict).items | default list) }}
+{{- if (($s.status | default dict).programmed | default "") }}
+{{- $nodes = append $nodes $s.metadata.name }}
+{{- end }}
+{{- end }}
+{{- if $nodes }}
+{{- fail (printf "egress.enabled=false would strand egress on nodes %s: without egress's RBAC and purelb-cni their agents can't tear it down. Disable egress first: set egress.enabled false in every LBNodeAgent and wait until no EgressNodeState has status.programmed (kubectl get egressnodestates -o custom-columns=NODE:.metadata.name,PROGRAMMED:.status.programmed). Set skipEgressOffCheck=true to skip this check." (join ", " $nodes)) }}
+{{- end }}
+{{- end }}

@@ -56,11 +56,12 @@ func TestPlanSlicesExamples(t *testing.T) {
 		{Index: 1, Node: "a", State: slicePending}, {Index: 2, Node: "b", State: slicePending},
 		{Index: 3, State: sliceActive}, {Index: 4, State: sliceActive}}, p.slices)
 
-	// A claim takes the lowest reserve, which is replenished.
+	// A claim takes the lowest reserve, Pending until the announcers ack
+	// the table naming its owner, and the reserve is replenished.
 	p = planSlices(sliceInput{size: 4096, current: p.slices, want: want("a", "b", "c"), reserve: 2})
 	assert.Equal(t, []purelbv2.EgressSlice{
 		{Index: 1, Node: "a", State: slicePending}, {Index: 2, Node: "b", State: slicePending},
-		{Index: 3, Node: "c", State: sliceActive}, {Index: 4, State: sliceActive},
+		{Index: 3, Node: "c", State: slicePending}, {Index: 4, State: sliceActive},
 		{Index: 5, State: sliceActive}}, p.slices)
 
 	// A node with no pods drains; it returns before being freed and is
@@ -76,11 +77,12 @@ func TestPlanSlicesExamples(t *testing.T) {
 		current: []purelbv2.EgressSlice{{Index: 1, Node: "a", State: slicePending}}}).slices)
 
 	// A Service port added inside an Active slice drains it and allocates
-	// a replacement; the reserve in the blocked block is dropped.
+	// a replacement (a reserve, Pending as a claim's); the reserve in the
+	// blocked block is dropped.
 	p = planSlices(sliceInput{size: 4096, want: want("a"), ports: []int32{5060}, current: []purelbv2.EgressSlice{
 		{Index: 1, Node: "a", State: sliceActive}, {Index: 2, State: sliceActive}}})
 	assert.Equal(t, []purelbv2.EgressSlice{
-		{Index: 1, Node: "a", State: sliceDraining}, {Index: 2, Node: "a", State: sliceActive}}, p.slices)
+		{Index: 1, Node: "a", State: sliceDraining}, {Index: 2, Node: "a", State: slicePending}}, p.slices)
 
 	// Full: the node is reported, and no reserve is kept.
 	full := planSlices(sliceInput{size: 16384, want: want("a", "b", "c", "d"), reserve: 4})

@@ -1,0 +1,25 @@
+# promtool unit tests of prometheusrules-egress.yaml's rules, run by
+# hack/check-helm-render.sh as "promtool test rules" when promtool is there
+# (rule_files names the rules it extracts from the PrometheusRule).
+rule_files:
+  - prometheusrules-egress.rules.yaml
+evaluation_interval: 1m
+tests:
+  # An agent down: the allocator's count rises; the alert fires after 2m.
+  - interval: 1m
+    input_series:
+      - series: 'purelb_egress_agents_down{job="purelb-allocator"}'
+        values: '0x3 1x6'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: PurelbEgressAgentDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: PurelbEgressAgentDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: purelb-allocator}
+            exp_annotations:
+              summary: Egress is programmed on 1 node(s) whose agent is down
+              description: >-
+                1 node(s) have egress programmed but their agent's Lease has lapsed: the node's datapath runs on as it was left, nothing updates it, and FailClosed pods there can't start.
+              runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressagentdown

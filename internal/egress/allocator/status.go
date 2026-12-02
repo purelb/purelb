@@ -17,9 +17,9 @@ package allocator
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -135,17 +135,9 @@ func (r *Reconciler) syncStatus(run *run, addrs []address, eps map[string]*purel
 		as := purelbv2.EgressAddressStatus{Address: ep.Spec.Address, Family: ep.Spec.Family, Pool: ep.Spec.Pool, Placement: ep.Spec.Placement}
 		if !hide {
 			as.Announcers = ep.Status.ObservedAnnouncers
-			for _, s := range ep.Spec.Slices {
-				if s.Node != "" {
-					lo, hi := s.Index*ep.Spec.SliceSize, (s.Index+1)*ep.Spec.SliceSize-1
-					if ep.Spec.Identity != "" {
-						lo, hi = 1, 65535 // PerPod: the whole address
-					}
-					as.Slices = append(as.Slices, purelbv2.EgressSliceStatus{Node: s.Node, State: s.State,
-						Ports: fmt.Sprintf("%d-%d", lo, hi)})
-				}
-			}
 		}
+		// No per-node slices: every agent receives every policy's status,
+		// so it mustn't grow with the nodes. They are in the EgressEndpoints.
 		if a.identity == "" {
 			as.Capacity = r.capacity(ep, hide)
 		}
@@ -178,9 +170,24 @@ func (r *Reconciler) syncStatus(run *run, addrs []address, eps map[string]*purel
 	apimeta.SetStatusCondition(&st.Conditions, rc)
 
 	key := p.ref.Kind + "/" + p.ref.Namespace + "/" + p.ref.Name + "/status"
-	if apiequality.Semantic.DeepEqual(p.status, st) || r.statusWritten(key, st) {
+	if apiequality.Semantic.DeepEqual(p.status, st) {
 		return
 	}
+	// Every agent watches every policy, so its status is rewritten at most
+	// once per statusDebounce when only counts changed (pods coming and
+	// going); a changed condition or generation goes out at once.
+	if last, ok := r.lastStatus[key].(purelbv2.EgressStatus); ok {
+		if apiequality.Semantic.DeepEqual(last, st) {
+			return
+		}
+		since := time.Since(r.statusAt[key])
+		if last.ObservedGeneration == st.ObservedGeneration && apiequality.Semantic.DeepEqual(last.Conditions, st.Conditions) &&
+			since < statusDebounce {
+			r.requeueAfter(statusDebounce-since, p.ref.String())
+			return
+		}
+	}
+	r.lastStatus[key], r.statusAt[key] = st, time.Now()
 	patch := statusPatch(st)
 	r.write(p.ref.String(), key, false, func(ctx context.Context) error {
 		var err error
@@ -192,6 +199,10 @@ func (r *Reconciler) syncStatus(run *run, addrs []address, eps map[string]*purel
 		return err
 	})
 }
+
+// statusDebounce is the shortest time between two writes of a policy's
+// status that change only its counts.
+var statusDebounce = 2 * time.Second
 
 // statusWritten reports whether status (or a spec or label the allocator
 // alone writes) is what was last submitted for key, and records it
@@ -362,15 +373,25 @@ func (r *Reconciler) sliceEvents(run *run, ep *purelbv2.EgressEndpoints, from, t
 func (r *Reconciler) syncNodeLabel(node string) {
 	obj, ok, _ := r.nodes.GetByKey(node)
 	if !ok {
+		// Gone: forget what was written to it, whatever its UID, so a Node
+		// registered again under the name is labelled afresh.
+		for k := range r.lastStatus {
+			if strings.HasPrefix(k, "Node/"+node+"/") {
+				delete(r.lastStatus, k)
+			}
+		}
 		return
 	}
 	n := obj.(*corev1.Node)
+	// The Node's UID is in the key: one registered again under the name is
+	// another object, with no label until it is written.
+	key := "Node/" + node + "/" + string(n.UID)
 	capable := false
 	if ns, err := r.nodeStates.Get(node); err == nil && ns.Status.Capability != nil {
 		capable = ns.Status.Capability.EgressCapable
 	}
 	labelled := n.Labels[purelbv2.EgressCapableLabel] == "true"
-	if capable == labelled || r.statusWritten("Node/"+node, capable) {
+	if capable == labelled || r.statusWritten(key, capable) {
 		return
 	}
 	var value interface{} // null removes the label
@@ -379,7 +400,7 @@ func (r *Reconciler) syncNodeLabel(node string) {
 	}
 	patch, _ := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"labels": map[string]interface{}{purelbv2.EgressCapableLabel: value}}})
 	logging.Info(r.logger, "op", "egressNodeLabel", "node", node, "capable", capable)
-	r.write(nodePrefix+node, "Node/"+node, false, func(ctx context.Context) error {
+	r.write(nodePrefix+node, key, false, func(ctx context.Context) error {
 		_, err := r.kube.CoreV1().Nodes().Patch(ctx, node, types.MergePatchType, patch, metav1.PatchOptions{})
 		return err
 	})

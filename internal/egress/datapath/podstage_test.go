@@ -801,7 +801,7 @@ func TestNetnsRewriteCountsThroughout(t *testing.T) {
 		}
 	}
 	assert.Empty(t, left, "the pod stage's counters gone")
-	assert.Len(t, byName, 8, "the hardening counters kept, 4 chains in 2 families")
+	assert.Len(t, byName, 2*len(HardeningChains), "the hardening counters kept, every chain in 2 families")
 	require.NoError(t, RewriteTable(x.nft, tbl))
 	ok, err = TableIntact(x.nft, tbl)
 	require.NoError(t, err)

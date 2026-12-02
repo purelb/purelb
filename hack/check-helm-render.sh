@@ -109,6 +109,22 @@ if command -v promtool >/dev/null; then
 			fail=1
 		fi
 	done
+	# The rules' unit tests, against the rules as shipped.
+	for t in monitoring/*.test.yaml; do
+		tmp=$(mktemp -d)
+		rules="$(basename "${t%.test.yaml}").rules.yaml"
+		sed -n '/^spec:/,$p' "${t%.test.yaml}.yaml" | sed '1d; s/^  //' >"$tmp/$rules"
+		cp "$t" "$tmp/"
+		if (cd "$tmp" && promtool test rules "$(basename "$t")" >/dev/null 2>&1); then
+			echo "ok   promtool test: $t"
+		else
+			echo "FAIL promtool test: $t" >&2
+			(cd "$tmp" && promtool test rules "$(basename "$t")") >&2 || true
+			fail=1
+		fi
+		rm -- "$tmp/$rules" "$tmp/$(basename "$t")"
+		rmdir -- "$tmp"
+	done
 else
 	echo "skip promtool: not installed"
 fi

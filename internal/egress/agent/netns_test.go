@@ -40,6 +40,8 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"purelb.io/internal/bpfpin"
 	"purelb.io/internal/egress/cnisock"
@@ -374,6 +376,65 @@ func TestNetnsApplyDatapath(t *testing.T) {
 	assert.Equal(t, []ebpf.ProgramID{progID(t, b.dp.objs.PlSteer)}, chain(t, tun.Attrs().Index, ebpf.AttachTCXEgress))
 	assert.Equal(t, ids("node-b"), nodeIDs(t, b), "a node that left while the agent was down is dropped")
 	assert.NotContains(t, throws(t, datapath.TunnelTable), "10.0.0.3/32")
+	closeAgent(b)
+}
+
+// More Nodes than the node map holds (every Node with an InternalIP counts,
+// egress or not): egress spans the first ones by name, the map's size with
+// this node included, so every node takes the same set. A node among them
+// writes the others and applies in full, again and again; a node past
+// them writes no peers and isn't egress-capable (TooManyNodes), so the
+// allocator leaves it out.
+func TestNetnsApplyDatapathNodeLimit(t *testing.T) {
+	dir := sandbox(t)
+	const total, self = 1030, 3
+	nodesWith := func(self int) []dpNode {
+		var nodes []dpNode
+		for i := range total {
+			n := node(fmt.Sprintf("n%04d", i), fmt.Sprintf("10.1.%d.%d", i>>8, i&0xff), "")
+			if i == self {
+				n = node(n.name, "10.0.0.1", "fd00::1") // the sandbox's underlay
+			}
+			nodes = append(nodes, n)
+		}
+		return nodes
+	}
+	nodes := nodesWith(self)
+	a := newNetnsAgent(dir)
+	const limit = 1024 // the node map's size
+	var peers []string
+	for _, n := range nodes[:limit] {
+		if n.name != nodes[self].name {
+			peers = append(peers, n.name)
+		}
+	}
+	w := planned(dpWant{self: nodes[self].name, nodes: nodes})
+	apply(t, a, w)
+	require.Equal(t, uint32(limit), a.dp.objs.Nodes.MaxEntries())
+	assert.Equal(t, ids(peers...), nodeIDs(t, a), "the first %d by name, but this one", limit)
+	assert.Equal(t, total-limit, a.dp.nodesLeft)
+	assert.Empty(t, health(a.dp, w, nil).nodeLimit)
+	apply(t, a, w) // again: nothing past the map's size makes it fail
+	assert.Len(t, nodeIDs(t, a), limit-1)
+	closeAgent(a)
+
+	// Past the set: no peers, not capable, TooManyNodes.
+	last := total - 1
+	nodes = nodesWith(last)
+	b := newNetnsAgent(dir)
+	w = planned(dpWant{self: nodes[last].name, nodes: nodes})
+	var c *purelbv2.EgressCapability
+	var err error
+	asAgent(t, func() { c, err = b.applyDatapath(w) })
+	require.NoError(t, err)
+	assert.False(t, c.EgressCapable)
+	assert.Empty(t, nodeIDs(t, b), "no peers: none would take its tunnel traffic")
+	conds := b.nodeConditions(c, health(b.dp, w, nil), nil)
+	cond := meta.FindStatusCondition(conds, condDatapathCompatible)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, "TooManyNodes", cond.Reason)
+	assert.Contains(t, cond.Message, "1030 Nodes")
 	closeAgent(b)
 }
 

@@ -29,8 +29,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -133,7 +135,7 @@ func newFixture(t *testing.T, crds bool, objs ...runtime.Object) *fixture {
 	t.Cleanup(func() {
 		close(stop)
 		<-looped
-		if a.crds { // start ran the datapath goroutine only then
+		if a.crds.Load() { // start ran the datapath goroutine only then
 			<-a.runner.exited
 		}
 		if s := a.on; s != nil {
@@ -326,6 +328,27 @@ func TestStartOffCorrectsStaleCapability(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Equal(t, "6.12.0", f.nodeState().Status.Capability.Kernel, "the rest of the status is kept")
 	assert.Empty(t, f.nodeState().Status.Programmed, "what the earlier run programmed is torn down")
+}
+
+// The egress CRDs without egress's RBAC (Helm installs the CRDs with
+// every release; a manifest without egress leaves an earlier install's):
+// egress is off, so no status write is tried, each of which would be
+// refused and retried every 5 s for good.
+func TestStartWithoutEgressRBAC(t *testing.T) {
+	kube := kubefake.NewSimpleClientset(testNodeObj)
+	kube.Resources = []*metav1.APIResourceList{{GroupVersion: purelbv2.SchemeGroupVersion.String(),
+		APIResources: []metav1.APIResource{{Name: "egressnodestates"}}}}
+	purelb := purelbfake.NewSimpleClientset()
+	purelb.PrependReactor("*", "egressnodestates", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Group: "purelb.io", Resource: "egressnodestates"},
+			testNode, fmt.Errorf("RBAC"))
+	})
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	stop := make(chan struct{})
+	defer close(stop)
+	require.NoError(t, a.start(stop, kube, purelb, func(string, bool) {}))
+	assert.False(t, a.crds.Load(), "egress isn't installed")
+	assert.Nil(t, a.status, "no status writer")
 }
 
 // Only status.programmed left (egress was never capable here): cleared.
@@ -541,4 +564,28 @@ func TestDatapathWant(t *testing.T) {
 			return false
 		}
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// A passing discovery error at start doesn't turn egress off on the node
+// until the agent restarts: discovery is retried, and egress starts once it
+// answers.
+func TestAgentDiscoveryErrorIsRetried(t *testing.T) {
+	defer func(d time.Duration) { discoverFirst = d }(discoverFirst)
+	discoverFirst = 50 * time.Millisecond
+	kube := kubefake.NewSimpleClientset(testNodeObj)
+	kube.Resources = []*metav1.APIResourceList{{GroupVersion: purelbv2.SchemeGroupVersion.String(),
+		APIResources: []metav1.APIResource{{Name: "egressnodestates"}}}}
+	calls := 0
+	kube.PrependReactor("get", "resource", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if calls++; calls == 1 {
+			return true, nil, k8serrors.NewServiceUnavailable("the API server is starting")
+		}
+		return false, nil, nil
+	})
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	stop := make(chan struct{})
+	defer close(stop)
+	require.NoError(t, a.start(stop, kube, purelbfake.NewSimpleClientset(), func(string, bool) {}))
+	assert.False(t, a.crds.Load(), "unknown until discovery answers")
+	assert.Eventually(t, a.crds.Load, 5*time.Second, 10*time.Millisecond, "started once discovery answered")
 }

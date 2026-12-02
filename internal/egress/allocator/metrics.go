@@ -16,10 +16,13 @@ package allocator
 
 import (
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/cache"
 
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 	listers "purelb.io/pkg/generated/listers/purelb/v2"
@@ -41,6 +44,13 @@ var (
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "policy_conditions_false"),
 		"Egress and ClusterEgress policies with a condition False, by condition and reason.",
 		[]string{"condition", "reason"}, nil)
+	// agentsDownDesc counts nodes egress is programmed on whose agent has
+	// stopped renewing its Lease: the node's own metrics are gone with it,
+	// so no node-side alert can fire.
+	agentsDownDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "agents_down"),
+		"Nodes egress is programmed on (EgressNodeState status.programmed) whose agent's Lease has lapsed.",
+		nil, nil)
 )
 
 // conditionKey is one series of a conditions gauge.
@@ -52,6 +62,9 @@ type statusListers struct {
 	egresses        listers.EgressLister
 	clusterEgresses listers.ClusterEgressLister
 	nodeStates      listers.EgressNodeStateLister
+	// leases are the PureLB namespace's Leases, keyed namespace/name.
+	leases    cache.Indexer
+	namespace string
 }
 
 var currentStatus atomic.Pointer[statusListers]
@@ -66,6 +79,7 @@ func (statusCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- nodeConditionsDesc
 	ch <- addressFaultsDesc
 	ch <- policyConditionsDesc
+	ch <- agentsDownDesc
 }
 
 func (statusCollector) Collect(ch chan<- prometheus.Metric) {
@@ -74,11 +88,15 @@ func (statusCollector) Collect(ch chan<- prometheus.Metric) {
 		return // egress's CRDs aren't installed, or aren't synced
 	}
 	nodes, faults, policies := map[conditionKey]int{}, map[string]int{}, map[conditionKey]int{}
+	down := 0
 	if nss, err := l.nodeStates.List(labels.Everything()); err == nil {
 		for _, ns := range nss {
 			countFalse(nodes, ns.Status.Conditions)
 			for _, f := range ns.Status.AddressFaults {
 				faults[f.Reason]++
+			}
+			if ns.Status.Programmed != "" && !l.leaseLive(ns.Name) {
+				down++
 			}
 		}
 	}
@@ -101,6 +119,20 @@ func (statusCollector) Collect(ch chan<- prometheus.Metric) {
 	for k, n := range policies {
 		ch <- prometheus.MustNewConstMetric(policyConditionsDesc, prometheus.GaugeValue, float64(n), k.condition, k.reason)
 	}
+	ch <- prometheus.MustNewConstMetric(agentsDownDesc, prometheus.GaugeValue, float64(down))
+}
+
+// leaseLive reports whether node's Lease is unexpired now.
+func (l *statusListers) leaseLive(node string) bool {
+	if l.leases == nil {
+		return true
+	}
+	obj, ok, _ := l.leases.GetByKey(l.namespace + "/" + purelbv2.LeasePrefix + node)
+	if !ok {
+		return false
+	}
+	lease := obj.(*coordinationv1.Lease)
+	return lease.Spec.RenewTime != nil && time.Now().Before(lease.Spec.RenewTime.Add(leaseDuration(lease)))
 }
 
 func countFalse(into map[conditionKey]int, conds []metav1.Condition) {

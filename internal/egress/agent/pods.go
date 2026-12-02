@@ -97,8 +97,20 @@ func (a *Agent) podNodeInformers(s *session, kf kubeinformers.SharedInformerFact
 	}))
 	_, _ = nss.AddEventHandler(changed(func(o interface{}) interface{} { return o.(*corev1.Namespace).Labels }))
 	_, _ = svcs.AddEventHandler(changed(func(o interface{}) interface{} { return o.(*corev1.Service).Spec.Selector }))
+	// Policies: their spec, not their status, which the allocator rewrites
+	// as pods come and go and which every agent would otherwise hold and
+	// replan for. Only a new generation (a spec change) counts.
 	for _, inf := range []cache.SharedIndexInformer{egs.Informer(), cegs.Informer()} {
-		_, _ = inf.AddEventHandler(handler)
+		if err := inf.SetTransform(slimPolicy); err != nil {
+			return podNodeInformers{}, err
+		}
+		h := handler
+		h.UpdateFunc = func(o, n interface{}) {
+			if policyChanged(o, n) {
+				kick()
+			}
+		}
+		_, _ = inf.AddEventHandler(h)
 	}
 	s.pods, s.namespaces, s.services = pods.GetIndexer(), nss.GetIndexer(), svcs.GetIndexer()
 	s.egresses, s.clusterEgresses = egs.Lister(), cegs.Lister()
@@ -335,4 +347,28 @@ func slimService(obj interface{}) (interface{}, error) {
 	}
 	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: svc.Name, Namespace: svc.Namespace, ResourceVersion: svc.ResourceVersion},
 		Spec: corev1.ServiceSpec{Type: svc.Spec.Type, Selector: svc.Spec.Selector}}, nil
+}
+
+// policyChanged reports whether a policy update can change what the agent
+// plans: a new generation (spec) or labels, never status alone.
+func policyChanged(o, n interface{}) bool {
+	om, ok1 := o.(metav1.Object)
+	nm, ok2 := n.(metav1.Object)
+	return !ok1 || !ok2 || om.GetGeneration() != nm.GetGeneration() || !equality.Semantic.DeepEqual(om.GetLabels(), nm.GetLabels())
+}
+
+// slimPolicy is an Egress or ClusterEgress as the agent keeps it: no
+// status, no managed fields.
+func slimPolicy(obj interface{}) (interface{}, error) {
+	switch p := obj.(type) {
+	case *purelbv2.Egress:
+		p = p.DeepCopy()
+		p.Status, p.ManagedFields = purelbv2.EgressStatus{}, nil
+		return p, nil
+	case *purelbv2.ClusterEgress:
+		p = p.DeepCopy()
+		p.Status, p.ManagedFields = purelbv2.EgressStatus{}, nil
+		return p, nil
+	}
+	return obj, nil
 }
