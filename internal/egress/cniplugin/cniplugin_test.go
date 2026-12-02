@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"purelb.io/internal/egress/cnisock"
+	"purelb.io/internal/logging"
 )
 
 // TestMain runs the test binary as the plugin when it is called by the
@@ -278,6 +279,54 @@ func TestAddProbeUnsent(t *testing.T) {
 	assert.Contains(t, log.String(), "the stage probe wasn't sent")
 	r := reqs.take()
 	require.Len(t, r, 1, "the ADD, no report")
+}
+
+// A FailClosed pod's probe (Gate) that can't be sent fails the ADD: the pod
+// isn't to start before the node's stage is known.
+func TestAddProbeUnsentGated(t *testing.T) {
+	sock, reqs := agent(t, cnisock.Response{Result: cnisock.ResultReady, Probe: true, Gate: true})
+	var out, log bytes.Buffer
+	err := plugin{out: &out, log: &log, now: time.Now}.add(&skel.CmdArgs{ContainerID: "c1", Netns: "/nonexistent/netns",
+		IfName: "eth0", Args: podArgsStr, StdinData: conf(t, "1.0.0", sock, prev100)})
+	require.ErrorContains(t, err, "the stage probe wasn't sent")
+	assert.Empty(t, out.String())
+	require.Len(t, reqs.take(), 1, "the ADD, no report")
+}
+
+// The probe's report: an answer the agent gives fails the ADD only with
+// Retry; no answer, or an error, fails it only when the pod waits for the
+// node's stage (Gate).
+func TestProbeReport(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answer  *cnisock.Response // nil: no agent
+		gate    bool
+		errLike string
+	}{
+		{"ready", &cnisock.Response{Result: cnisock.ResultReady}, false, ""},
+		{"ready gated", &cnisock.Response{Result: cnisock.ResultReady}, true, ""},
+		{"retry", &cnisock.Response{Error: "not yet", Retry: true}, false, "not yet"},
+		{"refused", &cnisock.Response{Error: "the agent asked no stage probe of this sandbox"}, false, ""},
+		{"refused gated", &cnisock.Response{Error: "the agent asked no stage probe of this sandbox"}, true, "wasn't reported"},
+		{"no agent", nil, false, ""},
+		{"no agent gated", nil, true, "wasn't reported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(t.TempDir(), "egress.sock")
+			if tc.answer != nil {
+				sock, _ = agent(t, *tc.answer)
+			}
+			var log bytes.Buffer
+			c := &call{conf: &Conf{Socket: sock}, logger: logging.New(&log, logging.ParseLevel("info")),
+				req: cnisock.Request{Namespace: "web", Name: "client-0", ContainerID: "c1"}}
+			err := c.report([]string{"10.244.2.9"}, tc.gate)
+			if tc.errLike == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.errLike)
+		})
+	}
 }
 
 func TestAddSystemAsksAgent(t *testing.T) {

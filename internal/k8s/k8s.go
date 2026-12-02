@@ -113,6 +113,7 @@ type Client struct {
 	syncFuncs []cache.InformerSynced
 
 	serviceChanged func(*corev1.Service, []*discoveryv1.EndpointSlice) SyncState
+	serviceWritten func(was, is *corev1.Service)
 	serviceDeleted func(name, pool string) SyncState
 	configChanged  func(*purelbv2.Config) SyncState
 	synced         func()
@@ -299,6 +300,10 @@ type Config struct {
 	Egress egresshook.Controller
 
 	ServiceChanged func(*corev1.Service, []*discoveryv1.EndpointSlice) SyncState
+	// ServiceWritten, if set, is told once ServiceChanged's changes to a
+	// Service (is, from was) have been written to the API server. On the
+	// work queue goroutine, as ServiceChanged.
+	ServiceWritten func(was, is *corev1.Service)
 	ServiceDeleted func(name, pool string) SyncState
 	ConfigChanged  func(*purelbv2.Config) SyncState
 	Synced         func()
@@ -492,6 +497,7 @@ func New(cfg *Config) (*Client, error) {
 	c.svcIndexer, c.svcInformer = cache.NewIndexerInformer(svcWatcher, &corev1.Service{}, svcResyncPeriod, svcHandlers, cache.Indexers{})
 
 	c.serviceChanged = cfg.ServiceChanged
+	c.serviceWritten = cfg.ServiceWritten
 	c.serviceDeleted = cfg.ServiceDeleted
 	c.syncFuncs = append(c.syncFuncs, c.svcInformer.HasSynced)
 
@@ -1034,6 +1040,8 @@ func (c *Client) sync(key queueItem) SyncState {
 			if err != nil {
 				l.Log("op", "updateService", "error", err)
 				status = SyncStateError
+			} else if c.serviceWritten != nil {
+				c.serviceWritten(svcOriginal, svc)
 			}
 		}
 

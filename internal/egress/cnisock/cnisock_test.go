@@ -122,3 +122,19 @@ func TestRequestCompat(t *testing.T) {
 	require.NoError(t, decode(string(b), &olderAgent), "an agent without the MAC field")
 	assert.Equal(t, 9, olderAgent.HostIfindex)
 }
+
+// Gate is optional on the wire: an agent that doesn't send it (older) is
+// read as no gate, and a response without it carries no field, so an
+// older plugin reads every answer as before.
+func TestResponseGateOptional(t *testing.T) {
+	var old Response
+	require.NoError(t, json.Unmarshal([]byte(`{"version":1,"result":"ready","probe":true}`), &old))
+	assert.True(t, old.Probe)
+	assert.False(t, old.Gate)
+	b, err := json.Marshal(Response{Version: 1, Result: ResultReady, Probe: true})
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "gate")
+	b, err = json.Marshal(Response{Version: 1, Result: ResultReady, Probe: true, Gate: true})
+	require.NoError(t, err)
+	assert.Contains(t, string(b), `"gate":true`)
+}

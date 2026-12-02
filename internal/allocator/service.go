@@ -111,18 +111,20 @@ func (c *controller) isMultiPoolService(st *allocatorState, svc *v1.Service) boo
 //
 // svc comes from the informer cache. Once it shows the addresses this
 // allocator last left the Service with, the allocator's own record of them
-// goes; when this sync changes them, the record holds them until it does
-// (Allocator.unconfirmed), so a pool rebuild meanwhile doesn't give them
-// out again.
+// goes (ServiceWritten makes the record).
 func (c *controller) SetBalancer(svc *v1.Service, eps []*discoveryv1.EndpointSlice) k8s.SyncState {
-	key := svc.Namespace + "/" + svc.Name
-	before := ingressAddresses(svc)
-	c.ips.confirm(key, before)
-	state := c.setBalancer(svc, eps)
-	if state == k8s.SyncStateSuccess {
-		c.ips.changed(key, before, svc)
-	}
-	return state
+	c.ips.confirm(svc.Namespace+"/"+svc.Name, ingressAddresses(svc))
+	return c.setBalancer(svc, eps)
+}
+
+// ServiceWritten records a Service whose addresses SetBalancer changed once
+// the change is written to the API server: the record holds them until the
+// informer cache shows them (Allocator.unconfirmed), so a pool rebuild
+// meanwhile doesn't give them out again. A change that was never written
+// isn't recorded, so it can't outlive a later sync that leaves the cache's
+// addresses unchanged. G1 only.
+func (c *controller) ServiceWritten(was, is *v1.Service) {
+	c.ips.changed(is.Namespace+"/"+is.Name, ingressAddresses(was), is)
 }
 
 func (c *controller) setBalancer(svc *v1.Service, _ []*discoveryv1.EndpointSlice) k8s.SyncState {

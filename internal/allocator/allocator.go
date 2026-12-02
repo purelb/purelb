@@ -111,8 +111,9 @@ type Allocator struct {
 	listServices    ListServicesFunc
 
 	// unconfirmed are the Services whose addresses this allocator last
-	// changed, as it left them, until the informer cache shows the same
-	// addresses (SetBalancer) or the Service is deleted. A pool rebuild
+	// changed and wrote (ServiceWritten), as it left them, until the
+	// informer cache shows the same addresses (SetBalancer) or the Service
+	// is deleted. A pool rebuild
 	// (SetPools) replays the cache, which can lag the allocator's own
 	// status write by a few milliseconds: replaying only the cache, an
 	// address just given to a Service looked free and was given again.

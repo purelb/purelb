@@ -75,6 +75,7 @@ func main() {
 		Burst: 400,
 
 		ServiceChanged: c.SetBalancer,
+		ServiceWritten: c.ServiceWritten,
 		ServiceDeleted: c.DeleteBalancer,
 		ConfigChanged:  c.SetConfig,
 		Synced:         c.MarkSynced,

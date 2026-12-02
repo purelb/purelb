@@ -100,7 +100,7 @@ func (a *Agent) askProbe(container string, st podState, v *cniVerdict) *cniVerdi
 	base, _ := a.probeCounts()
 	a.prober.Store(&probeTicket{container: container, at: now, failClosed: st.failClosed, base: base, done: make(chan struct{})})
 	asked := *v
-	asked.probe = true
+	asked.probe, asked.gate = true, st.failClosed
 	return &asked
 }
 
