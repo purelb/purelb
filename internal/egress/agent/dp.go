@@ -545,6 +545,15 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 	}
 	a.markByte.Store(uint32(st.shift))
 	c.MarkField = fieldName(st.shift)
+	// A slot the table is about to mark gets a rule first: prohibit until
+	// syncSteering gives it its target, so its flows are never routed by
+	// main with the egress SNAT, out of a node that doesn't hold the
+	// address, meanwhile (or until a retry, when a step in between fails).
+	if w.podsKnown && !st.ebpf && w.stage != nil {
+		if err := datapath.AddSlotRules(st.nl, st.shift, slices.Sorted(maps.Keys(w.stage.Slots))); err != nil {
+			return c, err
+		}
+	}
 	// The hardening chains before the tunnel opens its port (design 6.12),
 	// the stage's MSS from the mode last resolved; again once the tunnel
 	// resolves another.
