@@ -80,6 +80,9 @@
 // that arrived through the tunnel, 0x81 + n for one that arrived directly on
 // pool interface n (routing table 7900 + n).
 #define REPLY_FLAG 0x80u
+// The mark field on tunnel traffic the datapath sends (TunnelField):
+// tun_out drops tunnel-port UDP to a node without it.
+#define TUNNEL_FIELD 0xfeu
 #define DIRECT_MAX 63
 
 #define GENEVE_VNI  1
@@ -1964,9 +1967,12 @@ int pl_steer(struct __sk_buff *skb)
 		return V(TCX_NEXT);
 	s->f.dst.family = skb->protocol == ETH_P_IPV6_BE ? AF_INET6_ : AF_INET_; // set_key picks the outer family from it
 	s->ifindex = (skb->mark >> (c->mark_shift & 24)) & 0xff; // the key in scratch, as in uplink()
-	// No slot (or a reply pl_announce already keyed): never overwrite a key.
-	if (s->ifindex == 0 || (s->ifindex & REPLY_FLAG))
+	// No slot (or a reply pl_announce already keyed, or a reflected probe):
+	// never overwrite a key, but mark it the datapath's (tun_out).
+	if (s->ifindex == 0 || (s->ifindex & REPLY_FLAG)) {
+		set_mark(skb, c, TUNNEL_FIELD);
 		return V(TCX_NEXT);
+	}
 	// bpf_get_hash_recalc is the flow hash ip_fragment copies to every
 	// fragment, so a datagram's fragments reach the same holder.
 	s->fval = bpf_get_hash_recalc(skb);
@@ -1992,11 +1998,12 @@ int pl_steer(struct __sk_buff *skb)
 		count(R_NO_NODE, s->f.dst.family);
 		return V(TCX_DROP);
 	}
-	// The outer route lookup uses skb->mark: cleared, it can't match the
-	// slot rule (the underlay throw routes are the backstop).
+	// The outer route lookup uses skb->mark: TUNNEL_FIELD, which no rule
+	// matches, it can't match the slot rule (the underlay throw routes are
+	// the backstop); and tun_out knows it for the datapath's.
 	c = config();
 	if (c)
-		set_mark(skb, c, 0);
+		set_mark(skb, c, TUNNEL_FIELD);
 	count(R_STEERED, s->f.dst.family);
 	return V(TCX_NEXT);
 }

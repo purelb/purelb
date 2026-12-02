@@ -349,11 +349,11 @@ func New(logger log.Logger, node, namespace string) *Agent {
 		guarded: map[netip.Addr]bool{}, services: map[netip.Addr]map[string]bool{},
 		placements: map[netip.Addr]map[string]egresshook.ServicePlacement{},
 		placed:     map[netip.Addr]placement{}, dadFailed: map[netip.Addr]*dadBackoff{}, addrFlags: listAddrFlags,
-		sendProbe: sendUDPProbe, tableSlots: tableSlots, sockPath: cnisock.DefaultPath, snapPath: cnisock.SnapshotPath,
+		tableSlots: tableSlots, sockPath: cnisock.DefaultPath, snapPath: cnisock.SnapshotPath,
 		recordDir: cnisock.RecordDir, desiredPath: cnisock.DesiredPath, statusPath: cnisock.StatusPath, probeCounts: readProbeCounts,
 		injectProbe: datapath.InjectProbe,
 		cniHold:     cniHold, cniUnseen: cniUnseenWait, unchainWait: unchainWait}
-	a.apply, a.tear = a.applyDatapath, a.teardown
+	a.apply, a.tear, a.sendProbe = a.applyDatapath, a.teardown, a.sendUDPProbe
 	a.runner.idle = a.runIdle
 	return a
 }

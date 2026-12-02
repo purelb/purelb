@@ -94,6 +94,10 @@ type Hardening struct {
 	// to.
 	Nodes []netip.Addr
 	Self  []netip.Addr
+	// MarkShift is the mark field's place (D18): tunnel traffic the
+	// datapath sends carries TunnelField there (pl_steer, the agent's
+	// probe), and tun_out drops the rest.
+	MarkShift uint8
 	// Egress are the egress addresses; ServicePorts the Service ports of
 	// those shared with a Service, which stay open to new connections.
 	Egress       []netip.Addr
@@ -389,6 +393,10 @@ func (b *builder) vmap(name string) []expr.Any {
 //	             but for its own NS/NA and replies
 //	tun_fwd      forward (D20): no forwarded packet reaches a node's
 //	             tunnel port
+//	tun_out      output: tunnel-port UDP to a node leaves only from the
+//	             datapath (the mark field TunnelField): a host process or
+//	             hostNetwork pod can't send Geneve carrying an egress
+//	             address
 //	tun_in       input (D20): the tunnel port accepts nodes only, and
 //	             only at this node's underlay addresses (a pod's packet
 //	             to another of its addresses passes tun_fwd, and the
@@ -450,12 +458,17 @@ func (b *builder) hardening(h Hardening) error {
 	}
 
 	fwd := b.chain("tun_fwd", filterHook(nftables.ChainHookForward, 0))
+	tout := b.chain("tun_out", filterHook(nftables.ChainHookOutput, 0))
 	tin := b.chain("tun_in", filterHook(nftables.ChainHookInput, 0))
+	mf := markField{shift: h.MarkShift}
 	raw := b.chain("tun_raw", filterHook(nftables.ChainHookPrerouting, -300))
 	rawOut := b.chain("tun_raw_out", filterHook(nftables.ChainHookOutput, -300))
 	for _, f := range nftFamilies {
 		nodes := "nodes" + f.n
 		b.rule(fwd, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), drop("tun_fwd", f))...)
+		b.rule(tout, cat(f.match(), udpPort(port), f.daddr(1), b.lookup(nodes, false), mf.load(),
+			[]expr.Any{&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: ne32(uint32(TunnelField) << h.MarkShift)}},
+			drop("tun_out", f))...)
 		b.rule(tin, cat(f.match(), udpPort(port), f.daddr(1), b.lookup("self"+f.n, true), drop("tun_in", f))...)
 		b.rule(tin, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, true), drop("tun_in", f))...)
 		b.rule(raw, cat(f.match(), udpPort(port), f.saddr(1), b.lookup(nodes, false), []expr.Any{&expr.Notrack{}})...)
@@ -466,7 +479,13 @@ func (b *builder) hardening(h Hardening) error {
 
 // HardeningChains are the hardening chains that drop, each counting its
 // drops per family.
-var HardeningChains = []string{"announce_in", "out_src", "tun_fwd", "tun_in"}
+var HardeningChains = []string{"announce_in", "out_src", "tun_fwd", "tun_out", "tun_in"}
+
+// TunnelField is the mark field's value on tunnel traffic the datapath
+// sends (egress.c TUNNEL_FIELD): pl_steer writes it on every packet into
+// purelb-eg0, and the agent's tunnel probe sets it (SO_MARK). No rule
+// routes by it, so the outer lookup uses main.
+const TunnelField uint8 = 0xfe
 
 // HardeningDrops reads the packets each hardening chain dropped, by chain:
 // IPv4, then IPv6. A counter missing from the table reads 0.

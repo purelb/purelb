@@ -823,7 +823,8 @@ func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, clust
 			return err
 		}
 	}
-	t := datapath.Table{Hardening: datapath.Hardening{TunnelPort: port, Egress: w.hold.egress, ServicePorts: w.hold.services}}
+	t := datapath.Table{Hardening: datapath.Hardening{TunnelPort: port, Egress: w.hold.egress, ServicePorts: w.hold.services,
+		MarkShift: st.shift}}
 	for _, n := range w.nodes {
 		for _, ip := range []netip.Addr{n.v4, n.v6} {
 			if ip.IsValid() {

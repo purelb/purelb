@@ -101,7 +101,7 @@ Metric | Type | Labels | Description
 `purelb_egress_packets_total` | Counter | `ip`, `direction`, `role` | Packets of an address on this node. `direction`: `out` or `return`. `role`: `pod_node` or `announcer`. Addresses of `Redacted` groups are left out. Read from the kernel every reconcile, so up to about 30 s old
 `purelb_egress_bytes_total` | Counter | `ip`, `direction`, `role` | The same, in bytes
 `purelb_egress_datapath_packets_total` | Counter | `reason`, `action`, `family` | Packets the egress programs handled. `action`: `pass` or `drop`
-`purelb_egress_hardening_drops_total` | Counter | `chain`, `family` | Packets the host hardening chains dropped. `chain`: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_in` (a non-node to this node's tunnel port)
+`purelb_egress_hardening_drops_total` | Counter | `chain`, `family` | Packets the host hardening chains dropped. `chain`: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_out` (a host process or hostNetwork pod sending to a node's tunnel port), `tun_in` (a non-node, or an address other than this node's underlay address, at this node's tunnel port)
 `purelb_egress_tunnel_peers_down` | Gauge | | Tunnel peers not answering this node's probes
 `purelb_egress_orphan_pins` | Gauge | | Objects still pinned after egress was turned off and removed
 `purelb_egress_nat_insert_failed_total` | Counter | `family` | eBPF stage: new flows dropped with no free port or a full table
