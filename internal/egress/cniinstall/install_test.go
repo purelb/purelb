@@ -16,6 +16,7 @@ package cniinstall
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -530,4 +531,29 @@ func TestInstallerRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run didn't return")
 	}
+}
+
+// Teardown unchains every configuration file, not only the primary: an
+// entry the installer wrote into a file that is no longer the primary
+// (another CNI's conflist now sorts first, as in a CNI migration; Multus
+// reads delegate conflists past the first) is removed too, byte for byte,
+// before the binary it names.
+func TestTeardownUnchainsEveryFile(t *testing.T) {
+	e := newEnv(t)
+	e.enable(t, entry)
+	e.in.reconcile()
+	require.Equal(t, chained, e.read(t, e.flist))
+	first := filepath.Join(e.conf, "05-other.conflist")
+	require.NoError(t, os.WriteFile(first, []byte(strings.Replace(flannelConf, `"cbr0"`, `"other"`, 1)), 0o640))
+
+	e.clock = e.clock.Add(time.Minute)
+	e.disable(t)
+	e.in.reconcile()
+	e.clock = e.clock.Add(revertWithin + time.Millisecond)
+	e.in.reconcile()
+	_, err := os.Stat(filepath.Join(e.bin, "purelb-egress"))
+	binGone := errors.Is(err, os.ErrNotExist)
+	assert.Equal(t, flannelConf, e.read(t, e.flist), "unchained, flannel's bytes as they were")
+	assert.True(t, binGone, "then the binary goes")
+	assert.Equal(t, cnisock.ChainOff, e.status(t).Chain)
 }

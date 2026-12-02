@@ -425,6 +425,36 @@ func (in *Installer) teardown() cnisock.InstallerStatus {
 			}
 		}
 	}
+	// An entry in another file: one the primary held before another CNI's
+	// file came to sort first (a migration), or a delegate Multus reads.
+	// Removed too, or the binary would go while a chain names it.
+	files, err := configFiles(in.ConfDir)
+	if err != nil {
+		st.Reason, st.Message = cnisock.ReasonFailed, err.Error()
+		return st
+	}
+	for _, f := range files {
+		if f == path {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			st.Reason, st.Message = cnisock.ReasonFailed, err.Error()
+			return st
+		}
+		c, err := parseChain(b)
+		if err != nil {
+			continue
+		}
+		if i := c.find(cnisock.PluginType); i >= 0 {
+			if err := writeFile(f, c.remove(b, i)); err != nil {
+				st.Reason, st.Message = cnisock.ReasonFailed, "writing "+filepath.Base(f)+": "+err.Error()
+				return st
+			}
+			in.lastWrite = now
+			logging.Info(in.Logger, "op", "cniInstall", "conflist", f, "msg", "the plugin is unchained from a file that isn't the primary")
+		}
+	}
 	if !in.lastWrite.IsZero() && now.Sub(in.lastWrite) <= revertWithin {
 		// The removal may yet be undone: the binary waits.
 		in.retry = time.After(revertWithin - now.Sub(in.lastWrite) + 10*time.Millisecond)
