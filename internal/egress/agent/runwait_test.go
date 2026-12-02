@@ -22,6 +22,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
 
+	"purelb.io/internal/egress/cnisock"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
 
@@ -52,4 +53,21 @@ func TestRefreshRunsWhileFlowsWait(t *testing.T) {
 	}
 	assert.Equal(t, 1, full, "the refresh owed ran as a full apply")
 	assert.LessOrEqual(t, queued.Load(), int64(1), "requeued %d times without doing anything", queued.Load())
+}
+
+// A stage probe whose report never comes (the plugin's connection lost, the
+// probe unsent) holds other sandboxes' FailClosed ADDs only until it is
+// overdue, then this ADD takes it over (askProbe); one whose sandbox is
+// deleted is dropped at the DEL.
+func TestOverdueProbeTicketReleasesFailClosedPods(t *testing.T) {
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	a.prober.Store(&probeTicket{container: "c-lost", at: now.Add(-10 * probeTimeout), failClosed: true, done: make(chan struct{})})
+	st := podState{selected: true, failClosed: true, podSet: 3}
+	assert.False(t, a.stageGated(st, "c-new"), "held by a ticket %v overdue", 9*probeTimeout)
+	a.prober.Store(&probeTicket{container: "c-lost", at: now, failClosed: true, done: make(chan struct{})})
+	assert.True(t, a.stageGated(st, "c-new"), "a ticket not yet overdue holds other sandboxes")
+	assert.Equal(t, cnisock.ResultReady, a.handleCNI(cnisock.Request{Op: cnisock.OpDel, ContainerID: "c-lost", Namespace: "voice", Name: "p"}).Result)
+	assert.Nil(t, a.prober.Load(), "dropped with its sandbox")
 }

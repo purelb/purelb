@@ -236,8 +236,12 @@ func (a *Agent) stageGated(st podState, container string) bool {
 	}
 	r := a.stage.Load()
 	if r == nil {
+		// A ticket overdue holds nothing: its report was lost or never
+		// sent, and askProbe lets this ADD take it over. Without that, a
+		// node where only FailClosed pods start waited until the agent
+		// restarted.
 		t := a.prober.Load()
-		return t != nil && t.container != container
+		return t != nil && t.container != container && a.now().Sub(t.at) < probeTimeout
 	}
 	return r.stage == cnisock.StageBypassed && !a.ebpfApplied.Load()
 }
