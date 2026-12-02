@@ -158,7 +158,11 @@ func planSlices(in sliceInput) slicePlan {
 			continue
 		}
 		if r := lowestReserve(out); r >= 0 {
-			out[r].Node = n // a claim: the reserve is Active already
+			// A claim takes a reserve Pending: it goes Active once the
+			// announcers ack the table naming n its owner (resolution 5,
+			// D17); until then their table drops n's replies (an
+			// unassigned slice is owner 0).
+			out[r].Node, out[r].State = n, slicePending
 			continue
 		}
 		i, ok := free()

@@ -195,6 +195,15 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 	// Slots: this node's slices, each of an address its policy holds.
 	slotsOf := map[egress.PolicyRef][]slotKey{}
 	want := map[slotKey]slot{}
+	// active: each policy's addresses this node has an Active slice of. A
+	// claim stands until it has one: a claimed slice is Pending until the
+	// announcers ack it (resolution 5), and a claim withdrawn meanwhile
+	// would leave it unwanted.
+	type polAddr struct {
+		ref  egress.PolicyRef
+		addr netip.Addr
+	}
+	active := map[polAddr]bool{}
 	for _, s := range in.spec.Slices {
 		ref, ok := in.owners[s.Endpoints]
 		addr, err := netip.ParseAddr(s.Address)
@@ -204,6 +213,9 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 		k := slotKey{endpoints: s.Endpoints, index: s.Index}
 		want[k] = slot{policy: ref, address: addr, sliceSize: s.SliceSize, identity: s.Identity, state: s.State}
 		slotsOf[ref] = append(slotsOf[ref], k)
+		if s.State == "Active" {
+			active[polAddr{ref, addr}] = true
+		}
 	}
 	reservedBy := map[string]bool{} // pods holding reserved ports
 	for _, r := range in.spec.Reserved {
@@ -253,7 +265,9 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 					st.hold = true
 				}
 			}
-			if len(slotsOf[p.ref]) == 0 && !p.perPod() && !terminating {
+			if !p.perPod() && !terminating && slices.ContainsFunc(p.addrs, func(a netip.Addr) bool {
+				return !active[polAddr{p.ref, a}]
+			}) {
 				claim[p.ref] = true
 			}
 			part, id := p.ref.String(), ""
@@ -369,7 +383,9 @@ func planPodNode(in pnInput, prev *podNode) *podNode {
 		failClosed[p.ref] = p.failClosed()
 		if claim[p.ref] {
 			for _, addr := range p.addrs {
-				pn.claims = append(pn.claims, egress.EndpointsName(p.ref, addr))
+				if !active[polAddr{p.ref, addr}] {
+					pn.claims = append(pn.claims, egress.EndpointsName(p.ref, addr))
+				}
 			}
 		}
 		cover := func(ns string) {
