@@ -209,6 +209,11 @@ func (p plugin) add(args *skel.CmdArgs) error {
 			"msg", "the sandbox names no Kubernetes pod; passed")
 		return result()
 	}
+	// The pod's addresses from its interface when the primary's result
+	// gives none (#25): without one the agent can't classify the pod.
+	if len(c.req.IPs) == 0 {
+		c.req.IPs = netnsAddrs(args.Netns, args.IfName)
+	}
 	// The host-side device and the pod's MAC from the primary's result,
 	// else the device read from the pod's namespace.
 	host, mac := fromResult(c.conf.PrevResult, args.IfName)

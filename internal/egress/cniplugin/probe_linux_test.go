@@ -150,6 +150,23 @@ func TestNetnsHostDevice(t *testing.T) {
 	assert.Zero(t, hostDevice(path, "eth1"), "not there")
 	assert.Zero(t, hostDevice("/var/run/netns/purelb-no-such-netns", "eth0"), "no namespace")
 
+	// The pod's addresses, for a primary whose result gives none (#25):
+	// global ones only.
+	require.NoError(t, netns.Set(pod))
+	eth0, err := netlink.LinkByName("eth0")
+	require.NoError(t, err)
+	for _, a := range []string{"10.88.0.5/24", "fd88::5/64", "fe80::5/64"} {
+		ad, err := netlink.ParseAddr(a)
+		require.NoError(t, err)
+		ad.Flags = unix.IFA_F_NODAD
+		require.NoError(t, netlink.AddrAdd(eth0, ad))
+	}
+	require.NoError(t, netns.Set(orig))
+	assert.ElementsMatch(t, []string{"10.88.0.5", "fd88::5"}, netnsAddrs(path, "eth0"))
+	assert.Empty(t, netnsAddrs(path, "lo"), "no global address")
+	assert.Empty(t, netnsAddrs(path, "eth1"), "not there")
+	assert.Empty(t, netnsAddrs("/var/run/netns/purelb-no-such-netns", "eth0"), "no namespace")
+
 	sock, reqs := agent(t, cnisock.Response{Result: cnisock.ResultReady})
 	var out, log bytes.Buffer
 	err = plugin{out: &out, log: &log, now: time.Now}.add(&skel.CmdArgs{ContainerID: "c1", Netns: path,
@@ -158,6 +175,16 @@ func TestNetnsHostDevice(t *testing.T) {
 	r := reqs.take()
 	require.Len(t, r, 1)
 	assert.Equal(t, host.Attrs().Index, r[0].HostIfindex)
+	assert.Equal(t, []string{"10.244.2.9", "fd00:244:2::9"}, r[0].IPs, "the result's, not the interface's")
+
+	// A primary whose result gives the pod no address: the interface's.
+	out.Reset()
+	err = plugin{out: &out, log: &log, now: time.Now}.add(&skel.CmdArgs{ContainerID: "c2", Netns: path,
+		IfName: "eth0", Args: podArgsStr, StdinData: conf(t, "1.0.0", sock, `{"cniVersion":"1.0.0"}`)})
+	require.NoError(t, err)
+	r = reqs.take()
+	require.Len(t, r, 1)
+	assert.ElementsMatch(t, []string{"10.88.0.5", "fd88::5"}, r[0].IPs)
 }
 
 // TestFromResult picks the host-side device and the pod's MAC from the

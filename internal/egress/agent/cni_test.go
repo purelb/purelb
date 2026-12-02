@@ -98,6 +98,28 @@ func TestCNIDecide(t *testing.T) {
 	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, podSet: 3, selected: true, pending: true}
 	assert.Equal(t, &cniVerdict{result: cnisock.ResultPass, final: true}, verdict(&purelbv2.EgressCapability{}, nil))
 
+	// An ADD with no pod address (#25): no tag can be checked, so a
+	// selected pod is never answered Ready, whatever the tags say.
+	none := &waiter{namespace: "voice", name: "a", uid: "u-a"}
+	pn.pods["voice/a"] = podState{uid: "u-a", podSet: 3, selected: true}
+	v := cniDecide(s, pn, capable, tagged(3, false), none)
+	require.NotNil(t, v)
+	assert.Equal(t, cnisock.ResultPass, v.result, "FailOpen: starts unclassified")
+	assert.True(t, v.final)
+	assert.Empty(t, v.err)
+	for _, st := range []podState{
+		{uid: "u-a", podSet: 3, selected: true, failClosed: true},
+		{uid: "u-a", podSet: 3, selected: true, hold: true},
+	} {
+		pn.pods["voice/a"] = st
+		v = cniDecide(s, pn, capable, tagged(3, true), none)
+		require.NotNil(t, v)
+		assert.Contains(t, v.err, "no address to classify", "FailClosed: refused, never passed untagged")
+		assert.True(t, v.final)
+	}
+	pn.pods["voice/a"] = podState{uid: "u-a"}
+	assert.Equal(t, ready, cniDecide(s, pn, capable, nil, none), "not selected: nothing to classify")
+
 	// Not seen yet (or another pod of the name): passes at once where no
 	// policy covers its namespace; where a FailOpen one does, waits for the
 	// pod watch until unseenUntil, then passes, logged; where a FailClosed
@@ -233,6 +255,7 @@ func TestSandboxInput(t *testing.T) {
 	restarted := withUID(pnPod("ns", "restarted", nil, "10.0.0.4"), "u-restarted")
 	moved := withUID(pnPod("ns", "moved", nil, "10.0.0.9"), "u-moved")
 	twice := withUID(pnPod("ns", "twice", nil, "10.0.0.11"), "u-twice")
+	addrless := withUID(pnPod("ns", "addrless", nil, "10.0.0.12"), "u-addrless")
 	t0, mac := time.Now(), [6]byte{0x02, 0, 0, 0, 0, 0x0b}
 	// Two live sandboxes of a pod (the old one's DEL late): the newest
 	// ADD's device and MAC.
@@ -251,19 +274,23 @@ func TestSandboxInput(t *testing.T) {
 	static := withUID(pnPod("ns", "static", nil, "10.0.0.10"), "u-mirror")
 	static.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "h-static"}
 	a.sandboxes.Store("c-static", &cniSandbox{namespace: "ns", name: "static", uid: "h-static", ips: addr("10.0.0.10")})
+	// A live sandbox whose ADD carried no address (#25), beside an older
+	// deleted one: the pod keeps the API's addresses and isn't ended.
+	a.sandboxes.Store("c-addrless-old", &cniSandbox{namespace: "ns", name: "addrless", uid: "u-addrless", ips: addr("10.0.0.12"), deleted: true})
+	a.sandboxes.Store("c-addrless", &cniSandbox{namespace: "ns", name: "addrless", uid: "u-addrless", hostIfindex: 60})
 
-	ips, ended, devs := a.sandboxInput([]*corev1.Pod{running, starting, stopped, restarted, moved, static, twice})
+	ips, ended, devs := a.sandboxInput([]*corev1.Pod{running, starting, stopped, restarted, moved, static, twice, addrless})
 	delete(ips, "ns/twice")
 	assert.Equal(t, map[string][]netip.Addr{"ns/starting": addr("10.0.0.2"), "ns/restarted": addr("10.0.0.5"),
 		"ns/running": addr("10.0.0.1"), "ns/static": addr("10.0.0.10")}, ips,
 		"a live sandbox's addresses; without a UID matched by name; a static pod's by its manifest hash")
 	assert.Equal(t, map[string]bool{"ns/stopped": true}, ended)
-	assert.Equal(t, map[string]podHint{"ns/restarted": {dev: 41},
+	assert.Equal(t, map[string]podHint{"ns/restarted": {dev: 41}, "ns/addrless": {dev: 60},
 		"ns/twice": {dev: 51, mac: mac, at: t0.Add(time.Second)}}, devs, "the device a live sandbox's ADD named, the newest's")
 	var left []string
 	a.sandboxes.Range(func(k, _ any) bool { left = append(left, k.(string)); return true })
 	assert.ElementsMatch(t, []string{"c-starting", "c-stopped", "c-restarted-old", "c-restarted-new", "c-early", "c-nouid", "c-static",
-		"c-twice-new", "c-twice-old"}, left,
+		"c-twice-new", "c-twice-old", "c-addrless-old", "c-addrless"}, left,
 		"forgotten: the deleted sandbox of a pod gone, and one whose pod has other addresses now")
 }
 

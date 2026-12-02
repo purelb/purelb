@@ -132,6 +132,37 @@ func hostDevice(netnsPath, ifName string) int {
 	return 0
 }
 
+// netnsAddrs are the global addresses on the pod's interface ifName in the
+// network namespace at netnsPath, for a primary whose result gives the pod
+// none (#25); none when they can't be read.
+func netnsAddrs(netnsPath, ifName string) []string {
+	ns, err := netns.GetFromPath(netnsPath)
+	if err != nil {
+		return nil
+	}
+	defer ns.Close()
+	h, err := netlink.NewHandleAt(ns, unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil
+	}
+	defer h.Close()
+	l, err := h.LinkByName(ifName)
+	if err != nil {
+		return nil
+	}
+	addrs, err := h.AddrList(l, netlink.FAMILY_ALL)
+	if err != nil {
+		return nil
+	}
+	var ips []string
+	for _, a := range addrs {
+		if a.IP.IsGlobalUnicast() {
+			ips = append(ips, a.IP.String())
+		}
+	}
+	return ips
+}
+
 // sysNet is where sysfs lists the host's network devices (tests use their
 // own).
 var sysNet = "/sys/class/net"

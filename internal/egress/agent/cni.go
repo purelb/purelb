@@ -332,6 +332,17 @@ func cniDecide(s *session, pn *podNode, c *purelbv2.EgressCapability, tv *tagVie
 		}
 		return &cniVerdict{result: cnisock.ResultPass, final: true}
 	}
+	if len(w.ips) == 0 {
+		// Neither the primary's result nor the pod's interface gave an
+		// address (#25), so no tag can be checked: never Ready. A pod a
+		// FailClosed policy selects doesn't start; another starts
+		// unclassified and is classified once the API shows its address.
+		if st.hold || st.failClosed {
+			return &cniVerdict{err: "the pod has no address to classify: neither the primary CNI's result nor the pod's interface has one, and a FailClosed policy selects it", final: true}
+		}
+		return &cniVerdict{result: cnisock.ResultPass, final: true,
+			note: "the pod has no address yet: it starts unclassified, and is classified once the API shows its address"}
+	}
 	for _, ip := range w.ips {
 		if !tv.ready(ip, st.podSet, st.hold, w) {
 			return nil
@@ -361,6 +372,8 @@ func (a *Agent) sandboxInput(pods []*corev1.Pod) (map[string][]netip.Addr, map[s
 		byUID[sandboxUID(p)], byName[p.Namespace+"/"+p.Name] = p, p
 	}
 	ips, ended, devs := map[string][]netip.Addr{}, map[string]bool{}, map[string]podHint{}
+	// live: pods with a live sandbox, whether or not it reported addresses.
+	live := map[string]bool{}
 	a.sandboxes.Range(func(k, v any) bool {
 		sb := v.(*cniSandbox)
 		name := sb.namespace + "/" + sb.name
@@ -377,11 +390,17 @@ func (a *Agent) sandboxInput(pods []*corev1.Pod) (map[string][]netip.Addr, map[s
 			// A live sandbox of a pod not seen yet: its informer event
 			// plans it.
 		case sb.deleted:
-			if _, live := ips[name]; !live {
+			if !live[name] {
 				ended[name] = true
 			}
 		default:
-			ips[name] = append(ips[name], sb.ips...)
+			live[name] = true
+			// A sandbox that reported no address leaves the pod's
+			// addresses to the API (#25): an empty entry here would
+			// replace them, and the pod would never be tagged.
+			if len(sb.ips) > 0 {
+				ips[name] = append(ips[name], sb.ips...)
+			}
 			if h := devs[name]; sb.hostIfindex > 0 && !sb.added.Before(h.at) {
 				devs[name] = podHint{dev: sb.hostIfindex, mac: sb.mac, at: sb.added}
 			}
