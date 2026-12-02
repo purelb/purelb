@@ -73,7 +73,7 @@ A `ClusterEgress` is the same policy, cluster-scoped, for an administrator. It s
 
 While a selected pod's egress isn't ready, `FailClosed` drops its traffic leaving the cluster and `FailOpen` lets it leave from the pod's own address. The plugin waits up to 25 seconds for the pod's slice before letting it start. A `FailClosed` pod doesn't start at all on a node that can't run egress, or while a node's first selected pods wait for its eBPF stage: the CNI plugin fails its ADD and kubelet retries.
 
-A `serviceRef` policy selects the pods its Service's selector selects. When the Service loses its selector, stops being a LoadBalancer or is deleted, the policy reports why (`Contained=False` with `ServiceHasNoSelector`, `ServiceNotLoadBalancer` or `ServiceNotFound`) and selects no pods, so their traffic leaves as unselected traffic does, under `FailClosed` too. A failure policy covers pods a policy selects; whoever can change the Service can change which pods it selects.
+A `serviceRef` policy selects the pods its Service's selector selects. When the Service loses its selector, stops being a LoadBalancer or is deleted, the policy reports why (`Contained=False` with `ServiceHasNoSelector`, `ServiceNotLoadBalancer` or `ServiceNotFound`) and selects no pods, so their traffic leaves as unselected traffic does, under `FailClosed` too. A failure policy covers pods a policy selects; whoever can change the Service can change which pods it selects. A Service sharing key isn't scoped to a namespace, so a Service can share another namespace's Service address; a `serviceRef` to such a Service is refused (`Allocated=False ServiceAddressShared`), since its pods would send from the other namespace's address.
 
 ### Addresses and ports
 

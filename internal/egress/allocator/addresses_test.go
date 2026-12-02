@@ -19,11 +19,13 @@ import (
 	"net"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"purelb.io/internal/egress"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
@@ -225,4 +227,42 @@ func TestAllocateRouted(t *testing.T) {
 	assert.Equal(t, "MultiAnnouncer", eps[0].Spec.Placement)
 	assert.Equal(t, "10.241.1.0/24", eps[0].Spec.Pool)
 	assert.Equal(t, egress.PoolLabelValue("10.241.1.0/24"), eps[0].Labels[egress.LabelPool])
+}
+
+// Service sharing keys are cluster-wide, so a tenant's Service can share
+// another namespace's Service address (an LB feature). A serviceRef Egress
+// on it is refused (ServiceAddressShared): its pods would send as the
+// other tenant.
+func TestServiceRefRefusesAnotherNamespacesAddress(t *testing.T) {
+	g := group("default")
+	g.Spec.Egress.AllowSharedServiceAddress = true
+	lb := func(ns, name string, port int32) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("uid-" + name),
+				Annotations: map[string]string{purelbv2.SharingAnnotation: "k"}},
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, Selector: map[string]string{"app": name},
+				IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+				Ports:      []corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: port}}},
+		}
+	}
+	f := newFixture(t, []*purelbv2.ServiceGroup{g}, namespace("bank", nil), namespace("evil", nil))
+	pay, front := lb("bank", "pay", 443), lb("evil", "front", 8443)
+	for _, s := range []*corev1.Service{pay, front} {
+		require.NoError(t, f.r.alloc.Allocate(f.r.alloc.Snapshot(), s))
+		_, err := f.kube.CoreV1().Services(s.Namespace).Create(context.Background(), s, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	require.Equal(t, pay.Status.LoadBalancer.Ingress[0].IP, front.Status.LoadBalancer.Ingress[0].IP,
+		"the LB path shares bank/pay's address with evil/front (cluster-wide key)")
+	_, err := f.purelb.PurelbV2().Egresses("evil").Create(context.Background(), egressObj("evil", "out", func(s *purelbv2.EgressSpec) {
+		s.PodSelector = nil
+		s.ServiceRef = &purelbv2.EgressServiceRef{Name: "front"}
+	}), metav1.CreateOptions{})
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, reasonServiceAddressShared, allocated(t, f, "egress/evil/out")[condAllocated].reason)
+	for _, ep := range f.endpoints(t) {
+		assert.NotEqual(t, pay.Status.LoadBalancer.Ingress[0].IP, ep.Spec.Address,
+			"evil's Egress sends from bank/pay's Service address")
+	}
 }
