@@ -602,6 +602,8 @@ func TestNetnsApplyDatapathPods(t *testing.T) {
 	assert.False(t, b.ctInUse(9), "free to use again")
 	assert.Equal(t, []purelbv2.EgressDrained{{Endpoints: "e0", Index: 2}}, *b.drained.Load(), "slot 6 has a flow")
 	require.NoError(t, netlink.ConntrackTableFlush(netlink.ConntrackTable))
+	// The second pod selected too, so its flows can carry slot 4.
+	w.pods[1].podSet = 3
 	ct("10.244.1.5", 1000, 4)
 	ct("10.244.1.9", 1001, 4)
 	apply(t, b, w)

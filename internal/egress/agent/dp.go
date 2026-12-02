@@ -186,6 +186,9 @@ type dpState struct {
 	// since gone whose flows aren't deleted yet.
 	podIPs map[netip.Addr]bool
 	gone   map[netip.Addr]bool
+	// podSlots are the slots each pod address's pod-sets have used while
+	// it was planned: the only ones its flows can be in.
+	podSlots map[netip.Addr][]uint8
 	// shift is the mark byte in use (D18), from the pins until the
 	// pod-node state is planned; movedFrom the one it left, whose flows
 	// aren't reset yet; markConflict the other rules' conflict with it

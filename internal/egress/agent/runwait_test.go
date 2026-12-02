@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"purelb.io/internal/egress/cnisock"
+	"purelb.io/internal/egress/datapath"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
 
@@ -86,4 +88,42 @@ func TestBypassHasItsOwnGauge(t *testing.T) {
 	a.setForwardBlocked(&dpState{}, []string{"IPv6"})
 	assert.Equal(t, 1.0, testutil.ToFloat64(forwardBlocked.WithLabelValues("ipv6")))
 	assert.Zero(t, testutil.ToFloat64(podStageBypassed.WithLabelValues("ipv4")))
+}
+
+// A pod gone from the node: only the slots its pod-set used are read for
+// its flows (each read walks the node's whole conntrack table), not every
+// slot; an address with no record (an agent restarted since) is looked
+// for in every slot.
+func TestGonePodsReadOnlyTheirSlots(t *testing.T) {
+	var read []uint8
+	defer func(f func(uint8, uint8) ([]datapath.CtFlow, error)) { ctFlows = f }(ctFlows)
+	ctFlows = func(_, id uint8) ([]datapath.CtFlow, error) {
+		read = append(read, id)
+		return nil, nil
+	}
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	stage := &datapath.PodStage{PodSets: map[uint8][]string{7: {"p"}}, Slots: map[uint8]datapath.Slot{},
+		Policies: map[string]datapath.Policy{"p": {V4: &datapath.PolicyFamily{Slot: 5}}}}
+	for id := uint8(1); id <= 127; id++ {
+		stage.Slots[id] = datapath.Slot{}
+	}
+	pod := netip.MustParseAddr("10.1.0.5")
+	st := &dpState{podIPs: map[netip.Addr]bool{}, gone: map[netip.Addr]bool{}}
+	a.syncConntrack(st, dpWant{stage: stage, pods: []dpPod{{v4: pod, podSet: 7}}})
+	assert.Empty(t, read, "nothing gone")
+	a.syncConntrack(st, dpWant{stage: stage})
+	assert.Equal(t, []uint8{5}, read, "the gone pod's slot only")
+
+	// Selected otherwise while it ran (slot 5, then slot 9): both read.
+	stage.PodSets[8], stage.Policies["q"] = []string{"q"}, datapath.Policy{V6: &datapath.PolicyFamily{Slot: 9}}
+	read = nil
+	a.syncConntrack(st, dpWant{stage: stage, pods: []dpPod{{v4: pod, podSet: 7}}})
+	a.syncConntrack(st, dpWant{stage: stage, pods: []dpPod{{v4: pod, podSet: 8}}})
+	a.syncConntrack(st, dpWant{stage: stage})
+	assert.Equal(t, []uint8{5, 9}, read, "every slot its pod-sets used")
+
+	read = nil
+	st = &dpState{podIPs: map[netip.Addr]bool{pod: true}, gone: map[netip.Addr]bool{}} // recovered from the pins
+	a.syncConntrack(st, dpWant{stage: stage})
+	assert.Len(t, read, 127, "no record: every slot")
 }
