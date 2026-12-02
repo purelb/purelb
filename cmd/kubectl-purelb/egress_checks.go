@@ -333,6 +333,10 @@ func nodeChecks(node string, n diagreport.NodeChecks) []checkResult {
 		if n.Forwarding6 == "1" && i.AcceptRA == "1" {
 			add("WARN", "%s: accept_ra is 1 with IPv6 forwarding on, so router advertisements are ignored: use 2 if its default route comes from them", i.Name)
 		}
+		if n.EBPFStage && i.MTU > 0 && n.UplinkMTU4 > 0 && i.MTU < n.UplinkMTU4 {
+			add("WARN", "%s: MTU %d is below the default route's %d: on the eBPF stage an IPv4 datagram without DF longer than %d leaving through it is dropped (too_big), as BPF can't fragment; give it the default route's MTU",
+				i.Name, i.MTU, n.UplinkMTU4, i.MTU)
+		}
 	}
 	for _, ch := range n.Chains {
 		if ch.Guard != 0 && ch.Announce != 0 && ch.Guard > ch.Announce {

@@ -161,6 +161,7 @@ type v4opts struct {
 	fragOff   uint16
 	moreFrags bool
 	id        uint16
+	df        bool
 }
 
 func ipv4(src, dst netip.Addr, proto uint8, o v4opts, payload []byte) []byte {
@@ -171,6 +172,9 @@ func ipv4(src, dst netip.Addr, proto uint8, o v4opts, payload []byte) []byte {
 	ff := o.fragOff & 0x1fff
 	if o.moreFrags {
 		ff |= 0x2000
+	}
+	if o.df {
+		ff |= 0x4000
 	}
 	binary.BigEndian.PutUint16(b[6:], ff)
 	b[8], b[9] = 64, proto
@@ -501,14 +505,23 @@ func TestMarkByte(t *testing.T) {
 }
 
 // A reply too big for an IPv6 underlay is answered with ICMPv6 Packet Too
-// Big (frag-needed for IPv4), back out the device it came in on.
+// Big (frag-needed for IPv4 with DF), back out the device it came in on;
+// an IPv4 one without DF is dropped and counted too_big (#20): its sender
+// didn't ask for frag-needed and won't act on it.
 func TestPacketTooBig(t *testing.T) {
 	h := newHarness(t)
 	h.config(Config{Underlay6: true, TunMTU: 1400})
 	require.NoError(t, h.o.SetNode(other, Node{V6: otherV6}))
 	for _, f := range families {
 		t.Run(f.name, func(t *testing.T) {
-			big := packet(f, f.server, f.egress, protoUDP, append(ports(443, slicePort), make([]byte, 1450)...))
+			payload := append(ports(443, slicePort), make([]byte, 1450)...)
+			big := packet(f, f.server, f.egress, protoUDP, payload)
+			if !f.v6 {
+				before := h.count("ptb_sent", false)
+				h.expect(f, big, tcxDrop, "too_big")
+				assert.Equal(t, before, h.count("ptb_sent", false), "no frag-needed without DF")
+				big = frame(0x0800, nil, ipv4(f.server, f.egress, protoUDP, v4opts{df: true}, payload))
+			}
 			out, _ := h.expect(f, big, tcxRedirect, "ptb_sent")
 			assert.Equal(t, big[6:12], out[0:6], "back to the sender's MAC")
 			if f.v6 {

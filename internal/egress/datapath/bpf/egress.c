@@ -146,6 +146,7 @@ enum reason {
 	R_INBOUND_RECORDED, // eBPF stage: a flow into a selected pod recorded
 	R_INBOUND_REPLY,    // eBPF stage: a reply to one, passed untranslated
 	R_BROADCAST,        // tunnel: transit to a directed broadcast of this node (dropped)
+	R_TOO_BIG,          // too big for the way out and not to be fragmented here (dropped): BPF can't fragment
 	R_MAX,
 };
 
@@ -310,7 +311,8 @@ struct flow {
 	__u32 l4;    // offset of the upper-layer header
 	__u8 rproto; // the packet's own upper-layer protocol: proto is an ICMP error's quoted one
 	__u8 err;    // an ICMP error
-	__u8 fpad[2];
+	__u8 df;     // IPv4: Don't Fragment is set
+	__u8 fpad;
 };
 
 // ---- eBPF pod stage (design 6.4) --------------------------------------------
@@ -936,6 +938,7 @@ static __always_inline int parse_ip(struct __sk_buff *skb, struct scratch *s)
 			s->f.frag = 2;
 		else if (s->hdr[6] & 0x20)
 			s->f.frag = 1;
+		s->f.df = (s->hdr[6] & 0x40) != 0;
 		s->f.frag_id = (__u32)s->hdr[4] << 8 | s->hdr[5];
 		s->f.src.family = s->f.dst.family = AF_INET_;
 		s->f.src.addr[0] = *(__u32 *)(s->hdr + 12);
@@ -1415,7 +1418,10 @@ static __always_inline int forward(struct __sk_buff *skb, struct scratch *s, __u
 	r = bpf_fib_lookup(skb, fib, sizeof(*fib),
 			   BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID | BPF_FIB_LOOKUP_SKIP_NEIGH);
 	if (r != BPF_FIB_LKUP_RET_SUCCESS) {
-		count(R_NO_ROUTE, f->dst.family);
+		// Too big for the device the route leaves (an IPv4 packet without
+		// DF: one with DF was answered with an error before): the kernel
+		// would fragment it, BPF can't.
+		count(r == BPF_FIB_LKUP_RET_FRAG_NEEDED ? R_TOO_BIG : R_NO_ROUTE, f->dst.family);
 		return V(TCX_DROP);
 	}
 	// The lookup leaves the gateway, or the destination itself on-link, in
@@ -1548,8 +1554,16 @@ static __noinline int uplink_held(struct __sk_buff *skb, struct scratch *s)
 	// The PTB is built on an untagged Ethernet frame (an in-band tag would
 	// move the quote).
 	if (s->l3 == ETH_HLEN && key_v6(c, s, &s->nd) && c->tun_mtu >= PTB_MIN_MTU &&
-	    !skb->gso_size && skb->len > s->l3 + c->tun_mtu)
+	    !skb->gso_size && skb->len > s->l3 + c->tun_mtu) {
+		// An IPv4 reply without DF: its sender didn't ask to learn the
+		// path MTU and won't act on frag-needed, and it can't cross the
+		// IPv6 underlay whole.
+		if (s->f.dst.family == AF_INET_ && !s->f.df) {
+			count(R_TOO_BIG, AF_INET_);
+			return V(TCX_DROP);
+		}
 		return uplink_ptb(skb, s);
+	}
 	// Out through the tunnel without the VLAN tags: on L3 Geneve the
 	// redirect strips only the Ethernet header.
 #pragma unroll

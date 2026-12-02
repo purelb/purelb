@@ -639,6 +639,7 @@ type stageTopo struct {
 	podAddr        netip.Addr
 	cluster        netip.Addr
 	inner6         bool
+	stage          PodStage // as synced, for a test changing its routes
 }
 
 func newStageTopo(t *testing.T, v6 bool, mtu uint16, mss uint16) *stageTopo {
@@ -715,7 +716,7 @@ func newBareStageTopo(t *testing.T, v6 bool, mtu uint16, mss uint16) *stageTopo 
 		stageSlot + 1: {Target: TargetDirect, Table: 254, MTU: mtu}}))
 
 	s := &stageTopo{pod: pod, node: nd, srv: srv, o: o, inner6: v6, egress: eg4, server: netip.MustParseAddr("172.30.10.1"),
-		podAddr: podIP4, cluster: netip.MustParseAddr("10.96.7.1")}
+		podAddr: podIP4, cluster: netip.MustParseAddr("10.96.7.1"), stage: st}
 	if v6 {
 		s.egress, s.server, s.podAddr, s.cluster = eg6, netip.MustParseAddr("fdaa::1"), podIP6, netip.MustParseAddr("fd05::1")
 	}
@@ -1091,6 +1092,72 @@ func TestNetnsEBPFStagePTB(t *testing.T) {
 			}))
 		})
 	}
+}
+
+// An IPv4 datagram without DF that fits the interface the kernel routed it
+// to but not the slot's (#20): BPF can't fragment it, so it is dropped and
+// counted too_big, never no_route or a frag-needed the sender didn't ask
+// for; one that fits leaves translated through the slot's interface.
+func TestNetnsEBPFStageTooBig(t *testing.T) {
+	netnsOrSkip(t)
+	s := newStageTopo(t, false, 1500, 0)
+	// A second, smaller way to the server: the slot's table's.
+	wire(t, s.node, "pool", s.srv, "eth1")
+	require.NoError(t, s.node.nl.LinkSetMTU(s.node.link(t, "pool"), 1200))
+	require.NoError(t, s.srv.nl.LinkSetMTU(s.srv.link(t, "eth1"), 1200))
+	s.node.addr(t, "pool", "172.30.20.2/24")
+	s.srv.addr(t, "eth1", "172.30.20.1/24")
+	s.node.route(t, &netlink.Route{Table: 100, Gw: net.ParseIP("172.30.20.1"), LinkIndex: s.node.link(t, "pool").Attrs().Index})
+	// The gateway's neighbour, resolved: a packet bpf_redirect_neigh sends
+	// while it is still resolving leaves with its old Ethernet header and
+	// is lost (measured on every kernel of the matrix; a separate issue).
+	require.NoError(t, s.node.nl.NeighAdd(&netlink.Neigh{LinkIndex: s.node.link(t, "pool").Attrs().Index,
+		IP: net.ParseIP("172.30.20.1"), HardwareAddr: s.srv.link(t, "eth1").Attrs().HardwareAddr,
+		State: netlink.NUD_PERMANENT, Family: netlink.FAMILY_V4}))
+	require.NoError(t, s.o.SyncEBPFStage(s.stage, map[uint8]SlotRoute{
+		stageSlot:     {Target: TargetDirect, Table: 100, MTU: 1500},
+		stageSlot + 1: {Target: TargetDirect, Table: 254, MTU: 1500}}))
+	udpEcho(t, s.srv, net.JoinHostPort(s.server.String(), "8053"))
+	// send writes n bytes without DF and returns what the server says it saw.
+	send := func(n int) (string, error) {
+		var seen string
+		err := s.pod.in(func() error {
+			c, err := net.Dial("udp", net.JoinHostPort(s.server.String(), "8053"))
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			raw, _ := c.(*net.UDPConn).SyscallConn()
+			var serr error
+			_ = raw.Control(func(fd uintptr) {
+				serr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DONT)
+			})
+			if serr != nil {
+				return serr
+			}
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := c.Write(make([]byte, n)); err != nil {
+				return err
+			}
+			buf := make([]byte, 4096)
+			m, err := c.Read(buf)
+			if err != nil {
+				return err
+			}
+			seen, _, _ = strings.Cut(string(buf[:m]), "\n")
+			return nil
+		})
+		return seen, err
+	}
+	_, err := send(1400)
+	require.Error(t, err, "a datagram too big for the slot's interface got an answer")
+	c := s.counts()
+	assert.NotZero(t, c["too_big"][0], "counted too_big: %v", c)
+	assert.Zero(t, c["no_route"][0], "not counted no_route: %v", c)
+	assert.Zero(t, c["ptb_sent"][0], "no frag-needed without DF: %v", c)
+	seen, err := send(1000)
+	require.NoError(t, err, "%v", s.counts())
+	seenInSlice(t, seen, s.egress)
 }
 
 // The tunnel path: a pod on A leaves through B, which holds the address, and

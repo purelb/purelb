@@ -42,7 +42,7 @@ var Reasons = []string{
 	"probe_reflected", "probe_reply", "source_check", "fail_closed",
 	"nat_out", "nat_new", "nat_reply", "nat_icmp_error", "nat_miss", "nat_insert_failed", "nat_midstream",
 	"nat_no_slot", "frag_untracked", "pod_syn", "pod_out_syn", "tunnel_port", "pod_gone", "ptb_limited",
-	"inbound_recorded", "inbound_reply", "broadcast",
+	"inbound_recorded", "inbound_reply", "broadcast", "too_big",
 }
 
 // droppingReasons are the counter reasons whose packet the programs drop,
@@ -53,7 +53,7 @@ var droppingReasons = map[string]bool{
 	"forged_inner_destination": true, "ttl_expired": true, "no_route": true, "no_holder": true,
 	"source_check": true, "fail_closed": true, "nat_miss": true, "nat_insert_failed": true, "nat_no_slot": true,
 	"frag_untracked": true, "tunnel_port": true, "pod_gone": true, "ptb_limited": true,
-	"broadcast": true,
+	"broadcast": true, "too_big": true,
 }
 
 // ReasonAction is what the programs do with a packet counted under reason:

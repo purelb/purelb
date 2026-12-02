@@ -225,6 +225,18 @@ func TestNodeChecks(t *testing.T) {
 	warn.Forwarding6 = "0"
 	warn.Interfaces = []diagreport.Interface{{Name: "eth0", ArpAnnounce: "0", AcceptRA: "1"}}
 	assert.Equal(t, 4, levels(warn)["WARN"], "no accept_ra warning without IPv6 forwarding")
+
+	// A pool interface smaller than the default route on the eBPF stage
+	// drops large IPv4 datagrams without DF (#20); the netfilter stage
+	// fragments them.
+	small := good
+	small.UplinkMTU4 = 1500
+	small.Interfaces = []diagreport.Interface{{Name: "eth1", ArpAnnounce: "2", AcceptRA: "2", MTU: 1400}}
+	assert.Zero(t, levels(small)["WARN"], "netfilter stage")
+	small.EBPFStage = true
+	assert.Equal(t, 1, levels(small)["WARN"], "eBPF stage")
+	small.Interfaces[0].MTU = 1500
+	assert.Zero(t, levels(small)["WARN"], "the default route's MTU")
 }
 
 func TestNodeConditionLevel(t *testing.T) {

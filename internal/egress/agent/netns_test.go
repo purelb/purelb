@@ -484,6 +484,19 @@ func TestNetnsApplyDatapathPools(t *testing.T) {
 	assert.Equal(t, map[int]uint32{pool0: 0, pool1: 1}, a.dp.pools)
 	assert.Equal(t, poolReport{noGateway4: true}, a.dp.reports[pool1])
 
+	// On the eBPF stage, a pool interface smaller than the IPv4 default
+	// route's MTU is reported (#20); the netfilter stage fragments.
+	l1, err := netlink.LinkByIndex(pool1)
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetMTU(l1, 1400))
+	require.NoError(t, a.syncPools(a.dp, w, nil))
+	assert.Equal(t, poolReport{noGateway4: true}, a.dp.reports[pool1], "netfilter stage")
+	w.ebpf = true
+	require.NoError(t, a.syncPools(a.dp, w, nil))
+	assert.Equal(t, poolReport{noGateway4: true, tooBig: 1400}, a.dp.reports[pool1], "eBPF stage")
+	assert.Equal(t, poolReport{noGateway6: true}, a.dp.reports[pool0], "the default route's own interface")
+	w.ebpf = false
+
 	// Restarted with pool0 gone: pool1 keeps table 7901, pool0's is emptied.
 	closeAgent(a)
 	b := newNetnsAgent(dir)
