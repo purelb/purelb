@@ -42,10 +42,17 @@ var (
 		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "forward_blocked",
 		Help: "1 while the node's pods' new egress flows are marked but none reaches its SNAT (ForwardBlocked), else 0.",
 	}, []string{"family"})
+	// podStageBypassed is the eBPF stage's own report: selected pods'
+	// traffic leaves without reaching it, so untranslated. Not
+	// forward_blocked, whose alert blames forward filters.
+	podStageBypassed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "pod_stage_bypassed",
+		Help: "1 while selected pods' new flows leave their devices but none reaches the eBPF stage (PodStageBypassed: their traffic leaves untranslated), else 0.",
+	}, []string{"family"})
 )
 
 func init() {
-	prometheus.MustRegister(markMoves, markConflict, forwardBlocked)
+	prometheus.MustRegister(markMoves, markConflict, forwardBlocked, podStageBypassed)
 }
 
 // markCandidates are the bytes an unset markField may use, in order: the
@@ -389,19 +396,27 @@ func (a *Agent) syncForward(st *dpState) {
 	a.setForwardBlocked(st, blocked)
 }
 
-// setForwardBlocked records the families reported ForwardBlocked.
+// setForwardBlocked records the families reported: ForwardBlocked on the
+// netfilter stage, PodStageBypassed on the eBPF stage, each with its own
+// gauge (and alert).
 func (a *Agent) setForwardBlocked(st *dpState, blocked []string) {
+	what := "ForwardBlocked: pods' new egress flows are marked but none reaches its SNAT"
+	reported, other := forwardBlocked, podStageBypassed
+	if st.ebpf {
+		what = "PodStageBypassed: selected pods' new flows leave their devices but none reaches the eBPF stage, so their traffic leaves untranslated"
+		reported, other = podStageBypassed, forwardBlocked
+	}
 	if !slices.Equal(blocked, st.forwardBlocked) {
 		if len(blocked) > 0 {
-			logging.Info(a.logger, "op", "egressForward", "node", a.node, "families", blocked,
-				"msg", "ForwardBlocked: pods' new egress flows are marked but none reaches its SNAT")
+			logging.Info(a.logger, "op", "egressForward", "node", a.node, "families", blocked, "msg", what)
 		} else {
-			logging.Info(a.logger, "op", "egressForward", "node", a.node, "msg", "ForwardBlocked cleared")
+			logging.Info(a.logger, "op", "egressForward", "node", a.node, "msg", strings.SplitN(what, ":", 2)[0]+" cleared")
 		}
 		st.forwardBlocked = blocked
 	}
 	for _, fam := range []string{"IPv4", "IPv6"} {
-		forwardBlocked.WithLabelValues(strings.ToLower(fam)).Set(b2f(slices.Contains(blocked, fam)))
+		reported.WithLabelValues(strings.ToLower(fam)).Set(b2f(slices.Contains(blocked, fam)))
+		other.WithLabelValues(strings.ToLower(fam)).Set(0)
 	}
 }
 

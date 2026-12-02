@@ -140,13 +140,31 @@ func (a *Agent) syncConntrack(st *dpState, w dpWant) {
 		flushed[id] = true
 	}
 
-	// A pod gone from the node: its flows of every slot (its address may
-	// be given to a new pod). One that is a pod's again is left.
+	// A pod gone from the node: its flows (its address may be given to a
+	// new pod). One that is a pod's again is left. Only the slots its
+	// pod-set used are read: each read walks the node's whole conntrack
+	// table, so reading every slot cost seconds on a busy node (127
+	// slots, 100,000 entries: 4.6 s). An address with no record (an agent
+	// restarted since its pod went) is looked for in every slot.
+	if st.podSlots == nil {
+		st.podSlots = map[netip.Addr][]uint8{}
+	}
+	setSlots := podSetSlots(w.stage)
 	now := map[netip.Addr]bool{}
 	for _, p := range w.pods {
 		for _, ip := range []netip.Addr{p.v4, p.v6} {
 			if ip.IsValid() {
 				now[ip] = true
+				// Every slot its pod-sets used while it ran: one selected
+				// otherwise before still has those flows.
+				for _, id := range setSlots[p.podSet] {
+					if !slices.Contains(st.podSlots[ip], id) {
+						st.podSlots[ip] = append(st.podSlots[ip], id)
+					}
+				}
+				if _, ok := st.podSlots[ip]; !ok {
+					st.podSlots[ip] = nil // known: no slot yet
+				}
 			}
 		}
 	}
@@ -158,9 +176,19 @@ func (a *Agent) syncConntrack(st *dpState, w dpWant) {
 	maps.DeleteFunc(st.gone, func(ip netip.Addr, _ bool) bool { return now[ip] })
 	st.podIPs = now
 	if len(st.gone) > 0 && w.stage != nil {
+		read := map[uint8]bool{}
+		for ip := range st.gone {
+			ids, ok := st.podSlots[ip]
+			if !ok {
+				ids = slices.Collect(maps.Keys(w.stage.Slots))
+			}
+			for _, id := range ids {
+				read[id] = true
+			}
+		}
 		n, failed := 0, false
-		for _, id := range slices.Sorted(maps.Keys(w.stage.Slots)) {
-			flows, err := datapath.CtFlows(shift, id)
+		for _, id := range slices.Sorted(maps.Keys(read)) {
+			flows, err := ctFlows(shift, id)
 			if err != nil {
 				errs, failed = append(errs, err), true
 				continue
@@ -182,13 +210,16 @@ func (a *Agent) syncConntrack(st *dpState, w dpWant) {
 				"msg", "deleted the flows of pods gone from this node")
 		}
 		if !failed {
+			for ip := range st.gone {
+				delete(st.podSlots, ip)
+			}
 			clear(st.gone)
 		}
 	}
 
 	drained := slices.Clone(w.drainedNoSlot)
 	for _, id := range slices.Sorted(maps.Keys(w.draining)) {
-		flows, err := datapath.CtFlows(shift, id)
+		flows, err := ctFlows(shift, id)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -270,4 +301,29 @@ func tableSlots() (map[uint8]datapath.SlotNAT, error) {
 		return nil, err
 	}
 	return datapath.TableSlots(c)
+}
+
+// ctFlows reads one slot's conntrack entries (a seam for tests).
+var ctFlows = datapath.CtFlows
+
+// podSetSlots maps each pod-set id to the slots its policies use.
+func podSetSlots(stage *datapath.PodStage) map[uint8][]uint8 {
+	out := map[uint8][]uint8{}
+	if stage == nil {
+		return out
+	}
+	for ps, names := range stage.PodSets {
+		seen := map[uint8]bool{}
+		for _, n := range names {
+			p := stage.Policies[n]
+			for _, f := range []*datapath.PolicyFamily{p.V4, p.V6} {
+				if f != nil && f.Slot != 0 && !seen[f.Slot] {
+					seen[f.Slot] = true
+					out[ps] = append(out[ps], f.Slot)
+				}
+			}
+		}
+		slices.Sort(out[ps])
+	}
+	return out
 }

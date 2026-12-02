@@ -16,6 +16,7 @@ package allocator
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -244,14 +245,21 @@ func (r *Reconciler) account(run *run, a address, size int32, ports []int32, cur
 			added[s.Node]++
 		}
 	}
+	// A Redacted group's status names no node (statusDetail): counts.
+	nodes := func(ns []string) string {
+		if redacted(run.group) {
+			return fmt.Sprintf("%d nodes", len(ns))
+		}
+		return fmt.Sprintf("nodes %v", ns)
+	}
 	if len(plan.exhausted) > 0 {
 		run.conds.fail(condPortCapacity, reasonSliceExhausted,
-			"%s: no free slice for nodes %v; usable slices = floor((65536-1024)/%d) - blocks holding a Service or reserved port - draining = %d",
-			a.ip, plan.exhausted, size, sliceCapacity(size, ports, plan.slices))
+			"%s: no free slice for %s; usable slices = floor((65536-1024)/%d) - blocks holding a Service or reserved port - draining = %d",
+			a.ip, nodes(plan.exhausted), size, sliceCapacity(size, ports, plan.slices))
 	}
 	if len(plan.overBudget) > 0 {
-		run.conds.fail(condDatapathReady, reasonSlotsExhausted, "%s: nodes %v have no slot left (%d per node)",
-			a.ip, plan.overBudget, slotBudget)
+		run.conds.fail(condDatapathReady, reasonSlotsExhausted, "%s: %s have no slot left (%d per node)",
+			a.ip, nodes(plan.overBudget), slotBudget)
 	}
 	return plan.slices
 }
@@ -330,7 +338,7 @@ func reserveSlices(run *run) int {
 // allocator last left it: the informer can lag its own writes, and an
 // address it hasn't shown yet would otherwise look free and be given again.
 func (r *Reconciler) Replay(record func(pool, key string, ips []net.IP, reference bool) error) {
-	if !r.enabled {
+	if !r.enabled.Load() {
 		return
 	}
 	replay := func(ep *purelbv2.EgressEndpoints) {
@@ -373,7 +381,7 @@ func (r *Reconciler) Replay(record func(pool, key string, ips []net.IP, referenc
 // free it under the policy. In-tree pools need nothing: the policy's
 // reference hold already keeps the address.
 func (r *Reconciler) ReleaseService(pool, key string, ip net.IP) bool {
-	if !r.enabled || !r.alloc.PoolIsExternal(pool) {
+	if !r.enabled.Load() || !r.alloc.PoolIsExternal(pool) {
 		return true
 	}
 	ns, name, _ := strings.Cut(key, "/")

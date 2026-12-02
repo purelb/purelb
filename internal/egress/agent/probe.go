@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -113,9 +115,20 @@ func (a *Agent) runProbes(s *session) {
 }
 
 // sendUDPProbe sends pkt from this node's underlay address to a peer's
-// tunnel port (the default sendProbe).
-func sendUDPProbe(from, to netip.Addr, port int, pkt []byte) error {
-	conn, err := net.DialUDP("udp", &net.UDPAddr{IP: from.AsSlice()}, &net.UDPAddr{IP: to.AsSlice(), Port: port})
+// tunnel port (the default sendProbe), with the mark field the datapath's
+// tunnel traffic carries, so tun_out lets it out.
+func (a *Agent) sendUDPProbe(from, to netip.Addr, port int, pkt []byte) error {
+	mark := uint32(datapath.TunnelField) << a.markByte.Load()
+	d := net.Dialer{LocalAddr: &net.UDPAddr{IP: from.AsSlice()}, Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) {
+			serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(mark))
+		}); err != nil {
+			return err
+		}
+		return serr
+	}}
+	conn, err := d.Dial("udp", net.JoinHostPort(to.String(), strconv.Itoa(port)))
 	if err != nil {
 		return err
 	}

@@ -80,11 +80,15 @@
 // that arrived through the tunnel, 0x81 + n for one that arrived directly on
 // pool interface n (routing table 7900 + n).
 #define REPLY_FLAG 0x80u
+// The mark field on tunnel traffic the datapath sends (TunnelField):
+// tun_out drops tunnel-port UDP to a node without it.
+#define TUNNEL_FIELD 0xfeu
 #define DIRECT_MAX 63
 
 #define GENEVE_VNI  1
 #define MAX_HOLDERS 32
 #define FRAG_MISS  0xffffffffffffffffull // owner_of: a later fragment with no frags entry
+#define FRAG_SERVICE 0xfffffffffffffffeull // frags: the first fragment went to a Service port
 
 #define PTB6_QUOTE  1232 // 1280 - 40 - 8: an ICMPv6 error fits the IPv6 minimum MTU
 #define PTB4_QUOTE  548  // 576 - 20 - 8 (RFC 1812 4.3.2.3)
@@ -1111,6 +1115,23 @@ static __noinline __u64 owner_of(struct scratch *s)
 	return o ? *o : FRAG_MISS;
 }
 
+// A first fragment to a Service port of a shared address passes to the
+// stack with no owner: recorded, so its later fragments, which carry no
+// port, follow it (owner_of returns FRAG_SERVICE) instead of dropping as
+// missing their first. Same key as owner_of.
+static __noinline int record_service_frag(struct scratch *s)
+{
+	__builtin_memset(&s->fk, 0, sizeof(s->fk));
+	__builtin_memcpy(s->fk.src, s->f.src.addr, 16);
+	__builtin_memcpy(s->fk.dst, s->f.dst.addr, 16);
+	s->fk.id = s->f.frag_id;
+	s->fk.family = s->f.dst.family;
+	s->fk.proto = s->f.fproto;
+	s->fragv = FRAG_SERVICE;
+	bpf_map_update_elem(&frags, sp(fk), sp(fragv), BPF_ANY);
+	return 0;
+}
+
 // ---- tunnel key ------------------------------------------------------------
 
 // Whether the tunnel key toward n is IPv6: the inner family when both
@@ -1471,6 +1492,8 @@ static __noinline int uplink_held(struct __sk_buff *skb, struct scratch *s)
 		pk->proto = s->f.proto;
 		pk->port = s->f.dport;
 		if (bpf_map_lookup_elem(&svc_ports, pk)) {
+			if (s->f.frag == 1)
+				record_service_frag(s);
 			count(R_SERVICE_PORT, s->f.dst.family);
 			return V(TCX_NEXT);
 		}
@@ -1481,6 +1504,12 @@ static __noinline int uplink_held(struct __sk_buff *skb, struct scratch *s)
 	if (s->owner == FRAG_MISS) {
 		count(R_FRAG_MISSING, s->f.dst.family);
 		return V(TCX_DROP);
+	}
+	if (s->owner == FRAG_SERVICE) {
+		// A later fragment of a datagram to a Service port: after its
+		// first, to the stack.
+		count(R_SERVICE_PORT, s->f.dst.family);
+		return V(TCX_NEXT);
 	}
 	if (s->owner == 0) {
 		count(R_NO_OWNER, s->f.dst.family);
@@ -1938,9 +1967,12 @@ int pl_steer(struct __sk_buff *skb)
 		return V(TCX_NEXT);
 	s->f.dst.family = skb->protocol == ETH_P_IPV6_BE ? AF_INET6_ : AF_INET_; // set_key picks the outer family from it
 	s->ifindex = (skb->mark >> (c->mark_shift & 24)) & 0xff; // the key in scratch, as in uplink()
-	// No slot (or a reply pl_announce already keyed): never overwrite a key.
-	if (s->ifindex == 0 || (s->ifindex & REPLY_FLAG))
+	// No slot (or a reply pl_announce already keyed, or a reflected probe):
+	// never overwrite a key, but mark it the datapath's (tun_out).
+	if (s->ifindex == 0 || (s->ifindex & REPLY_FLAG)) {
+		set_mark(skb, c, TUNNEL_FIELD);
 		return V(TCX_NEXT);
+	}
 	// bpf_get_hash_recalc is the flow hash ip_fragment copies to every
 	// fragment, so a datagram's fragments reach the same holder.
 	s->fval = bpf_get_hash_recalc(skb);
@@ -1966,11 +1998,12 @@ int pl_steer(struct __sk_buff *skb)
 		count(R_NO_NODE, s->f.dst.family);
 		return V(TCX_DROP);
 	}
-	// The outer route lookup uses skb->mark: cleared, it can't match the
-	// slot rule (the underlay throw routes are the backstop).
+	// The outer route lookup uses skb->mark: TUNNEL_FIELD, which no rule
+	// matches, it can't match the slot rule (the underlay throw routes are
+	// the backstop); and tun_out knows it for the datapath's.
 	c = config();
 	if (c)
-		set_mark(skb, c, 0);
+		set_mark(skb, c, TUNNEL_FIELD);
 	count(R_STEERED, s->f.dst.family);
 	return V(TCX_NEXT);
 }

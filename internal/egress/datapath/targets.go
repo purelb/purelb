@@ -165,6 +165,40 @@ type MarkRule struct {
 	Table int
 }
 
+// AddSlotRules gives each of the slots ids that has no slot rule yet a
+// rule to the prohibit table, in both families, deleting nothing. Run
+// before the nft table marks a new slot, it keeps the slot's flows from
+// being routed by main, with the egress SNAT, out of a node that doesn't
+// hold the address, until SyncRules gives the slot its own target.
+func AddSlotRules(h *netlink.Handle, shift uint8, ids []uint8) error {
+	mask := uint32(0xff) << shift
+	var errs []error
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		have, err := Dump(func() ([]netlink.Rule, error) { return h.RuleList(fam) })
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		ruled := map[uint32]bool{}
+		for _, r := range have {
+			if r.Priority == PrefSlot && r.Mask != nil && *r.Mask == mask {
+				ruled[r.Mark] = true
+			}
+		}
+		for _, id := range ids {
+			if ruled[uint32(id)<<shift] {
+				continue
+			}
+			r := netlink.NewRule()
+			r.Family, r.Priority, r.Table, r.Mark, r.Mask = fam, PrefSlot, ProhibitTable, uint32(id)<<shift, &mask
+			if err := h.RuleAdd(r); err != nil && !errors.Is(err, unix.EEXIST) {
+				errs = append(errs, fmt.Errorf("adding rule %s: %w", r, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SyncRules makes the RPDB rules at egress's preferences exactly want, in
 // both families, each matching its mark in the mark field at shift
 // (D18). Rules there that the agent did not compute are deleted (design

@@ -203,6 +203,13 @@ func TestPlanPodNodeCNI(t *testing.T) {
 	assert.Equal(t, map[string]bool{"voice": true}, pn.failClosedNS)
 	assert.Equal(t, map[string]bool{"voice": true}, pn.policyNS)
 
+	// A slice still Pending (a claim the announcers haven't acked): the
+	// claim stands until it is Active, or the allocator, not yet selecting
+	// the pod, would drop the slice as unwanted.
+	pn = planPodNode(pnIn("Pending", []*corev1.Pod{pnPod("voice", "new", appA, "10.1.0.7")}, closed), nil)
+	assert.Equal(t, []string{egress.EndpointsName(closed.ref, netip.MustParseAddr("192.0.2.1"))}, pn.claims,
+		"claimed until Active")
+
 	// Draining: a running pod is held, a terminating one keeps using it.
 	running := pnPod("voice", "running", appA, "10.1.0.8")
 	leaving := pnPod("voice", "leaving", appA, "10.1.0.9")

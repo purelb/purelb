@@ -82,8 +82,9 @@ type Agent struct {
 	// enqueue adds a key to the work queue; nil until Start.
 	enqueue atomic.Pointer[func(string, bool)]
 
-	// crds is whether the egress CRDs exist. Set in Start.
-	crds   bool
+	// crds is whether egress is installed: its CRDs served and its
+	// EgressNodeState readable. Set once discovery has answered.
+	crds   atomic.Bool
 	kube   kubernetes.Interface
 	purelb versioned.Interface
 
@@ -348,11 +349,11 @@ func New(logger log.Logger, node, namespace string) *Agent {
 		guarded: map[netip.Addr]bool{}, services: map[netip.Addr]map[string]bool{},
 		placements: map[netip.Addr]map[string]egresshook.ServicePlacement{},
 		placed:     map[netip.Addr]placement{}, dadFailed: map[netip.Addr]*dadBackoff{}, addrFlags: listAddrFlags,
-		sendProbe: sendUDPProbe, tableSlots: tableSlots, sockPath: cnisock.DefaultPath, snapPath: cnisock.SnapshotPath,
+		tableSlots: tableSlots, sockPath: cnisock.DefaultPath, snapPath: cnisock.SnapshotPath,
 		recordDir: cnisock.RecordDir, desiredPath: cnisock.DesiredPath, statusPath: cnisock.StatusPath, probeCounts: readProbeCounts,
 		injectProbe: datapath.InjectProbe,
 		cniHold:     cniHold, cniUnseen: cniUnseenWait, unchainWait: unchainWait}
-	a.apply, a.tear = a.applyDatapath, a.teardown
+	a.apply, a.tear, a.sendProbe = a.applyDatapath, a.teardown, a.sendUDPProbe
 	a.runner.idle = a.runIdle
 	return a
 }
@@ -395,31 +396,63 @@ func (a *Agent) Start(stop <-chan struct{}, cfg *rest.Config, enqueue func(strin
 // start is Start with the clients built.
 func (a *Agent) start(stop <-chan struct{}, kube kubernetes.Interface, purelb versioned.Interface, enqueue func(string, bool)) error {
 	a.kube, a.purelb = kube, purelb
-	var err error
-	a.crds, err = crdsInstalled(kube)
+	installed, err := crdsInstalled(kube)
 	if err != nil {
+		// Unknown: egress stays off here while discovery is retried, not
+		// until the agent restarts.
 		logging.Info(a.logger, "op", "egressStart", "error", err,
-			"msg", "could not discover the egress CRDs; egress is off until the agent restarts")
+			"msg", "could not discover the egress CRDs; egress waits while discovery is retried")
+		go a.rediscover(stop, kube, purelb, enqueue)
 		return nil
 	}
-	if !a.crds {
+	a.begin(stop, kube, purelb, enqueue, installed)
+	return nil
+}
+
+// rediscover retries a discovery that failed at start, backing off to
+// discoverMax, then starts egress as start would have.
+func (a *Agent) rediscover(stop <-chan struct{}, kube kubernetes.Interface, purelb versioned.Interface, enqueue func(string, bool)) {
+	for delay := discoverFirst; ; delay = min(2*delay, discoverMax) {
+		select {
+		case <-stop:
+			return
+		case <-time.After(delay):
+		}
+		installed, err := crdsInstalled(kube)
+		if err != nil {
+			logging.Debug(a.logger, "op", "egressStart", "error", err, "msg", "discovering the egress CRDs")
+			continue
+		}
+		logging.Info(a.logger, "op", "egressStart", "installed", installed, "msg", "egress CRDs discovered")
+		a.begin(stop, kube, purelb, enqueue, installed)
+		return
+	}
+}
+
+// The discovery retry's backoff.
+var discoverFirst, discoverMax = time.Second, 30 * time.Second
+
+// begin starts egress once discovery has answered: off without the CRDs
+// or the RBAC to read this node's EgressNodeState.
+func (a *Agent) begin(stop <-chan struct{}, kube kubernetes.Interface, purelb versioned.Interface, enqueue func(string, bool), installed bool) {
+	if !installed {
 		logging.Info(a.logger, "op", "egressStart", "msg", "egress CRDs not installed; egress is off")
-		return nil
+		return
 	}
 	// Helm installs the egress CRDs with every release, and a manifest
 	// install without egress leaves an earlier install's; egress's RBAC
 	// comes only with egress. Without it every status write is refused
 	// and retried for good.
 	ctx, cancel := apiContext()
-	_, err = purelb.PurelbV2().EgressNodeStates().Get(ctx, a.node, metav1.GetOptions{})
+	_, err := purelb.PurelbV2().EgressNodeStates().Get(ctx, a.node, metav1.GetOptions{})
 	cancel()
 	if k8serrors.IsForbidden(err) {
-		a.crds = false
 		logging.Info(a.logger, "op", "egressStart", "msg",
 			"the egress CRDs are installed but this agent may not read its EgressNodeState: egress isn't installed "+
 				"(Helm egress.enabled=false, or a manifest without egress); egress is off")
-		return nil
+		return
 	}
+	a.crds.Store(true)
 	b := record.NewBroadcaster()
 	b.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: kube.CoreV1().Events("")})
 	a.events = b.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "purelb-egress"})
@@ -429,12 +462,16 @@ func (a *Agent) start(stop <-chan struct{}, kube kubernetes.Interface, purelb ve
 	go a.runner.run(stop)
 	a.enqueue.Store(&enqueue)
 	enqueue(keyConfig, false)
-	return nil
 }
 
-// crdsInstalled reports whether the API server serves EgressNodeState.
+// crdsInstalled reports whether the API server serves EgressNodeState; a
+// group it doesn't serve at all (404) is "not installed", any other error
+// is unknown.
 func crdsInstalled(kube kubernetes.Interface) (bool, error) {
 	res, err := kube.Discovery().ServerResourcesForGroupVersion(purelbv2.SchemeGroupVersion.String())
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -448,7 +485,7 @@ func crdsInstalled(kube kubernetes.Interface) (bool, error) {
 
 // Sync processes one egress key on the agent's queue goroutine.
 func (a *Agent) Sync(key string) error {
-	if !a.crds {
+	if !a.crds.Load() {
 		return nil
 	}
 	switch key {

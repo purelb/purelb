@@ -145,6 +145,26 @@ spec:
             description: >-
               New {{ $labels.family }} egress flows on {{ $labels.instance }} are marked but none reaches its SNAT: a forward filter (Docker, firewalld), rp_filter, or a NetworkPolicy denying every selected pod.
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforwardblocked
+        - alert: PurelbEgressAgentDown
+          expr: purelb_egress_agents_down > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: Egress is programmed on {{ $value }} node(s) whose agent is down
+            description: >-
+              {{ $value }} node(s) have egress programmed but their agent's Lease has lapsed: the node's datapath runs on as it was left, nothing updates it, and FailClosed pods there can't start.
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressagentdown
+        - alert: PurelbEgressPodStageBypassed
+          expr: purelb_egress_pod_stage_bypassed == 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Selected pods' egress traffic leaves untranslated on {{ $labels.instance }}
+            description: >-
+              New {{ $labels.family }} flows of selected pods on {{ $labels.instance }} leave their devices but none reaches the eBPF pod stage: their traffic leaves from the pods' own addresses, FailClosed policies included.
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspodstagebypassed
         - alert: PurelbEgressTunnelPeerDown
           expr: purelb_egress_tunnel_peers_down > 0
           for: 5m

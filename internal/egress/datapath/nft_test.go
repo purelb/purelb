@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"sort"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -58,6 +59,29 @@ func udpSend(t *testing.T, h *host, dst string, port int, payload string) {
 	t.Helper()
 	require.NoError(t, h.in(func() error {
 		c, err := net.Dial("udp", net.JoinHostPort(dst, strconv.Itoa(port)))
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		_, err = c.Write([]byte(payload))
+		return err
+	}))
+}
+
+// udpSendMarked is udpSend from a socket carrying mark (SO_MARK).
+func udpSendMarked(t *testing.T, h *host, dst string, port int, payload string, mark uint32) {
+	t.Helper()
+	require.NoError(t, h.in(func() error {
+		d := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+			var serr error
+			if err := c.Control(func(fd uintptr) {
+				serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(mark))
+			}); err != nil {
+				return err
+			}
+			return serr
+		}}
+		c, err := d.Dial("udp", net.JoinHostPort(dst, strconv.Itoa(port)))
 		if err != nil {
 			return err
 		}
@@ -211,7 +235,7 @@ func TestNetnsHardening(t *testing.T) {
 		require.NoError(t, err)
 		rules[ch.Name] = len(r)
 	}
-	assert.Equal(t, map[string]int{"announce_in": 6, "out_src": 5, "tun_fwd": 2, "tun_in": 4, "tun_raw": 2, "tun_raw_out": 2}, rules,
+	assert.Equal(t, map[string]int{"announce_in": 6, "out_src": 5, "tun_fwd": 2, "tun_out": 2, "tun_in": 4, "tun_raw": 2, "tun_raw_out": 2}, rules,
 		"the stale chain is gone; each family has its rules")
 
 	for _, f := range []struct {
@@ -229,6 +253,20 @@ func TestNetnsHardening(t *testing.T) {
 			// Only at the node's underlay address: a pod's packet to another
 			// of its addresses passes tun_fwd, and a CNI's masquerade gives
 			// it its node's source.
+			// tun_out: the node's own processes reach a node's tunnel port
+			// only with the datapath's mark (pl_steer's, the agent's probe).
+			assert.ErrorIs(t, b.in(func() error {
+				c, err := net.Dial("udp", net.JoinHostPort(f.aFromC, "6082"))
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				_, err = c.Write([]byte("unmarked " + f.name))
+				return err
+			}), unix.EPERM, "dropped on output: the sender is told")
+			assert.False(t, received(tunA, "unmarked "+f.name), "a host process's Geneve to a node")
+			udpSendMarked(t, b, f.aFromC, 6082, "marked "+f.name, uint32(TunnelField))
+			assert.True(t, received(tunA, "marked "+f.name), "the datapath's")
 			udpSend(t, a, f.bFromC, 6082, "node to another address "+f.name)
 			assert.False(t, received(tunB, "node to another address "+f.name), "from a node, to an address peers don't tunnel to")
 			// tun_fwd: nothing forwarded reaches a node's tunnel port; other
@@ -247,7 +285,7 @@ func TestNetnsHardening(t *testing.T) {
 	// egress address.
 	drops, err := HardeningDrops(nft)
 	require.NoError(t, err)
-	for _, ch := range []string{"announce_in", "tun_fwd", "tun_in"} {
+	for _, ch := range []string{"announce_in", "tun_fwd", "tun_out", "tun_in"} {
 		assert.Positive(t, drops[ch][0], ch+" IPv4")
 		assert.Positive(t, drops[ch][1], ch+" IPv6")
 	}

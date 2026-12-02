@@ -167,6 +167,18 @@ Severity: warning. Selected pods' new flows are marked but none reaches its SNAT
 
 PureLB never edits other firewalls. Allow forwarded traffic from pods, or fix the policy.
 
+### PurelbEgressAgentDown
+
+Severity: critical. A node has egress programmed (its EgressNodeState's `status.programmed`) but its agent's Lease has lapsed for 2 minutes: the agent is down, or the node is. The allocator reports this, since the node's own metrics are gone with its agent. The node's datapath keeps running as it was left, but nothing updates it, and pods a FailClosed policy selects can't start there.
+
+`kubectl -n purelb-system get pods -o wide` shows the agent on that node. Check its restarts and logs (`kubectl -n purelb-system logs <pod> -c lbnodeagent --previous`), and the node's own state.
+
+### PurelbEgressPodStageBypassed
+
+Severity: critical. On a node running the eBPF pod stage, selected pods' new flows leave their devices but none reaches the stage, so their traffic leaves from the pods' own addresses, under `FailClosed` policies too. The node reports `ForwardPath=False PodStageBypassed`.
+
+The CNI sends the pods' traffic out by a path the stage isn't on: a device it doesn't attach to, or a CNI that translated the traffic first (Calico eBPF with `natOutgoing`). `kubectl purelb egress dump --node <node>` shows the stage and its links; `kubectl purelb validate --live` checks the chain order.
+
 ### PurelbEgressTunnelPeerDown
 
 Severity: warning. Tunnel peers aren't answering a node's probes.

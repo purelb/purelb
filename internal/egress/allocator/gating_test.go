@@ -46,13 +46,16 @@ func newGatingFixture(t *testing.T, groups []*purelbv2.ServiceGroup, objs ...run
 	g := &gatingFixture{fixture: f, clock: t0}
 	f.r.now = func() time.Time { return g.clock }
 	// The fake tracker doesn't keep generations: bump on a spec change.
+	// By verb: an update action is also a k8stesting.CreateAction (both
+	// have GetObject), so a type switch takes every update for a create.
 	f.purelb.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		switch a := a.(type) {
-		case k8stesting.CreateAction:
-			if m, ok := a.GetObject().(metav1.Object); ok {
+		switch a.GetVerb() {
+		case "create":
+			if m, ok := a.(k8stesting.CreateAction).GetObject().(metav1.Object); ok {
 				m.SetGeneration(1)
 			}
-		case k8stesting.UpdateAction:
+		case "update":
+			a := a.(k8stesting.UpdateAction)
 			old, err := f.purelb.Tracker().Get(a.GetResource(), a.GetNamespace(), a.GetObject().(metav1.Object).GetName())
 			if err != nil {
 				return false, nil, nil
@@ -213,8 +216,9 @@ func TestLagEviction(t *testing.T) {
 	assert.Empty(t, g.ep(t).Spec.ExcludedNodes, "rejoined")
 }
 
-// A claim takes the lowest reserve, already Active, and the reserve is
-// replenished in the same generation.
+// A claim takes the lowest reserve, Pending until the address's announcers
+// ack the generation naming it (here there are none: the next reconcile),
+// and the reserve is replenished in the same generation.
 func TestClaimTakesReserve(t *testing.T) {
 	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil),
 		node("n1", true), egressObj("voice", "sip", nil))
@@ -226,9 +230,11 @@ func TestClaimTakesReserve(t *testing.T) {
 
 	g.reconcile(t, "egress/voice/sip")
 	ep = g.ep(t)
-	assert.Equal(t, map[string]string{"n1": sliceActive}, states(ep))
+	assert.Equal(t, map[string]string{"n1": slicePending}, states(ep))
 	assert.Equal(t, int32(1), ep.Spec.Slices[0].Index, "the lowest reserve")
 	assert.Equal(t, defaultReserveSlices, reserves(ep), "replenished")
+	g.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, map[string]string{"n1": sliceActive}, states(g.ep(t)))
 }
 
 // A node without selected pods drains; the drain ends at the node's
@@ -396,4 +402,107 @@ func TestPodSetsInBudget(t *testing.T) {
 		Slots: &purelbv2.EgressSlots{Used: slotBudget - 1, Capacity: slotBudget, PodSets: slotBudget - 1}}})
 	g.reconcile(t, "egress/voice/sip")
 	assert.Contains(t, states(g.ep(t)), "n1", "one left")
+}
+
+// The egress-capable label the allocator wrote is remembered per Node
+// object (name and UID): a Node deleted and registered again under the
+// name, without the label, is labelled again.
+func TestReRegisteredNodeGetsTheLabelBack(t *testing.T) {
+	old := node("n1", false)
+	old.UID = "uid-n1-a"
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, old)
+	g.status(t, "n1", capable)
+	g.syncNode(t, "n1")
+	n, err := g.kube.CoreV1().Nodes().Get(context.Background(), "n1", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "true", n.Labels[purelbv2.EgressCapableLabel], "labelled")
+
+	require.NoError(t, g.kube.CoreV1().Nodes().Delete(context.Background(), "n1", metav1.DeleteOptions{}))
+	again := node("n1", false)
+	again.UID = "uid-n1-b"
+	_, err = g.kube.CoreV1().Nodes().Create(context.Background(), again, metav1.CreateOptions{})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	g.syncNode(t, "n1")
+	n, err = g.kube.CoreV1().Nodes().Get(context.Background(), "n1", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "true", n.Labels[purelbv2.EgressCapableLabel], "the re-registered Node, still reporting egress-capable, is labelled again")
+}
+
+// A Redacted group's status names no node (statusDetail: Redacted): its
+// NodesLagging, SlotsExhausted and SliceExhausted messages give counts.
+func TestRedactedStatusNamesNoNode(t *testing.T) {
+	sel := map[string]string{"app": "a"}
+	grp := group("default")
+	grp.Spec.Egress.Tenancy = &purelbv2.EgressTenancy{StatusDetail: "Redacted"}
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{grp}, namespace("voice", nil),
+		node("n1", true), node("n2", true), pod("voice", "a-1", "n1", sel), liveLease("n2", t0),
+		egressObj("voice", "sip", nil))
+	g.reconcile(t, "egress/voice/sip")
+	ep := g.ep(t)
+	g.status(t, "n2", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: 0}}})
+	g.reconcile(t, "egress/voice/sip") // n2 behind from now
+	g.clock = t0.Add(60 * time.Second)
+	g.renew(t, "n2")
+	c := allocatedEndpoints(t, g.fixture, "egress/voice/sip")[condDatapathReady]
+	require.Equal(t, reasonNodesLagging, c.reason)
+	assert.NotContains(t, c.message, "n2", "a Redacted group's status names the lagging node: %q", c.message)
+	assert.Contains(t, c.message, "1 nodes evicted")
+
+	// SlotsExhausted: no slot left on the pod's node.
+	agent := &purelbv2.LBNodeAgent{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "default"},
+		Spec: purelbv2.LBNodeAgentSpec{Egress: &purelbv2.LBNodeAgentEgressSpec{ReservedClusterSlots: slotBudget}}}
+	s := newGatingFixture(t, []*purelbv2.ServiceGroup{grp}, namespace("voice", nil),
+		node("n1", true), pod("voice", "a-1", "n1", sel), agent, egressObj("voice", "sip", nil))
+	c = allocatedEndpoints(t, s.fixture, "egress/voice/sip")[condDatapathReady]
+	require.Equal(t, reasonSlotsExhausted, c.reason)
+	assert.NotContains(t, c.message, "n1", "%q", c.message)
+
+	// SliceExhausted: one slice of 32768 ports, two nodes with pods.
+	big := group("default")
+	big.Spec.Egress.Tenancy = grp.Spec.Egress.Tenancy
+	big.Spec.Egress.SliceSize = 32768
+	x := newGatingFixture(t, []*purelbv2.ServiceGroup{big}, namespace("voice", nil),
+		node("n1", true), node("n2", true), pod("voice", "a-1", "n1", sel), pod("voice", "a-2", "n2", sel),
+		egressObj("voice", "sip", nil))
+	c = allocatedEndpoints(t, x.fixture, "egress/voice/sip")[condPortCapacity]
+	require.Equal(t, reasonSliceExhausted, c.reason)
+	assert.NotContains(t, c.message, "n1", "%q", c.message)
+	assert.NotContains(t, c.message, "n2", "%q", c.message)
+}
+
+// A reserve claim reaches its claimant Active only once the address's
+// announcers have acked the generation naming it as the slice's owner
+// (resolution 5, D17); before that their slice table drops the claimant's
+// replies (an unassigned slice is owner 0).
+func TestClaimWaitsForTheAnnouncersAck(t *testing.T) {
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil),
+		node("n1", true), node("n2", true), liveLease("n2", t0), egressObj("voice", "sip", nil))
+	g.status(t, "n1", capable)
+	g.reconcile(t, "egress/voice/sip")
+	ep := g.ep(t)
+	// n2 announces the address and has acked the table as it is before the
+	// claim: the claim is applied (claims wait for that), but no ack of the
+	// table naming n1 can exist yet.
+	g.status(t, "n2", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}}})
+	g.status(t, "n1", purelbv2.EgressNodeStateStatus{Capability: capable.Capability,
+		Claims: []purelbv2.EgressClaim{{Endpoints: ep.Name}}})
+	before := ep.Generation
+	g.reconcile(t, "egress/voice/sip")
+	ep = g.ep(t)
+	require.Contains(t, states(ep), "n1", "the claim took a reserve")
+	require.Greater(t, ep.Generation, before, "the claim is a new generation")
+	assert.Equal(t, slicePending, states(ep)["n1"])
+	for _, s := range g.syncNode(t, "n1").Spec.Slices {
+		assert.NotEqual(t, sliceActive, s.State, "Active to the claimant while the announcer n2 hasn't acked the table naming it")
+	}
+
+	// n2 acks the table naming n1: Active, to the claimant too.
+	g.status(t, "n2", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}}})
+	g.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, sliceActive, states(g.ep(t))["n1"])
+	assert.Equal(t, sliceActive, g.syncNode(t, "n1").Spec.Slices[0].State)
 }

@@ -186,6 +186,9 @@ type dpState struct {
 	// since gone whose flows aren't deleted yet.
 	podIPs map[netip.Addr]bool
 	gone   map[netip.Addr]bool
+	// podSlots are the slots each pod address's pod-sets have used while
+	// it was planned: the only ones its flows can be in.
+	podSlots map[netip.Addr][]uint8
 	// shift is the mark byte in use (D18), from the pins until the
 	// pod-node state is planned; movedFrom the one it left, whose flows
 	// aren't reset yet; markConflict the other rules' conflict with it
@@ -299,7 +302,11 @@ func (a *Agent) run(s *session, w dpWant) {
 		owed |= oweSearch
 	}
 	owed = a.deferReconcile(owed)
-	kind, causes := decide(a.dp.applied, &w, owed, len(pods) > 0 || gone || a.dp.flowsOwed)
+	// Flows waiting for their timer aren't pod work yet: counted as such,
+	// a refresh owed meanwhile would be put back by every pod pass, which
+	// requeues at once, until the timer fires.
+	flowsDue := a.dp.flowsOwed && !a.dp.flowsTimer
+	kind, causes := decide(a.dp.applied, &w, owed, len(pods) > 0 || gone || flowsDue)
 	if kind == runPod {
 		a.runPodPass(w, pods, gone, owed)
 		return
@@ -538,6 +545,15 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 	}
 	a.markByte.Store(uint32(st.shift))
 	c.MarkField = fieldName(st.shift)
+	// A slot the table is about to mark gets a rule first: prohibit until
+	// syncSteering gives it its target, so its flows are never routed by
+	// main with the egress SNAT, out of a node that doesn't hold the
+	// address, meanwhile (or until a retry, when a step in between fails).
+	if w.podsKnown && !st.ebpf && w.stage != nil {
+		if err := datapath.AddSlotRules(st.nl, st.shift, slices.Sorted(maps.Keys(w.stage.Slots))); err != nil {
+			return c, err
+		}
+	}
 	// The hardening chains before the tunnel opens its port (design 6.12),
 	// the stage's MSS from the mode last resolved; again once the tunnel
 	// resolves another.
@@ -807,7 +823,8 @@ func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, clust
 			return err
 		}
 	}
-	t := datapath.Table{Hardening: datapath.Hardening{TunnelPort: port, Egress: w.hold.egress, ServicePorts: w.hold.services}}
+	t := datapath.Table{Hardening: datapath.Hardening{TunnelPort: port, Egress: w.hold.egress, ServicePorts: w.hold.services,
+		MarkShift: st.shift}}
 	for _, n := range w.nodes {
 		for _, ip := range []netip.Addr{n.v4, n.v6} {
 			if ip.IsValid() {

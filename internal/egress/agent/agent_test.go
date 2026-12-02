@@ -135,7 +135,7 @@ func newFixture(t *testing.T, crds bool, objs ...runtime.Object) *fixture {
 	t.Cleanup(func() {
 		close(stop)
 		<-looped
-		if a.crds { // start ran the datapath goroutine only then
+		if a.crds.Load() { // start ran the datapath goroutine only then
 			<-a.runner.exited
 		}
 		if s := a.on; s != nil {
@@ -347,7 +347,7 @@ func TestStartWithoutEgressRBAC(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 	require.NoError(t, a.start(stop, kube, purelb, func(string, bool) {}))
-	assert.False(t, a.crds, "egress isn't installed")
+	assert.False(t, a.crds.Load(), "egress isn't installed")
 	assert.Nil(t, a.status, "no status writer")
 }
 
@@ -564,4 +564,28 @@ func TestDatapathWant(t *testing.T) {
 			return false
 		}
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// A passing discovery error at start doesn't turn egress off on the node
+// until the agent restarts: discovery is retried, and egress starts once it
+// answers.
+func TestAgentDiscoveryErrorIsRetried(t *testing.T) {
+	defer func(d time.Duration) { discoverFirst = d }(discoverFirst)
+	discoverFirst = 50 * time.Millisecond
+	kube := kubefake.NewSimpleClientset(testNodeObj)
+	kube.Resources = []*metav1.APIResourceList{{GroupVersion: purelbv2.SchemeGroupVersion.String(),
+		APIResources: []metav1.APIResource{{Name: "egressnodestates"}}}}
+	calls := 0
+	kube.PrependReactor("get", "resource", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if calls++; calls == 1 {
+			return true, nil, k8serrors.NewServiceUnavailable("the API server is starting")
+		}
+		return false, nil, nil
+	})
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	stop := make(chan struct{})
+	defer close(stop)
+	require.NoError(t, a.start(stop, kube, purelbfake.NewSimpleClientset(), func(string, bool) {}))
+	assert.False(t, a.crds.Load(), "unknown until discovery answers")
+	assert.Eventually(t, a.crds.Load, 5*time.Second, 10*time.Millisecond, "started once discovery answered")
 }

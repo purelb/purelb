@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,7 +74,7 @@ func TestStatusPublished(t *testing.T) {
 	require.Len(t, e.Status.Addresses, 1)
 	a := e.Status.Addresses[0]
 	assert.Equal(t, "192.168.10.10", a.Address)
-	assert.Equal(t, []purelbv2.EgressSliceStatus{{Node: "n1", Ports: "4096-8191", State: sliceActive}}, a.Slices)
+	assert.Empty(t, a.Slices, "per-node slices aren't in a policy's status (every agent receives it): they're in the EgressEndpoints")
 	assert.Equal(t, &purelbv2.EgressCapacity{SlicesTotal: 15, Active: 1, Free: 14}, a.Capacity)
 	for _, typ := range append(published, condReady) {
 		assert.Equal(t, metav1.ConditionTrue, condition(t, e, typ).Status, typ)
@@ -340,6 +341,8 @@ func TestDestinationsCover(t *testing.T) {
 // A status already submitted isn't written again while the informer
 // catches up; a failed write is retried.
 func TestStatusWrittenOnce(t *testing.T) {
+	defer func(d time.Duration) { writeBackoffFirst = d }(writeBackoffFirst)
+	writeBackoffFirst = time.Millisecond // a refused write is retried after its backoff
 	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil), egressObj("voice", "sip", nil))
 	fail := true
 	patches := 0
@@ -357,6 +360,7 @@ func TestStatusWrittenOnce(t *testing.T) {
 	require.NoError(t, g.r.Sync("egress/voice/sip"))
 	g.settle(t)
 	require.Equal(t, 1, patches, "the first write fails")
+	time.Sleep(5 * time.Millisecond)
 	require.NoError(t, g.r.Sync("egress/voice/sip"))
 	require.NoError(t, g.r.Sync("egress/voice/sip")) // before the informer sees it
 	g.settle(t)
@@ -375,7 +379,7 @@ func TestStatusCollector(t *testing.T) {
 	}
 	for _, n := range []string{"a", "b"} {
 		require.NoError(t, nsIdx.Add(&purelbv2.EgressNodeState{ObjectMeta: metav1.ObjectMeta{Name: n},
-			Status: purelbv2.EgressNodeStateStatus{
+			Status: purelbv2.EgressNodeStateStatus{Programmed: "v0.17.0",
 				Conditions: []metav1.Condition{falseCond("DatapathCompatible", "ChainMissing"),
 					{Type: "DatapathReady", Status: metav1.ConditionTrue, Reason: "DatapathReady"}},
 				AddressFaults: []purelbv2.EgressAddressFault{{Address: "192.0.2.1", Reason: "DADFailed"}},
@@ -387,10 +391,18 @@ func TestStatusCollector(t *testing.T) {
 	cIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, cIdx.Add(&purelbv2.ClusterEgress{ObjectMeta: metav1.ObjectMeta{Name: "c"},
 		Status: purelbv2.EgressStatus{Conditions: []metav1.Condition{falseCond("AddressUnique", "SplitBrain")}}}))
+	// Egress is programmed on a and b; a's agent renews its Lease, b's
+	// doesn't: one agent down.
+	lIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, lIdx.Add(liveLease("a", time.Now())))
 	currentStatus.Store(&statusListers{egresses: listers.NewEgressLister(eIdx),
-		clusterEgresses: listers.NewClusterEgressLister(cIdx), nodeStates: listers.NewEgressNodeStateLister(nsIdx)})
+		clusterEgresses: listers.NewClusterEgressLister(cIdx), nodeStates: listers.NewEgressNodeStateLister(nsIdx),
+		leases: lIdx, namespace: testNS})
 
 	require.NoError(t, ptu.CollectAndCompare(statusCollector{}, strings.NewReader(`
+# HELP purelb_egress_agents_down Nodes egress is programmed on (EgressNodeState status.programmed) whose agent's Lease has lapsed.
+# TYPE purelb_egress_agents_down gauge
+purelb_egress_agents_down 1
 # HELP purelb_egress_node_address_faults Faults nodes report on egress addresses (EgressNodeState status.addressFaults), by reason.
 # TYPE purelb_egress_node_address_faults gauge
 purelb_egress_node_address_faults{reason="DADFailed"} 2
@@ -461,4 +473,64 @@ func TestAddressGivenOutTwice(t *testing.T) {
 	g.settle(t)
 	g.reconcile(t, "egress/voice/sip")
 	assert.Equal(t, metav1.ConditionTrue, condition(t, g.egress(t, "voice", "sip"), condAddressUnique).Status)
+}
+
+// Every agent watches every policy, so a status that changes only its
+// counts (a pod came) is written at most once per statusDebounce, the
+// rest when it ends; a new generation is written at once.
+func TestStatusDebounced(t *testing.T) {
+	defer func(d time.Duration) { statusDebounce = d }(statusDebounce)
+	statusDebounce = 300 * time.Millisecond
+	sel := map[string]string{"app": "a"}
+	f := newFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil), node("n1", true),
+		pod("voice", "a-1", "n1", sel), egressObj("voice", "sip", nil))
+	var patches atomic.Int64
+	f.purelb.PrependReactor("patch", "egresses", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() == "status" {
+			patches.Add(1)
+		}
+		return false, nil, nil
+	})
+	get := func() *purelbv2.Egress {
+		e, err := f.purelb.PurelbV2().Egresses("voice").Get(context.Background(), "sip", metav1.GetOptions{})
+		require.NoError(t, err)
+		return e
+	}
+	// Settled: the slice active, the conditions final.
+	for range 4 {
+		f.reconcile(t, "egress/voice/sip")
+		time.Sleep(statusDebounce)
+	}
+	f.q.reset()
+	settled := patches.Load()
+	f.reconcile(t, "egress/voice/sip")
+	require.Equal(t, settled, patches.Load(), "settled")
+
+	_, err := f.kube.CoreV1().Pods("voice").Create(context.Background(), pod("voice", "a-2", "n1", sel), metav1.CreateOptions{})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	f.reconcile(t, "egress/voice/sip")
+	if patches.Load() == settled+1 {
+		// The first count change since the settled write may be on time.
+		_, err := f.kube.CoreV1().Pods("voice").Create(context.Background(), pod("voice", "a-3", "n1", sel), metav1.CreateOptions{})
+		require.NoError(t, err)
+		time.Sleep(100 * time.Millisecond)
+		settled++
+		f.q.reset()
+		f.reconcile(t, "egress/voice/sip")
+	}
+	assert.Equal(t, settled, patches.Load(), "a count changed within the debounce: not yet")
+	require.Eventually(t, func() bool { return f.q.has("egress/voice/sip") }, 2*time.Second, 10*time.Millisecond,
+		"reconciled again when the debounce ends")
+	f.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, settled+1, patches.Load(), "then written")
+
+	e := get()
+	e.Generation++
+	e.Spec.Priority = 7
+	_, err = f.purelb.PurelbV2().Egresses("voice").Update(context.Background(), e, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	f.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, settled+2, patches.Load(), "a new generation: at once")
 }

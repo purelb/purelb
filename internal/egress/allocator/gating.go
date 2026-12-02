@@ -200,7 +200,12 @@ func (r *Reconciler) gate(conds conditions, cur *purelbv2.EgressEndpoints, owner
 	}
 	sort.Strings(out)
 	if len(out) > 0 {
-		conds.fail(condDatapathReady, reasonNodesLagging, "%s: nodes evicted from gating for ack lag: %v", cur.Spec.Address, out)
+		// A Redacted group's status names no node (statusDetail).
+		if sg, _, _ := r.alloc.ServiceGroup(cur.Spec.ServiceGroup); redacted(sg) {
+			conds.fail(condDatapathReady, reasonNodesLagging, "%s: %d nodes evicted from gating for ack lag", cur.Spec.Address, len(out))
+		} else {
+			conds.fail(condDatapathReady, reasonNodesLagging, "%s: nodes evicted from gating for ack lag: %v", cur.Spec.Address, out)
+		}
 		return acked, out
 	}
 	return acked, nil

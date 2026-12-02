@@ -172,7 +172,13 @@ func (a *Agent) handleCNI(req cnisock.Request) cnisock.Response {
 		// and with them its flows (podDeleted).
 		sb.deleted = true
 		a.sandboxes.Store(req.ContainerID, sb)
+		// A probe asked of this sandbox and never reported can't be now:
+		// the next selected pod probes instead.
+		if t := a.prober.Load(); t != nil && t.container == req.ContainerID && !t.reported.Load() {
+			a.prober.CompareAndSwap(t, nil)
+		}
 		a.add(keyPods, false)
+		a.add(keyCNI, false)
 		return a.cniAnswer(req, &cniVerdict{result: cnisock.ResultReady})
 	case cnisock.OpProbe:
 		return a.probeReport(req, ips)
