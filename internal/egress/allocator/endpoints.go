@@ -330,7 +330,7 @@ func reserveSlices(run *run) int {
 // allocator last left it: the informer can lag its own writes, and an
 // address it hasn't shown yet would otherwise look free and be given again.
 func (r *Reconciler) Replay(record func(pool, key string, ips []net.IP, reference bool) error) {
-	if !r.enabled {
+	if !r.enabled.Load() {
 		return
 	}
 	replay := func(ep *purelbv2.EgressEndpoints) {
@@ -373,7 +373,7 @@ func (r *Reconciler) Replay(record func(pool, key string, ips []net.IP, referenc
 // free it under the policy. In-tree pools need nothing: the policy's
 // reference hold already keeps the address.
 func (r *Reconciler) ReleaseService(pool, key string, ip net.IP) bool {
-	if !r.enabled || !r.alloc.PoolIsExternal(pool) {
+	if !r.enabled.Load() || !r.alloc.PoolIsExternal(pool) {
 		return true
 	}
 	ns, name, _ := strings.Cut(key, "/")

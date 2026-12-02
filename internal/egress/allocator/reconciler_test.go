@@ -165,7 +165,7 @@ func started(t *testing.T, crds bool, objs ...runtime.Object) (*Reconciler, *kub
 // isn't held, and it neither lists nor syncs anything.
 func TestStartWithoutCRDs(t *testing.T) {
 	r, _, _, q := started(t, false)
-	assert.False(t, r.enabled)
+	assert.False(t, r.enabled.Load())
 	assert.Nil(t, r.Keys())
 	assert.NoError(t, r.Sync("egress/ns/e"))
 	assert.Empty(t, q.keys)
@@ -214,12 +214,12 @@ func TestStartWithoutEgressRBAC(t *testing.T) {
 			t.Cleanup(func() { close(stop) })
 			require.NoError(t, r.start(stop, kube, purelb, (&queue{}).add))
 			if c.passing {
-				assert.True(t, r.enabled, "a passing fault doesn't turn egress off")
+				assert.True(t, r.enabled.Load(), "a passing fault doesn't turn egress off")
 				require.Eventually(t, r.Synced, 5*time.Second, 10*time.Millisecond, "the informers retry it")
 				return
 			}
 			assert.True(t, r.Synced(), "synced at once: allocation isn't held")
-			assert.False(t, r.enabled)
+			assert.False(t, r.enabled.Load())
 			assert.Nil(t, r.Keys())
 			assert.NoError(t, r.Sync("egress/ns/e"))
 		})
@@ -232,7 +232,7 @@ func TestStartQueuesPolicies(t *testing.T) {
 	eg := &purelbv2.Egress{ObjectMeta: metav1.ObjectMeta{Namespace: "voice", Name: "sip"}}
 	ceg := &purelbv2.ClusterEgress{ObjectMeta: metav1.ObjectMeta{Name: "pci"}}
 	r, kube, _, q := started(t, true, eg, ceg)
-	assert.True(t, r.enabled)
+	assert.True(t, r.enabled.Load())
 	require.Eventually(t, func() bool { return q.has("egress/voice/sip") && q.has("clusteregress/pci") }, 5*time.Second, 10*time.Millisecond)
 	assert.ElementsMatch(t, []string{"egress/voice/sip", "clusteregress/pci"}, r.Keys())
 
@@ -288,4 +288,53 @@ func TestParsePolicyKey(t *testing.T) {
 	}
 	_, err := parsePolicyKey("bogus")
 	assert.Error(t, err)
+}
+
+// A passing discovery error at start doesn't turn egress off: allocation
+// waits while discovery is retried, then the egress addresses are replayed,
+// so a Service is never given one an EgressEndpoints holds (a duplicate).
+func TestDiscoveryErrorIsRetried(t *testing.T) {
+	defer func(d time.Duration) { discoverFirst = d }(discoverFirst)
+	discoverFirst = 50 * time.Millisecond
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("discovery fails first %t", failFirst), func(t *testing.T) {
+			held := &purelbv2.EgressEndpoints{
+				ObjectMeta: metav1.ObjectMeta{Name: "e-voice.sip", Namespace: testNS, Labels: map[string]string{
+					egress.LabelKind: "Egress", egress.LabelNamespace: "voice", egress.LabelName: "sip"}},
+				Spec: purelbv2.EgressEndpointsSpec{State: stateActive, Address: "192.168.10.10", ServiceGroup: "default"}}
+			kube := kubefake.NewSimpleClientset()
+			kube.Resources = []*metav1.APIResourceList{{GroupVersion: purelbv2.SchemeGroupVersion.String(),
+				APIResources: []metav1.APIResource{{Name: "egresses"}}}}
+			calls := 0
+			kube.PrependReactor("get", "resource", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if calls++; failFirst && calls == 1 {
+					return true, nil, k8serrors.NewServiceUnavailable("the API server is starting")
+				}
+				return false, nil, nil
+			})
+			purelb := purelbfake.NewSimpleClientset(held)
+			alloc := coreallocator.New(log.NewNopLogger())
+			alloc.SetClient(nopEvents{})
+			alloc.SetListServices(func() []corev1.Service { return nil })
+			r := New(log.NewNopLogger(), alloc, testNS)
+			r.recorder = &recorder{}
+			alloc.SetEgress(r)
+			require.NoError(t, alloc.SetPools([]*purelbv2.ServiceGroup{group("default")}))
+			stop := make(chan struct{})
+			t.Cleanup(func() { close(stop) })
+			require.NoError(t, r.start(stop, kube, purelb, (&queue{}).add))
+			if failFirst {
+				assert.False(t, r.Synced(), "allocation waits while discovery is retried")
+			}
+			require.Eventually(t, r.Synced, 5*time.Second, 10*time.Millisecond)
+			assert.True(t, r.enabled.Load())
+
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "web", Name: "lb", UID: "uid-lb", Annotations: map[string]string{}},
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol}}}
+			require.NoError(t, alloc.Allocate(alloc.Snapshot(), svc))
+			require.NotEmpty(t, svc.Status.LoadBalancer.Ingress)
+			assert.NotEqual(t, "192.168.10.10", svc.Status.LoadBalancer.Ingress[0].IP,
+				"the Service was given the address an EgressEndpoints holds")
+		})
+	}
 }
