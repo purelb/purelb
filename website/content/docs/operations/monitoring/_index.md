@@ -167,6 +167,12 @@ Severity: warning. Selected pods' new flows are marked but none reaches its SNAT
 
 PureLB never edits other firewalls. Allow forwarded traffic from pods, or fix the policy.
 
+### PurelbEgressPodStageBypassed
+
+Severity: critical. On a node running the eBPF pod stage, selected pods' new flows leave their devices but none reaches the stage, so their traffic leaves from the pods' own addresses, under `FailClosed` policies too. The node reports `ForwardPath=False PodStageBypassed`.
+
+The CNI sends the pods' traffic out by a path the stage isn't on: a device it doesn't attach to, or a CNI that translated the traffic first (Calico eBPF with `natOutgoing`). `kubectl purelb egress dump --node <node>` shows the stage and its links; `kubectl purelb validate --live` checks the chain order.
+
 ### PurelbEgressTunnelPeerDown
 
 Severity: warning. Tunnel peers aren't answering a node's probes.

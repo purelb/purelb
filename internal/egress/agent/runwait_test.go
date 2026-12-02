@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 
 	"purelb.io/internal/egress/cnisock"
@@ -70,4 +71,19 @@ func TestOverdueProbeTicketReleasesFailClosedPods(t *testing.T) {
 	assert.True(t, a.stageGated(st, "c-new"), "a ticket not yet overdue holds other sandboxes")
 	assert.Equal(t, cnisock.ResultReady, a.handleCNI(cnisock.Request{Op: cnisock.OpDel, ContainerID: "c-lost", Namespace: "voice", Name: "p"}).Result)
 	assert.Nil(t, a.prober.Load(), "dropped with its sandbox")
+}
+
+// The eBPF stage's bypass (selected pods' traffic leaving untranslated,
+// PodStageBypassed) has its own gauge, and its own alert: the netfilter
+// stage's ForwardBlocked gauge, whose alert blames forward filters, stays
+// 0; and the other way round.
+func TestBypassHasItsOwnGauge(t *testing.T) {
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	defer a.setForwardBlocked(&dpState{}, nil)
+	a.setForwardBlocked(&dpState{ebpf: true}, []string{"IPv4"})
+	assert.Zero(t, testutil.ToFloat64(forwardBlocked.WithLabelValues("ipv4")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(podStageBypassed.WithLabelValues("ipv4")))
+	a.setForwardBlocked(&dpState{}, []string{"IPv6"})
+	assert.Equal(t, 1.0, testutil.ToFloat64(forwardBlocked.WithLabelValues("ipv6")))
+	assert.Zero(t, testutil.ToFloat64(podStageBypassed.WithLabelValues("ipv4")))
 }

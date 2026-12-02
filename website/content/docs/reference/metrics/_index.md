@@ -109,7 +109,8 @@ Metric | Type | Labels | Description
 `purelb_egress_nat_flows` | Gauge | | eBPF stage: NAT flows
 `purelb_egress_nat_gc_skipped_total` | Counter | | eBPF stage: idle flows the NAT cleanup kept because a packet used them after its scan (the same source port opened again)
 `purelb_egress_chain_reattached_total` | Counter | | eBPF stage: attached again at a chain's head after another program went ahead of it
-`purelb_egress_forward_blocked` | Gauge | `family` | 1 while new flows are marked but none reaches its SNAT
+`purelb_egress_forward_blocked` | Gauge | `family` | 1 while new flows are marked but none reaches its SNAT (the netfilter pod stage)
+`purelb_egress_pod_stage_bypassed` | Gauge | `family` | 1 while selected pods' new flows leave their devices but none reaches the eBPF pod stage (their traffic leaves untranslated)
 `purelb_egress_mark_conflict` | Gauge | | 1 while another rule uses the mark byte and egress can't move
 `purelb_egress_mark_moves_total` | Counter | | Moves of the mark byte
 `purelb_egress_repointed_slots_total` | Counter | | Slots repointed to the tunnel at a graceful shutdown
