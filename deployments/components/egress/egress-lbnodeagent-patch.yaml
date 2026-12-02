@@ -1,8 +1,11 @@
 # The agent pins egress's BPF links (and the address guard's, while egress is
 # enabled) so they stay attached across agent restarts and upgrades (D12).
-# The node's /sys/fs/bpf/purelb is mounted over the container's /sys/fs/bpf:
-# the container's /sys is sysfs, where the runtime can't create a
-# /sys/fs/bpf/purelb mount point. /run/purelb holds the socket the CNI
+# The node's /sys/fs/bpf is mounted over the container's: the agent pins in
+# its purelb directory, which it creates only where bpffs is mounted (on a
+# node without bpffs, /sys/fs/bpf is an empty sysfs directory where nothing
+# can be created, so the agent runs unpinned instead of failing to start).
+# HostToContainer shows the agent a bpffs mounted after it started (Cilium
+# mounts one at its own start). /run/purelb holds the socket the CNI
 # plugin calls the agent on (design 8.1), /var/lib/purelb the snapshot it
 # decides by while the agent is down (D35), which survives reboots. With
 # egress the agent is system-node-critical, as purelb-cni is.
@@ -18,8 +21,8 @@ spec:
       volumes:
       - name: bpf-pins
         hostPath:
-          path: /sys/fs/bpf/purelb
-          type: DirectoryOrCreate
+          path: /sys/fs/bpf
+          type: Directory
       - name: run-purelb
         hostPath:
           path: /run/purelb
@@ -37,6 +40,7 @@ spec:
         volumeMounts:
         - name: bpf-pins
           mountPath: /sys/fs/bpf
+          mountPropagation: HostToContainer
         - name: run-purelb
           mountPath: /run/purelb
         - name: var-lib-purelb

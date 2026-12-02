@@ -62,7 +62,7 @@ Kubernetes never removes host directories that pods mounted, and the node agent 
 | The dummy interface (`kube-lb0`, or the LBNodeAgent's `dummyInterface`), with no addresses | node agent | all |
 | `/run/purelb/cni-status.json` and `/run/purelb` | egress's `purelb-cni` | everything |
 | `/var/lib/purelb`, empty | egress | everything |
-| `/sys/fs/bpf/purelb`, empty | egress | everything |
+| `/sys/fs/bpf/purelb`, empty, on nodes that ran egress with bpffs mounted | egress | everything |
 
 None of them affects the node. `/run` and the BPF filesystem are cleared at reboot. To remove them now, run on each node:
 

@@ -774,10 +774,12 @@ func containerImage(spec v1.PodSpec, name string) string {
 	return ""
 }
 
-// cleanupPod is the privileged pod that runs egress-cleanup on node.
+// cleanupPod is the privileged pod that runs egress-cleanup on node. It
+// mounts the node's /sys/fs/bpf as the agent does, so the pins are at
+// bpfpin.Dir in both.
 func cleanupPod(node, image, confDir, binDir string) *v1.Pod {
 	mounts := []struct{ name, host, at string }{
-		{"bpf", "/sys/fs/bpf/purelb", "/sys/fs/bpf"}, {"cni-conf", confDir, "/host/cni/net.d"},
+		{"bpf", "/sys/fs/bpf", "/sys/fs/bpf"}, {"cni-conf", confDir, "/host/cni/net.d"},
 		{"cni-bin", binDir, "/host/cni/bin"}, {"var-lib-purelb", "/var/lib/purelb", "/var/lib/purelb"},
 		{"run-purelb", "/run/purelb", "/run/purelb"},
 	}

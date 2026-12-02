@@ -257,8 +257,10 @@ expect "allocator root filesystem read-only" "^allocator True$" "$rofs"
 expect "purelb-cni root filesystem read-only" "^install True$" "$rofs"
 refuse "no container with a writable root filesystem" " (False|None)$" "$rofs"
 
-# The pin directory (D12): the node's /sys/fs/bpf/purelb over the agent's
-# /sys/fs/bpf, only with egress, and with or without gobgp.
+# The pin directory (D12): the node's /sys/fs/bpf over the agent's, which
+# exists whether or not bpffs is mounted (a hostPath of /sys/fs/bpf/purelb
+# kept the agent from starting on a node without bpffs), seeing a bpffs
+# mounted later; only with egress, and with or without gobgp.
 pins() { python3 -c '
 import sys, yaml
 for d in yaml.safe_load_all(sys.stdin):
@@ -267,13 +269,18 @@ for d in yaml.safe_load_all(sys.stdin):
         for v in s.get("volumes") or []:
             if "hostPath" in v:
                 print("volume", v["name"], v["hostPath"]["path"])
+                print("volume-type", v["name"], v["hostPath"].get("type", ""))
         for c in s["containers"]:
             for m in c.get("volumeMounts") or []:
-                print("mount", c["name"], m["name"], m["mountPath"])'; }
+                print("mount", c["name"], m["name"], m["mountPath"])
+                if m.get("mountPropagation"):
+                    print("propagation", c["name"], m["name"], m["mountPropagation"])'; }
 for gobgp in true false; do
 	out=$(render daemonset.yaml --set gobgp.enabled=$gobgp | pins)
-	expect "egress (gobgp=$gobgp): pin directory hostPath" "^volume bpf-pins /sys/fs/bpf/purelb$" "$out"
+	expect "egress (gobgp=$gobgp): pin directory hostPath" "^volume bpf-pins /sys/fs/bpf$" "$out"
+	expect "egress (gobgp=$gobgp): pin hostPath must exist, never created" "^volume-type bpf-pins Directory$" "$out"
 	expect "egress (gobgp=$gobgp): mounted over /sys/fs/bpf" "^mount lbnodeagent bpf-pins /sys/fs/bpf$" "$out"
+	expect "egress (gobgp=$gobgp): a later bpffs mount is seen" "^propagation lbnodeagent bpf-pins HostToContainer$" "$out"
 	expect "egress (gobgp=$gobgp): CNI socket hostPath" "^volume run-purelb /run/purelb$" "$out"
 	expect "egress (gobgp=$gobgp): CNI socket mounted" "^mount lbnodeagent run-purelb /run/purelb$" "$out"
 	expect "egress (gobgp=$gobgp): CNI snapshot hostPath" "^volume var-lib-purelb /var/lib/purelb$" "$out"

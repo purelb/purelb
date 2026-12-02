@@ -193,7 +193,11 @@ func TestCleanupPod(t *testing.T) {
 		hosts = append(hosts, v.HostPath.Path)
 	}
 	assert.Contains(t, hosts, "/var/lib/rancher/k3s/agent/etc/cni/net.d", "the CNI's actual paths")
-	assert.Contains(t, hosts, "/sys/fs/bpf/purelb")
+	// The node's bpffs, where the pin directory is (bpfpin.Dir): a
+	// hostPath of the directory itself can't be made on a node without
+	// bpffs, so the pod could never start there.
+	assert.Contains(t, hosts, "/sys/fs/bpf")
+	assert.NotContains(t, hosts, "/sys/fs/bpf/purelb")
 }
 
 func TestNodeChecks(t *testing.T) {

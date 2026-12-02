@@ -318,7 +318,7 @@ func nodeChecks(node string, n diagreport.NodeChecks) []checkResult {
 	if n.BPFFS {
 		add("PASS", "bpffs is mounted")
 	} else {
-		add("WARN", "bpffs isn't mounted at /sys/fs/bpf/purelb: egress can't pin, so a restarted agent loses its state")
+		add("WARN", "bpffs isn't mounted at /sys/fs/bpf: egress can't pin, so a restarted agent loses its state")
 	}
 	if n.Forwarding4 != "1" {
 		add("FAIL", "net.ipv4.conf.all.forwarding is %s: egress needs 1", n.Forwarding4)

@@ -189,8 +189,10 @@ var kernelOptions = []string{"NF_TABLES", "NF_TABLES_INET", "NFT_NAT", "NFT_FIB_
 	"DEBUG_INFO_BTF"}
 
 func readChecks(pinDir string) diagreport.NodeChecks {
+	// bpffs on the node's /sys/fs/bpf: the pin directory in it exists
+	// only once the agent has pinned.
 	n := diagreport.NodeChecks{Forwarding4: sysctl("ipv4", "all", "forwarding"), Forwarding6: sysctl("ipv6", "all", "forwarding"),
-		BPFFS: bpfpin.Usable(pinDir)}
+		BPFFS: bpfpin.Usable(pinDir) || bpfpin.Usable(filepath.Dir(pinDir))}
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		n.Kernel = strings.TrimSpace(string(b))
 	}

@@ -187,8 +187,32 @@ func TestSweep(t *testing.T) {
 	assert.Empty(t, gone)
 }
 
-// Usable is true only for a bpffs.
+// Usable is true only for a bpffs, and creates nothing; Prepare creates a
+// missing directory only in a bpffs.
 func TestUsable(t *testing.T) {
 	assert.False(t, Usable(t.TempDir()), "a tmpfs or disk directory")
 	assert.False(t, Usable("/nonexistent"))
+	missing := filepath.Join(t.TempDir(), "purelb")
+	assert.False(t, Prepare(missing), "a missing directory outside bpffs")
+	assert.NoDirExists(t, missing, "created outside bpffs")
+}
+
+// The agent's directory is created in a bpffs by Prepare, as the install
+// leaves it to the agent (#29), and never by Usable.
+func TestPrepareCreatesInBPFFS(t *testing.T) {
+	if !Usable("/sys/fs/bpf") {
+		skipOrFail(t, "no bpffs at /sys/fs/bpf")
+	}
+	parent, err := os.MkdirTemp("/sys/fs/bpf", "bpfpin-test-")
+	if err != nil {
+		skipOrFail(t, "creating a directory in bpffs: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	dir := filepath.Join(parent, "purelb")
+	assert.False(t, Usable(dir), "a missing directory")
+	assert.NoDirExists(t, dir, "created by Usable")
+	require.True(t, Prepare(dir), "a missing directory in bpffs")
+	require.DirExists(t, dir)
+	assert.True(t, Usable(dir), "the directory, once made")
+	assert.True(t, Prepare(dir), "the directory, already made")
 }

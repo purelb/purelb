@@ -445,7 +445,7 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 		st.nl = h
 	}
 	if st.objs == nil {
-		if bpfpin.Usable(st.pinRoot) {
+		if bpfpin.Prepare(st.pinRoot) {
 			st.pinDir = st.pinRoot
 		}
 		objs, err := datapath.Load(st.pinDir)
