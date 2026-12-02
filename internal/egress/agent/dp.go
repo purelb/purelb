@@ -299,7 +299,11 @@ func (a *Agent) run(s *session, w dpWant) {
 		owed |= oweSearch
 	}
 	owed = a.deferReconcile(owed)
-	kind, causes := decide(a.dp.applied, &w, owed, len(pods) > 0 || gone || a.dp.flowsOwed)
+	// Flows waiting for their timer aren't pod work yet: counted as such,
+	// a refresh owed meanwhile would be put back by every pod pass, which
+	// requeues at once, until the timer fires.
+	flowsDue := a.dp.flowsOwed && !a.dp.flowsTimer
+	kind, causes := decide(a.dp.applied, &w, owed, len(pods) > 0 || gone || flowsDue)
 	if kind == runPod {
 		a.runPodPass(w, pods, gone, owed)
 		return
