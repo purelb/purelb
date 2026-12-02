@@ -179,6 +179,7 @@ func TestNetnsHardening(t *testing.T) {
 		{"IPv6", "fd02::2", "fd01::1", "fd09::9"},
 	} {
 		require.True(t, delivered(t, c, f.bFromC, 6082, tunB, "baseline outsider "+f.name), f.name)
+		require.True(t, delivered(t, a, f.bFromC, 6082, tunB, "baseline node to another address "+f.name), f.name)
 		require.True(t, delivered(t, c, f.aFromC, 6082, tunA, "baseline forwarded "+f.name), f.name)
 		require.NoError(t, dialable(c, f.eg, 8081), f.name)
 	}
@@ -192,6 +193,7 @@ func TestNetnsHardening(t *testing.T) {
 
 	h := Hardening{TunnelPort: 6082,
 		Nodes:  []netip.Addr{netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("fd01::1"), netip.MustParseAddr("10.0.1.2"), netip.MustParseAddr("fd01::2")},
+		Self:   []netip.Addr{netip.MustParseAddr("10.0.1.2"), netip.MustParseAddr("fd01::2")},
 		Egress: []netip.Addr{netip.MustParseAddr("10.9.9.9"), netip.MustParseAddr("fd09::9")},
 		ServicePorts: []ServicePort{{Addr: netip.MustParseAddr("10.9.9.9"), Proto: unix.IPPROTO_TCP, Port: 8080},
 			{Addr: netip.MustParseAddr("fd09::9"), Proto: unix.IPPROTO_TCP, Port: 8080}}}
@@ -209,7 +211,7 @@ func TestNetnsHardening(t *testing.T) {
 		require.NoError(t, err)
 		rules[ch.Name] = len(r)
 	}
-	assert.Equal(t, map[string]int{"announce_in": 6, "out_src": 5, "tun_fwd": 2, "tun_in": 2, "tun_raw": 2, "tun_raw_out": 2}, rules,
+	assert.Equal(t, map[string]int{"announce_in": 6, "out_src": 5, "tun_fwd": 2, "tun_in": 4, "tun_raw": 2, "tun_raw_out": 2}, rules,
 		"the stale chain is gone; each family has its rules")
 
 	for _, f := range []struct {
@@ -224,6 +226,11 @@ func TestNetnsHardening(t *testing.T) {
 			assert.True(t, delivered(t, a, f.bFromA, 6082, tunB, "node "+f.name), "from a node")
 			udpSend(t, c, f.bFromC, 6082, "outsider "+f.name)
 			assert.False(t, received(tunB, "outsider "+f.name), "from a non-node")
+			// Only at the node's underlay address: a pod's packet to another
+			// of its addresses passes tun_fwd, and a CNI's masquerade gives
+			// it its node's source.
+			udpSend(t, a, f.bFromC, 6082, "node to another address "+f.name)
+			assert.False(t, received(tunB, "node to another address "+f.name), "from a node, to an address peers don't tunnel to")
 			// tun_fwd: nothing forwarded reaches a node's tunnel port; other
 			// ports forward.
 			udpSend(t, c, f.aFromC, 6082, "forwarded "+f.name)
@@ -259,6 +266,11 @@ func TestNetnsHardening(t *testing.T) {
 	ok, err := TableIntact(nft, Table{Hardening: other})
 	require.NoError(t, err)
 	assert.False(t, ok, "another node set")
+	other = h
+	other.Self = h.Self[:1]
+	ok, err = TableIntact(nft, Table{Hardening: other})
+	require.NoError(t, err)
+	assert.False(t, ok, "another underlay address of its own")
 	in, err := nft.ListChain(tbl, "tun_in")
 	require.NoError(t, err)
 	r, err := nft.GetRules(tbl, in)

@@ -58,8 +58,10 @@ func TestCNIDecide(t *testing.T) {
 	}
 	ready := &cniVerdict{result: cnisock.ResultReady, final: true}
 
+	assert.Equal(t, ready, verdict(nil, nil), "not planned yet, but no policy covers its namespace")
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips}
 	assert.Equal(t, ready, verdict(nil, nil), "planned, not selected: nothing to wait for")
-	pn.pods["voice/a"] = podState{ips: w.ips, podSet: 3, selected: true}
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, podSet: 3, selected: true}
 	assert.Nil(t, verdict(nil, nil), "the first probe is still running")
 	assert.Nil(t, verdict(capable, nil), "its device isn't tagged yet")
 	assert.Nil(t, verdict(capable, tagged(4, false)), "tagged with another pod-set")
@@ -79,21 +81,21 @@ func TestCNIDecide(t *testing.T) {
 	assert.Equal(t, ready, verdict(capable, tagged(3, false)), "on the device named")
 	w.hint, w.seq = 0, 0
 
-	pn.pods["voice/a"] = podState{ips: w.ips, podSet: 3, selected: true, pending: true}
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, podSet: 3, selected: true, pending: true}
 	assert.Equal(t, &cniVerdict{result: cnisock.ResultPass}, verdict(capable, tagged(3, false)),
 		"FailOpen, slot not ready: passes at the hold's end unless it gets ready")
-	pn.pods["voice/a"] = podState{ips: w.ips, podSet: 3, selected: true, pending: true, hold: true}
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, podSet: 3, selected: true, pending: true, hold: true}
 	assert.Nil(t, verdict(capable, tagged(3, false)), "the hold isn't on the device yet")
 	assert.Equal(t, &cniVerdict{result: cnisock.ResultHeld}, verdict(capable, tagged(3, true)))
-	pn.pods["voice/a"] = podState{ips: w.ips, selected: true, hold: true}
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, selected: true, hold: true}
 	assert.Equal(t, &cniVerdict{result: cnisock.ResultHeld, final: true}, verdict(capable, tagged(0, true)),
 		"no pod-set (budget exhausted): held for good")
 	assert.Equal(t, &cniVerdict{err: "this node can't run egress, and a FailClosed policy selects the pod (D29)", final: true},
 		verdict(&purelbv2.EgressCapability{}, nil))
-	pn.pods["voice/a"] = podState{ips: w.ips, podSet: 3, selected: true, failClosed: true}
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, podSet: 3, selected: true, failClosed: true}
 	assert.Equal(t, &cniVerdict{err: "this node can't run egress, and a FailClosed policy selects the pod (D29)", final: true},
 		verdict(&purelbv2.EgressCapability{}, nil), "FailClosed with its slot Active: refused too, never passed untagged")
-	pn.pods["voice/a"] = podState{ips: w.ips, podSet: 3, selected: true, pending: true}
+	pn.pods["voice/a"] = podState{uid: "u-a", ips: w.ips, podSet: 3, selected: true, pending: true}
 	assert.Equal(t, &cniVerdict{result: cnisock.ResultPass, final: true}, verdict(&purelbv2.EgressCapability{}, nil))
 
 	// Not seen yet (or another pod of the name): passes at once where no
@@ -113,6 +115,25 @@ func TestCNIDecide(t *testing.T) {
 	pn.failClosedNS["voice"] = true
 	assert.Nil(t, cniDecide(s, pn, capable, nil, other))
 
+	// Seen, but not planned yet (the plan ran before the pod reached the
+	// cache), or planned as another pod of the name: waits as a pod not
+	// seen yet, never answered Ready from a plan that doesn't know it.
+	fresh := &waiter{namespace: "voice", name: "a", uid: "u-a", ips: w.ips, unseenUntil: time.Now().Add(time.Hour)}
+	delete(pn.pods, "voice/a")
+	assert.Nil(t, cniDecide(s, pn, capable, tagged(3, false), fresh), "a FailClosed policy covers it: waits for its plan")
+	pn.pods["voice/a"] = podState{uid: "u-old", ips: w.ips}
+	assert.Nil(t, cniDecide(s, pn, capable, tagged(3, false), fresh), "planned as another pod of the name")
+	delete(pn.failClosedNS, "voice")
+	assert.Nil(t, cniDecide(s, pn, capable, tagged(3, false), fresh), "a FailOpen policy covers it: a moment for its plan")
+	fresh.unseenUntil = time.Now().Add(-time.Millisecond)
+	late = cniDecide(s, pn, capable, tagged(3, false), fresh)
+	require.NotNil(t, late)
+	assert.Equal(t, cnisock.ResultPass, late.result, "FailOpen: passes once the wait ends")
+	assert.NotEmpty(t, late.note)
+	delete(pn.policyNS, "voice")
+	assert.Equal(t, ready, cniDecide(s, pn, capable, tagged(3, false), fresh), "no policy covers its namespace")
+	pn.failClosedNS["voice"], pn.policyNS["voice"] = true, true
+
 	// A static pod: its sandbox carries the manifest hash its mirror pod
 	// has in the config.mirror annotation, not the mirror pod's UID.
 	mirror := pnPod("voice", "static", nil)
@@ -121,7 +142,7 @@ func TestCNIDecide(t *testing.T) {
 	slim, err := slimPod(mirror) // as the informer caches it
 	require.NoError(t, err)
 	require.NoError(t, pods.Add(slim))
-	pn.pods["voice/static"] = podState{ips: w.ips}
+	pn.pods["voice/static"] = podState{uid: "h-static", ips: w.ips}
 	assert.Equal(t, ready, cniDecide(s, pn, capable, nil, &waiter{namespace: "voice", name: "static", uid: "h-static", ips: w.ips}),
 		"a static pod is found by its manifest hash")
 }

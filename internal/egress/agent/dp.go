@@ -193,6 +193,11 @@ type dpState struct {
 	shift        uint8
 	movedFrom    *uint8
 	markConflict string
+	// nodeLimit says why this node is past the nodes egress spans (the
+	// first the node map holds, by name), "" when it is among them;
+	// nodesLeft is how many Nodes are past them, logged when it changes.
+	nodeLimit string
+	nodesLeft int
 	// prohibited are the slots routed to prohibit; fwd each family's
 	// flow window, IPv4 then IPv6, and forwardBlocked the families
 	// reported (D25).
@@ -581,14 +586,33 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 
 	// Every node first, so no tunnel packet from a node is taken for a
 	// forged one once pl_announce_tun is attached (design 6.5).
+	// Egress spans the first Nodes by name that the node map holds, this
+	// one included, so every node takes the same set (w.nodes is sorted):
+	// a node past them writes no peers and isn't egress-capable, and the
+	// allocator then leaves it out of selection, holding and steering.
+	limit := int(st.objs.Nodes.MaxEntries())
+	selfIn := slices.IndexFunc(w.nodes, func(n dpNode) bool { return n.name == w.self }) < limit
+	st.nodeLimit = ""
+	if !selfIn {
+		st.nodeLimit = fmt.Sprintf("%d Nodes have an InternalIP and egress spans the first %d by name: this node is past them",
+			len(w.nodes), limit)
+	}
+	if left := max(len(w.nodes)-limit, 0); left != st.nodesLeft {
+		st.nodesLeft = left
+		logging.Info(a.logger, "op", "egressDatapath", "node", a.node, "nodes", len(w.nodes), "limit", limit, "past", left,
+			"inSet", selfIn, "msg", "egress spans the first Nodes by name the node map holds; those past them don't run egress")
+	}
 	var peers6 []netip.Addr
 	want := map[uint64]datapath.Node{}
 	selfNode := datapath.Node{}
-	for _, n := range w.nodes {
+	for i, n := range w.nodes {
 		id := datapath.NodeID(n.name)
 		dn := datapath.Node{V4: n.v4, V6: n.v6, MAC: datapath.TunnelMAC(id)}
 		if n.name == w.self {
 			selfNode = dn
+			continue
+		}
+		if i >= limit || !selfIn {
 			continue
 		}
 		want[id] = dn
@@ -691,7 +715,7 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 	a.clusterNets.Store(&cluster)
 	// What a FailClosed pod's ADD waits for on this stage.
 	a.ebpfApplied.Store(w.ebpf && w.podsKnown)
-	c.EgressCapable = true
+	c.EgressCapable = st.nodeLimit == ""
 	logging.Debug(a.logger, "op", "egressDatapath", "node", a.node, "tunnel", mode, "port", port,
 		"nodes", len(st.nodes), "pinned", st.pinDir != "", "msg", "datapath applied")
 	return c, nil
@@ -788,6 +812,9 @@ func (a *Agent) syncTable(st *dpState, w dpWant, port uint16, mode string, clust
 		for _, ip := range []netip.Addr{n.v4, n.v6} {
 			if ip.IsValid() {
 				t.Hardening.Nodes = append(t.Hardening.Nodes, ip)
+				if n.name == w.self {
+					t.Hardening.Self = append(t.Hardening.Self, ip)
+				}
 			}
 		}
 	}

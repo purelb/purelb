@@ -64,13 +64,16 @@ type dpHealth struct {
 	// (D25).
 	markConflict   string
 	forwardBlocked []string
+	// nodeLimit: this node is past the Nodes egress spans (dpState).
+	nodeLimit string
 }
 
 // health builds the datapath's health from its last apply. Datapath
 // goroutine only.
 func health(st *dpState, w dpWant, err error) *dpHealth {
 	h := &dpHealth{encryption: st.encryption, podFaults: maps.Clone(st.podFaults),
-		markConflict: st.markConflict, forwardBlocked: slices.Clone(st.forwardBlocked), ebpf: st.ebpf}
+		markConflict: st.markConflict, forwardBlocked: slices.Clone(st.forwardBlocked), ebpf: st.ebpf,
+		nodeLimit: st.nodeLimit}
 	if err != nil {
 		h.applyErr = err.Error()
 	}
@@ -130,6 +133,8 @@ func (a *Agent) nodeConditions(c *purelbv2.EgressCapability, h *dpHealth, pn *po
 	}
 	if v, err := kernelversion.Parse(c.Kernel); err != nil || !v.AtLeast(kernelversion.EgressMin) {
 		set(condDatapathCompatible, "KernelTooOld", fmt.Sprintf("kernel %s is older than egress needs", c.Kernel))
+	} else if h.nodeLimit != "" {
+		set(condDatapathCompatible, "TooManyNodes", h.nodeLimit)
 	} else if h.markConflict != "" {
 		set(condDatapathCompatible, "MarkConflict", h.markConflict)
 	} else if reason, msg := chainCondition(a.installer.Load(), a.now()); reason != "" {

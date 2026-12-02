@@ -162,7 +162,7 @@ Downgrading is refused by the chart while a node reports programmed egress. A ma
 
 ## Known limits
 
-- A node holds at most 1,024 nodes' tunnel addresses, so egress supports clusters of up to 1,024 nodes. Past that, the agent logs which nodes it couldn't add, and their tunnel traffic is refused.
+- A node holds at most 1,024 nodes' tunnel addresses, so egress supports clusters of up to 1,024 nodes, counting every Node with an InternalIP whether or not it runs egress. In a larger cluster egress runs on the first 1,024 Nodes by name; each node past them reports `DatapathCompatible=False` with reason `TooManyNodes` and isn't egress-capable, so its pods are not selected and it holds no egress address.
 - The eBPF stage's NAT table holds 32,768 flows per node; a new flow past it is dropped and counted in `purelb_egress_nat_insert_failed_total`.
 - A node holds at most 16,384 Service ports across the egress addresses shared with a Service.
 - At boot a node's CNI can start pods before the plugin is chained. Those pods are reported per pod (`EgressSandboxUnrecorded`, `purelb_egress_cni_unrecorded_pods`) and attached. On Antrea this window measured about 7 seconds.
