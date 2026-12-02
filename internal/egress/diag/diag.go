@@ -32,6 +32,7 @@ import (
 	"strings"
 
 	"github.com/google/nftables"
+	"github.com/vishvananda/netlink"
 
 	"purelb.io/internal/bpfpin"
 	"purelb.io/internal/egress/datapath"
@@ -189,8 +190,14 @@ var kernelOptions = []string{"NF_TABLES", "NF_TABLES_INET", "NFT_NAT", "NFT_FIB_
 	"DEBUG_INFO_BTF"}
 
 func readChecks(pinDir string) diagreport.NodeChecks {
+	// bpffs on the node's /sys/fs/bpf: the pin directory in it exists
+	// only once the agent has pinned.
 	n := diagreport.NodeChecks{Forwarding4: sysctl("ipv4", "all", "forwarding"), Forwarding6: sysctl("ipv6", "all", "forwarding"),
-		BPFFS: bpfpin.Usable(pinDir)}
+		BPFFS: bpfpin.Usable(pinDir) || bpfpin.Usable(filepath.Dir(pinDir)), EBPFStage: datapath.PinnedEBPFStage(pinDir)}
+	if h, err := netlink.NewHandle(); err == nil {
+		n.UplinkMTU4 = datapath.DefaultRouteMTU(h, false)
+		h.Close()
+	}
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		n.Kernel = strings.TrimSpace(string(b))
 	}
@@ -198,7 +205,7 @@ func readChecks(pinDir string) diagreport.NodeChecks {
 	if pools, err := datapath.PinnedPoolInterfaces(pinDir); err == nil {
 		for ifindex := range pools {
 			if i, err := net.InterfaceByIndex(ifindex); err == nil {
-				n.Interfaces = append(n.Interfaces, diagreport.Interface{Name: i.Name,
+				n.Interfaces = append(n.Interfaces, diagreport.Interface{Name: i.Name, MTU: i.MTU,
 					ArpAnnounce: sysctl("ipv4", i.Name, "arp_announce"), AcceptRA: sysctl("ipv6", i.Name, "accept_ra")})
 			}
 		}

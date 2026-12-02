@@ -235,6 +235,9 @@ type dpState struct {
 type poolReport struct {
 	noGateway4, noGateway6 bool
 	arpAnnounce            int
+	// tooBig: on the eBPF stage, the interface's MTU when it is below the
+	// IPv4 default route's (#20); 0 otherwise.
+	tooBig int
 }
 
 // syncDatapath hands the datapath its desired state: this node's egress
@@ -445,7 +448,7 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 		st.nl = h
 	}
 	if st.objs == nil {
-		if bpfpin.Usable(st.pinRoot) {
+		if bpfpin.Prepare(st.pinRoot) {
 			st.pinDir = st.pinRoot
 		}
 		objs, err := datapath.Load(st.pinDir)
@@ -1109,9 +1112,21 @@ func (a *Agent) syncPools(st *dpState, w dpWant, cluster []netip.Prefix) error {
 			delete(st.reports, ifindex)
 		}
 	}
+	// The kernel hands the eBPF stage IPv4 datagrams without DF whole up to
+	// the default route's MTU; one longer than its pool interface's is
+	// dropped (too_big), as BPF can't fragment (#20).
+	uplink := 0
+	if w.ebpf {
+		uplink = datapath.DefaultRouteMTU(st.nl, false)
+	}
 	for ifindex, p := range w.pools {
 		s := status[ifindex]
 		r := poolReport{noGateway4: p.v4 && !s.Gateway4, noGateway6: p.v6 && !s.Gateway6, arpAnnounce: 2}
+		if p.v4 && uplink > 0 {
+			if l, err := st.nl.LinkByIndex(ifindex); err == nil && l.Attrs().MTU < uplink {
+				r.tooBig = l.Attrs().MTU
+			}
+		}
 		if p.v4 {
 			if r.arpAnnounce, err = datapath.ArpAnnounce(p.name); err != nil {
 				errs = append(errs, err)
@@ -1128,6 +1143,10 @@ func (a *Agent) syncPools(st *dpState, w dpWant, cluster []netip.Prefix) error {
 		} else {
 			logging.Debug(a.logger, "op", "egressPools", "node", a.node, "interface", p.name, "table", datapath.PoolTable(next[ifindex]),
 				"msg", "pool interface table mirrored")
+		}
+		if r.tooBig > 0 {
+			logging.Info(a.logger, "op", "egressPools", "node", a.node, "interface", p.name, "mtu", r.tooBig, "defaultRouteMTU", uplink,
+				"msg", "on the eBPF stage an IPv4 datagram without DF longer than this pool interface's MTU is dropped (too_big): BPF can't fragment; give it the default route's MTU")
 		}
 	}
 	return errors.Join(errs...)

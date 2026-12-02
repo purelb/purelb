@@ -57,6 +57,11 @@ type NodeChecks struct {
 	// Interfaces are the pool interfaces.
 	Interfaces []Interface `json:"interfaces,omitempty"`
 	Chains     []Chain     `json:"chains,omitempty"`
+	// EBPFStage: the node runs the eBPF pod stage, which can't fragment;
+	// UplinkMTU4 is the MTU of the main table's IPv4 default route (0:
+	// unknown), the largest datagram the kernel hands it unfragmented.
+	EBPFStage  bool `json:"ebpfStage,omitempty"`
+	UplinkMTU4 int  `json:"uplinkMTU4,omitempty"`
 }
 
 // Interface is one pool interface's settings.
@@ -64,6 +69,7 @@ type Interface struct {
 	Name        string `json:"name"`
 	ArpAnnounce string `json:"arpAnnounce"`
 	AcceptRA    string `json:"acceptRA"`
+	MTU         int    `json:"mtu,omitempty"`
 }
 
 // Chain is where the guard and pl_announce run on an interface's tcx ingress

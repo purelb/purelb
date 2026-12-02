@@ -229,6 +229,7 @@ SUFFIX=$TAG REGISTRY_IMAGE=ghcr.io/purelb/purelb make helm
 helm install --create-namespace -n purelb-system purelb \
   ./purelb-${TAG}.tgz
 kubectl -n purelb-system get pods                              # all Running
+kubectl -n purelb-system get ds purelb-cni                     # NotFound: egress is off by default
 
 # CRITICAL: the v0.16.5 release was cut because this assertion was
 # never run before. The Helm RBAC was missing bgpnodestatuses.
@@ -288,10 +289,12 @@ Tear down as for smoke test B.
 
 ### Smoke test D — egress enable, disable and downgrade
 
-Egress is idle until an LBNodeAgent enables it, so A to C never run it. On the
-smoke-test B install:
+Egress is off by default in Helm and idle until an LBNodeAgent enables it, so
+A to C never run it. On the smoke-test B install, install egress first:
 
 ```bash
+helm upgrade -n purelb-system purelb ./purelb-${TAG}.tgz --reuse-values --set egress.enabled=true
+kubectl -n purelb-system rollout status ds/purelb-cni --timeout=5m
 LBNA=$(kubectl -n purelb-system get lbnodeagent -o name | head -1)
 ssh <node> 'sudo nft list table inet purelb_egress'            # fails: nothing while idle
 kubectl -n purelb-system patch $LBNA --type merge -p '{"spec":{"egress":{"enabled":true}}}'

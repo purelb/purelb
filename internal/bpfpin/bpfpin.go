@@ -31,18 +31,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Dir is the agent's pin directory as its container sees it: the egress
-// install mounts the node's /sys/fs/bpf/purelb over /sys/fs/bpf. It can't
-// mount it at its own path, because the container's /sys is sysfs, where
-// the runtime can't create the mount point (measured on a cluster:
-// "mkdirat .../rootfs/sys/fs/bpf/purelb: no such file or directory").
-// Without that mount, /sys/fs/bpf is an empty sysfs directory and Usable
-// is false.
-const Dir = "/sys/fs/bpf"
+// Dir is the agent's pin directory: the egress install mounts the node's
+// /sys/fs/bpf over the container's, and the agent pins in its purelb
+// directory, which Prepare creates. The install can't create it on the
+// node: where bpffs isn't mounted, /sys/fs/bpf is an empty sysfs directory
+// in which nothing can be created, and a hostPath of /sys/fs/bpf/purelb
+// kept the agent from starting there, egress on or off.
+const Dir = "/sys/fs/bpf/purelb"
 
-// Usable reports whether dir is a mounted bpffs, which pinning needs; a
+// Usable reports whether dir is a bpffs directory, which pinning needs; a
 // writable bpffs needs no CAP_SYS_ADMIN.
 func Usable(dir string) bool {
+	return bpffs(dir)
+}
+
+// Prepare is Usable for a caller about to pin: a missing dir whose parent
+// is a bpffs is created first, so the agent's directory exists only on a
+// node with bpffs mounted, once something is to be pinned there.
+func Prepare(dir string) bool {
+	if bpffs(dir) {
+		return true
+	}
+	if !bpffs(filepath.Dir(dir)) {
+		return false
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return false
+	}
+	return bpffs(dir)
+}
+
+// bpffs reports whether dir is on a bpffs.
+func bpffs(dir string) bool {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
 		return false

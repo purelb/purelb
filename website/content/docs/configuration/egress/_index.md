@@ -16,7 +16,7 @@ Egress is idle until an LBNodeAgent enables it. With it off on a node, nothing c
 - A Linux kernel with [CVE-2025-40183](https://nvd.nist.gov/vuln/detail/CVE-2025-40183) fixed: 6.6.113+, 6.12.54+, 6.17.4+, 6.18+, or a distribution backport. Older kernels leak memory on every tunnelled packet. A kernel older than 6.6 reports `DatapathCompatible=False KernelTooOld`.
 - The tunnel port (`tunnelPort`, UDP) open between nodes. It must differ from the CNI's own Geneve port.
 - `net.ipv4.conf.all.forwarding=1`, and for IPv6 `net.ipv6.conf.all.forwarding=1`. `arp_announce=2` on the interfaces local pools use.
-- The node agent's capabilities stay `NET_ADMIN`, `NET_RAW` and `BPF`. Egress adds hostPaths for `/sys/fs/bpf/purelb`, `/var/lib/purelb` and `/run/purelb`, and a token-less `purelb-cni` DaemonSet owns the CNI directories. On RKE2 and k3s set its paths in the chart's values.
+- The node agent's capabilities stay `NET_ADMIN`, `NET_RAW` and `BPF`. Egress adds hostPaths for `/sys/fs/bpf`, `/var/lib/purelb` and `/run/purelb`. The agent pins its programs in `/sys/fs/bpf/purelb`, which it creates only where bpffs is mounted; on a node without bpffs it runs without pins, so a restarted agent detaches and attaches its programs again. Egress also adds a token-less `purelb-cni` DaemonSet, which owns the CNI directories. On RKE2 and k3s set its paths in the chart's values.
 
 `kubectl purelb validate --live` checks these on each node.
 
@@ -24,9 +24,11 @@ Egress is idle until an LBNodeAgent enables it. With it off on a node, nothing c
 
 Tunnelled traffic carries 36 more bytes over an IPv4 underlay and 56 over IPv6, plus 14 in L2 mode. Prefer an underlay MTU that much larger than the pool interface's, so full-size packets fit. Where you can't, PureLB computes the path MTU, clamps TCP MSS on both paths, and answers oversize packets with an ICMP error.
 
+A packet too big for the path that may not be fragmented (IPv6, or IPv4 with DF) is answered with an ICMP error. An IPv4 datagram without DF is fragmented by the netfilter stage, but the eBPF stage can't fragment: one longer than its pool interface's MTU is dropped and counted under reason `too_big` in `purelb_egress_datapath_packets_total`. Give pool interfaces the default route's MTU (`kubectl purelb validate --live` warns where one is smaller). Across an IPv6-only underlay, an IPv4 datagram without DF longer than the tunnel MTU can't be carried on either stage: a reply is dropped and counted `too_big`, and the kernel drops a pod's datagram on the eBPF stage.
+
 ## Enabling it
 
-Enable egress on the nodes, allow it on a ServiceGroup, then create a policy:
+Install egress: Helm installs it only with `--set egress.enabled=true` (off by default); the `install-<version>.yaml` manifest includes it. Then enable it on the nodes, allow it on a ServiceGroup, and create a policy:
 
 ```yaml
 apiVersion: purelb.io/v2

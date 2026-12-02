@@ -193,7 +193,11 @@ func TestCleanupPod(t *testing.T) {
 		hosts = append(hosts, v.HostPath.Path)
 	}
 	assert.Contains(t, hosts, "/var/lib/rancher/k3s/agent/etc/cni/net.d", "the CNI's actual paths")
-	assert.Contains(t, hosts, "/sys/fs/bpf/purelb")
+	// The node's bpffs, where the pin directory is (bpfpin.Dir): a
+	// hostPath of the directory itself can't be made on a node without
+	// bpffs, so the pod could never start there.
+	assert.Contains(t, hosts, "/sys/fs/bpf")
+	assert.NotContains(t, hosts, "/sys/fs/bpf/purelb")
 }
 
 func TestNodeChecks(t *testing.T) {
@@ -221,6 +225,18 @@ func TestNodeChecks(t *testing.T) {
 	warn.Forwarding6 = "0"
 	warn.Interfaces = []diagreport.Interface{{Name: "eth0", ArpAnnounce: "0", AcceptRA: "1"}}
 	assert.Equal(t, 4, levels(warn)["WARN"], "no accept_ra warning without IPv6 forwarding")
+
+	// A pool interface smaller than the default route on the eBPF stage
+	// drops large IPv4 datagrams without DF (#20); the netfilter stage
+	// fragments them.
+	small := good
+	small.UplinkMTU4 = 1500
+	small.Interfaces = []diagreport.Interface{{Name: "eth1", ArpAnnounce: "2", AcceptRA: "2", MTU: 1400}}
+	assert.Zero(t, levels(small)["WARN"], "netfilter stage")
+	small.EBPFStage = true
+	assert.Equal(t, 1, levels(small)["WARN"], "eBPF stage")
+	small.Interfaces[0].MTU = 1500
+	assert.Zero(t, levels(small)["WARN"], "the default route's MTU")
 }
 
 func TestNodeConditionLevel(t *testing.T) {

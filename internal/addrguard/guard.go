@@ -295,7 +295,7 @@ func pinning(cfg *purelbv2.Config, dir string) bool {
 		return false
 	}
 	spec := purelbv2.EgressSpecFor(cfg.Agents)
-	return spec != nil && spec.Enabled && bpfpin.Usable(dir)
+	return spec != nil && spec.Enabled && bpfpin.Prepare(dir)
 }
 
 // specFor parses the guard configuration out of the agent governing this
