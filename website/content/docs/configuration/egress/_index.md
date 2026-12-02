@@ -26,7 +26,7 @@ Tunnelled traffic carries 36 more bytes over an IPv4 underlay and 56 over IPv6, 
 
 ## Enabling it
 
-Enable egress on the nodes, allow it on a ServiceGroup, then create a policy:
+Install egress: Helm installs it only with `--set egress.enabled=true` (off by default); the `install-<version>.yaml` manifest includes it. Then enable it on the nodes, allow it on a ServiceGroup, and create a policy:
 
 ```yaml
 apiVersion: purelb.io/v2

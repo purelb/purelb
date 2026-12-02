@@ -323,11 +323,11 @@ skipEgressDowngradeCheck: false
 skipEgressOffCheck: false
 
 # Egress gives selected pods stable source addresses from PureLB pools.
-# Installed but idle: nothing happens on a node until an LBNodeAgent sets
-# spec.egress.enabled. Setting this false leaves the egress RBAC out; the
-# egress CRDs are always installed, because Helm can't template crds/.
+# Off by default: true installs egress's RBAC, hostPaths and purelb-cni,
+# idle until an LBNodeAgent sets spec.egress.enabled. The egress CRDs are
+# always installed, because Helm can't template crds/.
 egress:
-  enabled: true
+  enabled: false
   # purelb-cni, the installer that chains the egress CNI plugin: the
   # node's CNI configuration and plugin directories, as the container
   # runtime reads them. RKE2 uses the defaults. k3s with its own flannel:

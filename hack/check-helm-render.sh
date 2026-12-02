@@ -165,22 +165,26 @@ expect "Deployment: allocator startupProbe is /healthz" "^allocator startupProbe
 expect "Deployment: allocator readinessProbe is /readyz" "^allocator readinessProbe /readyz 7472$" "$out"
 refuse "Deployment: allocator startupProbe never /readyz" "^allocator startupProbe /readyz" "$out"
 
-# Egress: its RBAC renders by default (egress.enabled defaults to true)
-# and not at all when disabled. A whole-chart render, because
-# `helm template -s` errors on a template that renders nothing.
+# Egress: off by default (egress.enabled defaults to false), so a default
+# install carries nothing of it; its RBAC renders when enabled. A
+# whole-chart render, because `helm template -s` errors on a template that
+# renders nothing.
 kinds() { python3 -c '
 import sys, yaml
 for d in yaml.safe_load_all(sys.stdin):
     if d:
         print(d["kind"] + "/" + d["metadata"]["name"])'; }
 out=$($HELM template t "$CHART" --kube-version 1.31.0 | kinds)
-expect "egress: allocator ClusterRole by default" "^ClusterRole/.*:egress:allocator$" "$out"
-expect "egress: lbnodeagent ClusterRole by default" "^ClusterRole/.*:egress:lbnodeagent$" "$out"
-expect "egress: allocator binding by default" "^ClusterRoleBinding/.*:egress:allocator$" "$out"
-expect "egress: node-label admission policy by default" "^ValidatingAdmissionPolicy/.*-egress-node-label$" "$out"
+refuse "egress: nothing egress by default" "egress" "$out"
+refuse "egress: no purelb-cni by default" "purelb-cni" "$out"
+out=$($HELM template t "$CHART" --kube-version 1.31.0 --set egress.enabled=true | kinds)
+expect "egress: allocator ClusterRole when enabled" "^ClusterRole/.*:egress:allocator$" "$out"
+expect "egress: lbnodeagent ClusterRole when enabled" "^ClusterRole/.*:egress:lbnodeagent$" "$out"
+expect "egress: allocator binding when enabled" "^ClusterRoleBinding/.*:egress:allocator$" "$out"
+expect "egress: node-label admission policy when enabled" "^ValidatingAdmissionPolicy/.*-egress-node-label$" "$out"
 expect "egress: node-label admission policy bound" "^ValidatingAdmissionPolicyBinding/.*-egress-node-label$" "$out"
-expect "egress: purelb-cni installer by default" "^DaemonSet/purelb-cni$" "$out"
-expect "egress: uninstall hook Job by default" "^Job/.*-egress-uninstall$" "$out"
+expect "egress: purelb-cni installer when enabled" "^DaemonSet/purelb-cni$" "$out"
+expect "egress: uninstall hook Job when enabled" "^Job/.*-egress-uninstall$" "$out"
 expect "egress: uninstall hook ServiceAccount" "^ServiceAccount/.*-egress-uninstall$" "$out"
 expect "egress: uninstall hook ClusterRole" "^ClusterRole/.*-egress-uninstall$" "$out"
 expect "egress: uninstall hook binding" "^ClusterRoleBinding/.*-egress-uninstall$" "$out"
@@ -191,7 +195,7 @@ refuse "egress: no purelb-cni with egress.enabled=false" "purelb-cni" "$out"
 # purelb-cni (D34): no API credential, the host network, the CNI
 # directories from values (k3s's own flannel's here), read-only desired
 # state.
-out=$(render egress-cni-daemonset.yaml --set egress.cni.confDir=/var/lib/rancher/k3s/agent/etc/cni/net.d \
+out=$(render egress-cni-daemonset.yaml --set egress.enabled=true --set egress.cni.confDir=/var/lib/rancher/k3s/agent/etc/cni/net.d \
 	--set egress.cni.binDir=/var/lib/rancher/k3s/data/cni)
 expect "purelb-cni: no service account token" "automountServiceAccountToken: false" "$out"
 expect "purelb-cni: host network" "hostNetwork: true" "$out"
@@ -207,14 +211,14 @@ for d in yaml.safe_load_all(sys.stdin):
                 print(m["mountPath"], bool(m.get("readOnly")))' <<<"$out")
 expect "purelb-cni: desired state read-only" "^/var/lib/purelb True$" "$ro"
 expect "purelb-cni: status writable" "^/run/purelb False$" "$ro"
-out=$(render egress-cni-daemonset.yaml)
+out=$(render egress-cni-daemonset.yaml --set egress.enabled=true)
 expect "purelb-cni: default conf dir" "path: /etc/cni/net.d$" "$out"
 expect "purelb-cni: default bin dir" "path: /opt/cni/bin$" "$out"
 
 # The egress pre-delete hook (D26): every object a pre-delete hook, gone
 # once it succeeds; the Job runs the hook subcommand once, with the
 # timeout from values, and its role only lists and patches.
-out=$(render egress-uninstall-hook.yaml --set egress.uninstallHook.timeout=9m)
+out=$(render egress-uninstall-hook.yaml --set egress.enabled=true --set egress.uninstallHook.timeout=9m)
 hooks=$(python3 -c '
 import sys, yaml
 for d in yaml.safe_load_all(sys.stdin):
@@ -232,20 +236,21 @@ refuse "uninstall hook: no write beyond patch" "verbs:.*(create|update|delete)" 
 # Priority (user decision 2026-11-02): critical with egress unless
 # priorityClassName says otherwise, unset without egress.
 prio() { grep -E '^ *priorityClassName:' | sed 's/^ *//' || true; }
-expect "priority: lbnodeagent system-node-critical with egress" "system-node-critical" "$(render daemonset.yaml | prio)"
-expect "priority: allocator system-cluster-critical with egress" "system-cluster-critical" "$(render deployment.yaml | prio)"
-expect "priority: purelb-cni system-node-critical" "system-node-critical" "$(render egress-cni-daemonset.yaml | prio)"
+expect "priority: lbnodeagent system-node-critical with egress" "system-node-critical" "$(render daemonset.yaml --set egress.enabled=true | prio)"
+expect "priority: allocator system-cluster-critical with egress" "system-cluster-critical" "$(render deployment.yaml --set egress.enabled=true | prio)"
+expect "priority: purelb-cni system-node-critical" "system-node-critical" "$(render egress-cni-daemonset.yaml --set egress.enabled=true | prio)"
 for tpl in daemonset.yaml deployment.yaml egress-cni-daemonset.yaml; do
 	expect "priority: $tpl takes priorityClassName" "^priorityClassName: site-critical$" \
-		"$(render $tpl --set priorityClassName=site-critical | prio)"
+		"$(render $tpl --set egress.enabled=true --set priorityClassName=site-critical | prio)"
 done
 for tpl in daemonset.yaml deployment.yaml; do
 	refuse "priority: $tpl unset without egress" "priorityClassName" "$(render $tpl --set egress.enabled=false | prio)"
+	refuse "priority: $tpl unset by default" "priorityClassName" "$(render $tpl | prio)"
 done
 
 # Every container's root filesystem is read-only, as in the kustomize
 # manifests; the two drifted apart once (lbnodeagent was writable in Helm).
-out=$(render daemonset.yaml)$'\n'$(render deployment.yaml)$'\n'$(render egress-cni-daemonset.yaml)
+out=$(render daemonset.yaml --set egress.enabled=true)$'\n'$(render deployment.yaml --set egress.enabled=true)$'\n'$(render egress-cni-daemonset.yaml --set egress.enabled=true)
 rofs=$(python3 -c '
 import sys, yaml
 for d in yaml.safe_load_all(sys.stdin):
@@ -276,7 +281,7 @@ for d in yaml.safe_load_all(sys.stdin):
                 if m.get("mountPropagation"):
                     print("propagation", c["name"], m["name"], m["mountPropagation"])'; }
 for gobgp in true false; do
-	out=$(render daemonset.yaml --set gobgp.enabled=$gobgp | pins)
+	out=$(render daemonset.yaml --set gobgp.enabled=$gobgp --set egress.enabled=true | pins)
 	expect "egress (gobgp=$gobgp): pin directory hostPath" "^volume bpf-pins /sys/fs/bpf$" "$out"
 	expect "egress (gobgp=$gobgp): pin hostPath must exist, never created" "^volume-type bpf-pins Directory$" "$out"
 	expect "egress (gobgp=$gobgp): mounted over /sys/fs/bpf" "^mount lbnodeagent bpf-pins /sys/fs/bpf$" "$out"
@@ -288,6 +293,8 @@ for gobgp in true false; do
 	expect "egress (gobgp=$gobgp): cgroup root hostPath" "^volume host-cgroup /sys/fs/cgroup$" "$out"
 	expect "egress (gobgp=$gobgp): cgroup root mounted" "^mount lbnodeagent host-cgroup /host-cgroup$" "$out"
 	out=$(render daemonset.yaml --set gobgp.enabled=$gobgp --set egress.enabled=false | pins)
+	[ "$out" = "$(render daemonset.yaml --set gobgp.enabled=$gobgp | pins)" ] ||
+		{ echo "FAIL default (gobgp=$gobgp): the DaemonSet differs from egress.enabled=false" >&2; fail=1; }
 	refuse "no egress (gobgp=$gobgp): no pin directory" "bpf-pins" "$out"
 	refuse "no egress (gobgp=$gobgp): no CNI socket directory" "run-purelb" "$out"
 	refuse "no egress (gobgp=$gobgp): no CNI snapshot directory" "var-lib-purelb" "$out"

@@ -130,8 +130,9 @@ notes and docs of the release that ships it. Not user-facing prose.
 ## Install methods
 
 Egress ships like k8gobgp: a kustomize component (`deployments/components/egress`)
-and a Helm value, `egress.enabled` (default true). It is idle until an
-LBNodeAgent sets `spec.egress.enabled`.
+and a Helm value, `egress.enabled` (default false: a default Helm install
+carries nothing of egress). Once installed it is idle until an LBNodeAgent
+sets `spec.egress.enabled`.
 
 | Install | Manifest | CRDs only |
 | --- | --- | --- |
@@ -143,4 +144,5 @@ LBNodeAgent sets `spec.egress.enabled`.
   PureLB + k8gobgp install without egress switch to `install-noegress-<ver>.yaml`.
 - **`install-nobgp-<ver>.yaml` now also means "without egress".**
 - Helm always installs the egress CRDs (Helm can't template `crds/`);
-  `egress.enabled=false` leaves out the egress RBAC.
+  `egress.enabled` (default false) adds the egress RBAC, the agent's egress
+  hostPaths and `purelb-cni`.
