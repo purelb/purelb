@@ -133,6 +133,7 @@ Metric | Type | Labels | Description
 Metric | Type | Labels | Description
 -------|------|--------|------------
 `purelb_egress_policy_conditions_false` | Gauge | `condition`, `reason` | Policies with a condition False
+`purelb_egress_agents_down` | Gauge | | Allocator: nodes egress is programmed on whose agent's Lease has lapsed
 `purelb_egress_node_conditions_false` | Gauge | `condition`, `reason` | Nodes with an EgressNodeState condition False
 `purelb_egress_node_address_faults` | Gauge | `reason` | Faults nodes report on addresses
 `purelb_egress_slices` | Gauge | `ip`, `state` | An address's slices by state. Not reported for `Redacted` groups

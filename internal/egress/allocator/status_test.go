@@ -378,7 +378,7 @@ func TestStatusCollector(t *testing.T) {
 	}
 	for _, n := range []string{"a", "b"} {
 		require.NoError(t, nsIdx.Add(&purelbv2.EgressNodeState{ObjectMeta: metav1.ObjectMeta{Name: n},
-			Status: purelbv2.EgressNodeStateStatus{
+			Status: purelbv2.EgressNodeStateStatus{Programmed: "v0.17.0",
 				Conditions: []metav1.Condition{falseCond("DatapathCompatible", "ChainMissing"),
 					{Type: "DatapathReady", Status: metav1.ConditionTrue, Reason: "DatapathReady"}},
 				AddressFaults: []purelbv2.EgressAddressFault{{Address: "192.0.2.1", Reason: "DADFailed"}},
@@ -390,10 +390,18 @@ func TestStatusCollector(t *testing.T) {
 	cIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, cIdx.Add(&purelbv2.ClusterEgress{ObjectMeta: metav1.ObjectMeta{Name: "c"},
 		Status: purelbv2.EgressStatus{Conditions: []metav1.Condition{falseCond("AddressUnique", "SplitBrain")}}}))
+	// Egress is programmed on a and b; a's agent renews its Lease, b's
+	// doesn't: one agent down.
+	lIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, lIdx.Add(liveLease("a", time.Now())))
 	currentStatus.Store(&statusListers{egresses: listers.NewEgressLister(eIdx),
-		clusterEgresses: listers.NewClusterEgressLister(cIdx), nodeStates: listers.NewEgressNodeStateLister(nsIdx)})
+		clusterEgresses: listers.NewClusterEgressLister(cIdx), nodeStates: listers.NewEgressNodeStateLister(nsIdx),
+		leases: lIdx, namespace: testNS})
 
 	require.NoError(t, ptu.CollectAndCompare(statusCollector{}, strings.NewReader(`
+# HELP purelb_egress_agents_down Nodes egress is programmed on (EgressNodeState status.programmed) whose agent's Lease has lapsed.
+# TYPE purelb_egress_agents_down gauge
+purelb_egress_agents_down 1
 # HELP purelb_egress_node_address_faults Faults nodes report on egress addresses (EgressNodeState status.addressFaults), by reason.
 # TYPE purelb_egress_node_address_faults gauge
 purelb_egress_node_address_faults{reason="DADFailed"} 2
