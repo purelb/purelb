@@ -75,8 +75,12 @@ func sendProbe(netnsPath string, ips []string) ([]string, error) {
 		if ip.Is6() {
 			to = cnisock.ProbeV6
 		}
-		conn, err := net.DialUDP("udp", &net.UDPAddr{IP: ip.AsSlice()}, &net.UDPAddr{IP: to.AsSlice(), Port: cnisock.ProbePort})
+		// Unconnected: an ICMP error for one datagram (a firewall's reject
+		// past a bypassed stage) would fail a connected socket's next write,
+		// counting the family unsent though its datagrams left.
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip.AsSlice()})
 		if err == nil {
+			dst := &net.UDPAddr{IP: to.AsSlice(), Port: cnisock.ProbePort}
 			// A few, apart: "never forwarded" switches the node to the eBPF
 			// stage, so one datagram lost mustn't say so (user decision
 			// 2026-11-03).
@@ -84,7 +88,7 @@ func sendProbe(netnsPath string, ips []string) ([]string, error) {
 				if i > 0 {
 					time.Sleep(probeGap)
 				}
-				if _, werr := conn.Write(cnisock.ProbePayload); werr != nil {
+				if _, werr := conn.WriteToUDP(cnisock.ProbePayload, dst); werr != nil {
 					err = werr
 				}
 			}
