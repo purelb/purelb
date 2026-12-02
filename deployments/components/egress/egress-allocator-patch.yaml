@@ -1,6 +1,8 @@
 # Egress is part of the pod network's path, so its components are
 # critical (user decision 2026-11-02): only in an install with egress, so
-# the other variants are unchanged.
+# the other variants are unchanged. Egress's informers (every pod, Node and
+# StatefulSet) take the allocator past the core's 100Mi: 153-161 MiB
+# measured at 500 nodes and 5,000 pods (docs/egress-performance.md).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,3 +12,8 @@ spec:
   template:
     spec:
       priorityClassName: system-cluster-critical
+      containers:
+        - name: allocator
+          resources:
+            limits:
+              memory: 256Mi
