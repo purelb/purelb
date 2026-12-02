@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,4 +338,41 @@ func TestDiscoveryErrorIsRetried(t *testing.T) {
 				"the Service was given the address an EgressEndpoints holds")
 		})
 	}
+}
+
+// A write the API refuses for good (a stale CRD's 422, a webhook) backs
+// off: run as the work queue runs keys, the owner rewrites it a handful of
+// times a second at first, not as fast as the API answers; once the
+// refusal ends the write goes through.
+func TestRefusedWriteBacksOff(t *testing.T) {
+	f := newFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil), egressObj("voice", "sip", nil))
+	var attempts atomic.Int64
+	var refusing atomic.Bool
+	refusing.Store(true)
+	refuse := func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !refusing.Load() {
+			return false, nil, nil
+		}
+		attempts.Add(1)
+		return true, nil, k8serrors.NewInvalid(schema.GroupKind{Group: "purelb.io", Kind: "EgressEndpoints"}, "e", nil)
+	}
+	f.purelb.PrependReactor("create", "egressendpoints", refuse)
+	f.purelb.PrependReactor("update", "egressendpoints", refuse)
+	run := func(d time.Duration) {
+		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			if f.q.has("egress/voice/sip") {
+				f.q.reset()
+				f.reconcile(t, "egress/voice/sip")
+			}
+		}
+	}
+	f.reconcile(t, "egress/voice/sip")
+	run(time.Second)
+	assert.LessOrEqual(t, attempts.Load(), int64(4), "refused writes in a second")
+	assert.GreaterOrEqual(t, attempts.Load(), int64(2), "and retried")
+
+	refusing.Store(false)
+	run(3 * time.Second)
+	assert.Len(t, f.endpoints(t), 1, "written once the refusal ends")
+	assert.Empty(t, f.r.failing, "and the backoff forgotten")
 }

@@ -107,6 +107,9 @@ type Reconciler struct {
 	// lastStatus is the status last submitted per write key (queue
 	// goroutine only).
 	lastStatus map[string]interface{}
+	// failing is each object whose writes are being refused (writeDone).
+	// Queue goroutine only.
+	failing map[string]failure
 	// deferred are EgressEndpoints write keys a reconcile left alone
 	// because a write to them was in flight, with the queue key to rerun
 	// when it finishes. Queue goroutine only.
@@ -156,7 +159,7 @@ func New(logger log.Logger, alloc *coreallocator.Allocator, namespace string) *R
 	return &Reconciler{logger: logger, alloc: alloc, namespace: namespace, writeOwner: map[string]writeOwner{},
 		behind: map[string]map[string]time.Time{}, drainSince: map[string]map[int32]time.Time{},
 		timers: map[string]time.Time{}, now: time.Now, split: map[string]time.Time{}, splitReported: map[string]bool{},
-		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{},
+		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{}, failing: map[string]failure{},
 		creating: map[string]*purelbv2.EgressEndpoints{}}
 }
 
@@ -638,10 +641,29 @@ type writeOwner struct {
 }
 
 // write submits a write of the object key, owned by the queue key owner.
+// An object whose last writes were refused waits out its backoff: its
+// owner is reconciled again when the backoff ends (writeDone).
 func (r *Reconciler) write(owner, key string, priority bool, w func(context.Context) error) {
+	if f, ok := r.failing[key]; ok && time.Now().Before(f.until) {
+		// Not written: what statusWritten recorded for it isn't so.
+		delete(r.lastStatus, key)
+		return
+	}
 	r.writeOwner[key] = writeOwner{key: owner, priority: priority}
 	r.writer.submit(key, priority, w)
 }
+
+// failure is an object's run of refused writes: how many, and until when
+// the next waits.
+type failure struct {
+	n     int
+	until time.Time
+}
+
+// The backoff of an object whose writes are refused: a lasting refusal (a
+// stale CRD's validation, a webhook) is retried at most every
+// writeBackoffMax, not as fast as the API answers.
+var writeBackoffFirst, writeBackoffMax = 250 * time.Millisecond, 5 * time.Minute
 
 // writeDone collects a finished write's outcome. A failed write requeues
 // its owner, which recomputes and rewrites it from fresh informer state.
@@ -661,10 +683,27 @@ func (r *Reconciler) writeDone(obj string) error {
 	}
 	if err != nil {
 		delete(r.lastStatus, obj)
-		logging.Info(r.logger, "op", "egressWrite", "object", obj, "error", err)
-		if owner.key != "" {
-			r.enqueue(owner.key, owner.priority)
+		f := r.failing[obj]
+		f.n++
+		d := writeBackoffMax
+		if f.n < 32 {
+			d = min(writeBackoffFirst<<(f.n-1), writeBackoffMax)
 		}
+		f.until = time.Now().Add(d) // the API's time, not the gating clock (r.now)
+		r.failing[obj] = f
+		if f.n == 1 {
+			logging.Info(r.logger, "op", "egressWrite", "object", obj, "error", err, "msg", "write refused; retrying with backoff")
+		} else {
+			logging.Debug(r.logger, "op", "egressWrite", "object", obj, "error", err, "failures", f.n, "retryIn", d.String())
+		}
+		if owner.key != "" {
+			time.AfterFunc(d, func() { r.enqueue(owner.key, owner.priority) })
+		}
+		return nil
+	}
+	if f, ok := r.failing[obj]; ok {
+		delete(r.failing, obj)
+		logging.Info(r.logger, "op", "egressWrite", "object", obj, "failures", f.n, "msg", "written after refusals")
 	}
 	return nil
 }

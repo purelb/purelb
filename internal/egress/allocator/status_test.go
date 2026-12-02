@@ -340,6 +340,8 @@ func TestDestinationsCover(t *testing.T) {
 // A status already submitted isn't written again while the informer
 // catches up; a failed write is retried.
 func TestStatusWrittenOnce(t *testing.T) {
+	defer func(d time.Duration) { writeBackoffFirst = d }(writeBackoffFirst)
+	writeBackoffFirst = time.Millisecond // a refused write is retried after its backoff
 	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil), egressObj("voice", "sip", nil))
 	fail := true
 	patches := 0
@@ -357,6 +359,7 @@ func TestStatusWrittenOnce(t *testing.T) {
 	require.NoError(t, g.r.Sync("egress/voice/sip"))
 	g.settle(t)
 	require.Equal(t, 1, patches, "the first write fails")
+	time.Sleep(5 * time.Millisecond)
 	require.NoError(t, g.r.Sync("egress/voice/sip"))
 	require.NoError(t, g.r.Sync("egress/voice/sip")) // before the informer sees it
 	g.settle(t)
