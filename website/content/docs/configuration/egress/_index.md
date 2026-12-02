@@ -10,6 +10,32 @@ The address is allocated and placed like a LoadBalancer address. The pod's node 
 
 Egress is idle until an LBNodeAgent enables it. With it off on a node, nothing changes there: no tunnel, nft table, routing rules, pins or egress informers, and the CNI configuration isn't touched.
 
+> [!WARNING]
+> **Egress is beta.** Its API and behaviour may still change. It makes the promises in [What egress promises](#what-egress-promises), on the CNIs marked Tested in [CNIs](#cnis), within its [Known limits](#known-limits).
+
+## What egress promises
+
+Each promise is proven by a test in the egress end-to-end suite (`test/e2e/py/tests/test_egress.py` unless named), run on each Tested CNI.
+
+Promise | Test
+---|---
+A selected pod's traffic leaving the cluster comes from its policy's address, in every affinity mode, on local and routed pools, IPv4 and IPv6. | `test_every_usage_mode_leaves_from_its_address`, `test_pod_traffic_leaves_from_its_slice`
+A new `FailClosed` pod's first packets leave from the egress address, never from its own. | `test_a_new_pods_first_packets_leave_as_egress`
+Connections into a selected pod, and their replies, keep their addresses. | `test_flows_into_a_selected_pod_keep_their_addresses`
+One node holds a local address, and a new holder announces it (GARP, unsolicited NA), including after an IPv6 link flap. | `test_local_addresses_placed_on_the_holder`, `test_takeover_is_announced_on_the_wire`, `test_an_ipv6_holder_link_flap_moves_its_address`
+Every ready advertiser matching `announcerNodeSelector` advertises a routed address, one path per node. | `test_routed_addresses_one_path_per_node`, `test_routed_advertisers_follow_their_selector`
+Nothing else uses an egress address: no Service answers on it, a hostNetwork pod can't send from it, a pod can't spoof its source, and forged Geneve is refused. | `test_no_service_answers_on_an_egress_address`, `test_a_host_network_pod_cannot_use_an_egress_address`, `test_a_pod_cannot_spoof_its_source`, `test_forged_geneve_is_refused`
+Established flows survive an agent restart, a rolling update, an allocator outage and a CNI restart. | `test_flows_survive_an_agent_restart`, `test_flows_survive_a_rolling_update`, `test_flows_and_holders_outlive_the_allocator`, `test_a_cni_restart_keeps_flows_and_the_chain`
+A crashed holder or advertiser is replaced, a node cut off from the API withdraws its routes, an agent gone past its addresses' lifetime gives them up, and a node IP swap is followed. | `test_a_crashed_holder_and_advertiser`, `test_an_api_partition_withdraws_routed_advertising`, `test_an_agent_gone_past_its_addresses_lifetime`, `test_a_node_ip_swap`
+TCP SYNs are clamped to the path MTU, and multicast and broadcast never leave as egress. | `test_syns_are_clamped_to_the_slots_path_mtu`, `test_multicast_and_broadcast_never_leave_as_egress`
+A `serviceRef` policy follows its Service, and static pods are selected like any pod. | `test_a_service_ref_follows_its_service`, `test_a_static_pod_leaves_from_its_address`
+A deleted pod's flows are reset, and a rebooted node's pods never leave unclassified. | `test_deleted_pods_flows_are_reset_and_drained`, `test_a_rebooted_nodes_pod_never_leaves_unclassified`
+A blocked tunnel port, a duplicate address and a blocked forward path are reported, and a mark byte another rule uses is given up. | `test_blocked_tunnel_port_is_reported`, `test_duplicate_address_is_reported_not_fought`, `test_forward_blocked_is_reported`, `test_mark_byte_moves_off_a_used_byte`
+The plugin is chained on every node, and an address removed by hand comes back. | `test_cni_plugin_chained_on_every_node`, `test_removed_address_comes_back`
+Turning egress off removes all of it, turning it on rebuilds it, and the break-glass cleanup removes it from a node. | `test_disable_removes_everything_and_enable_rebuilds`
+A forgotten uninstall never stops pods starting, the snapshot decides while no agent answers, and a downgrade is refused while a node is programmed. | `test_a_forgotten_uninstall_never_bricks_the_node`, `test_the_snapshot_decides_while_no_agent_answers`, `test_a_downgrade_is_refused_while_a_node_is_programmed`
+With no node enabling egress, LoadBalancer Services work as without it. | `test_egress_leaves_no_trace_while_no_node_enables_it` (`test_local_remaining.py`) and the LoadBalancer suite run with egress installed
+
 ## Requirements
 
 - Kubernetes 1.31 or newer, for every PureLB install.
@@ -24,7 +50,7 @@ Egress is idle until an LBNodeAgent enables it. With it off on a node, nothing c
 
 Tunnelled traffic carries 36 more bytes over an IPv4 underlay and 56 over IPv6, plus 14 in L2 mode. Prefer an underlay MTU that much larger than the pool interface's, so full-size packets fit. Where you can't, PureLB computes the path MTU, clamps TCP MSS on both paths, and answers oversize packets with an ICMP error.
 
-A packet too big for the path that may not be fragmented (IPv6, or IPv4 with DF) is answered with an ICMP error. An IPv4 datagram without DF is fragmented by the netfilter stage, but the eBPF stage can't fragment: one longer than its pool interface's MTU is dropped and counted under reason `too_big` in `purelb_egress_datapath_packets_total`. Give pool interfaces the default route's MTU (`kubectl purelb validate --live` warns where one is smaller). Across an IPv6-only underlay, an IPv4 datagram without DF longer than the tunnel MTU can't be carried on either stage: a reply is dropped and counted `too_big`, and the kernel drops a pod's datagram on the eBPF stage.
+A packet too big for the path that may not be fragmented (IPv6, or IPv4 with DF) is answered with an ICMP error. An IPv4 datagram without DF is fragmented by the netfilter stage, but the eBPF stage can't fragment: one longer than its pool interface's MTU is dropped and counted under reason `too_big` in `purelb_egress_datapath_packets_total`. Give pool interfaces the default route's MTU (`kubectl purelb validate --live` warns where one is smaller). Across an IPv6-only underlay, an IPv4 datagram without DF longer than the tunnel MTU can't be carried on either stage: a reply is dropped and counted `too_big`, and the kernel drops a pod's datagram on the eBPF stage, uncounted.
 
 ## Enabling it
 
@@ -106,15 +132,20 @@ PureLB finds out how each node's traffic flows with a probe, and runs one of two
 - The **netfilter stage** tags pods in eBPF and translates in nft, where the pod's traffic reaches the host's forward path.
 - The **eBPF stage** translates in eBPF on the NIC with PureLB's own NAT table, where the CNI redirects pod traffic past netfilter.
 
-CNI | Stage | Tested
+Tested means the egress suite passed on a cluster running that CNI in that mode. Any other CNI, or mode, is untested.
+
+CNI | Stage | Status
 ---|---|---
-Flannel | Netfilter | Yes
-Calico, standard dataplane | Netfilter | Yes
-Calico eBPF, `natOutgoing` off | eBPF | Yes
-Calico eBPF, `natOutgoing` on | Netfilter, by source address | Measured on one test, not the full suite
-Cilium, eBPF host routing with veth or netkit | eBPF | Yes
-Antrea | Netfilter | Selected cases
-kube-router, Canal | Not tested | No
+Flannel | Netfilter | Tested
+Calico, iptables or nftables dataplane | Netfilter | Tested
+Calico eBPF, `natOutgoing` on | Netfilter, by source address | Tested
+Calico eBPF, `natOutgoing` off | eBPF | Tested
+Cilium, legacy host routing | Netfilter, by source address | Tested
+Cilium, eBPF host routing, veth | eBPF | Tested
+Cilium, eBPF host routing, netkit | eBPF | Tested
+Antrea | Netfilter | Tested
+Canal | Netfilter | Tested
+kube-router | Netfilter | Tested
 
 ### Cilium
 
@@ -143,7 +174,7 @@ Cilium owns its CNI configuration and rewrites it, so `purelb-cni` can't add the
 
 ## Tenancy
 
-`spec.egress.tenancy` on a ServiceGroup limits what namespaces can do: `maxEgressesPerNamespace`, `priorityCeiling` and `allowClusterEgress`. `statusDetail: Redacted` hides nodes and holders from a policy's status (no policy's status lists each node's slices: they're in the address's EgressEndpoints), sends events naming nodes to the PureLB namespace, and leaves the group's addresses out of per-address metrics. `onRevocation` says what happens when a policy stops being allowed.
+`spec.egress.tenancy` on a ServiceGroup limits what namespaces can do: `maxEgressesPerNamespace`, `priorityCeiling` and `allowClusterEgress`. `statusDetail: Redacted` hides nodes and holders from a policy's status (no policy's status lists each node's slices: they're in the address's EgressEndpoints), sends events naming nodes to the PureLB namespace, and leaves the group's addresses out of per-address metrics. `onRevocation` says what happens when a policy stops being allowed. `maxEgressesPerNamespace` counts policies, not addresses: a `PerPod` policy takes one address per replica.
 
 ## Encryption
 
@@ -164,11 +195,42 @@ Downgrading is refused by the chart while a node reports programmed egress. A ma
 
 ## Known limits
 
+### Scale
+
 - A node holds at most 1,024 nodes' tunnel addresses, so egress supports clusters of up to 1,024 nodes, counting every Node with an InternalIP whether or not it runs egress. In a larger cluster egress runs on the first 1,024 Nodes by name; each node past them reports `DatapathCompatible=False` with reason `TooManyNodes` and isn't egress-capable, so its pods are not selected and it holds no egress address.
 - The eBPF stage's NAT table holds 32,768 flows per node; a new flow past it is dropped and counted in `purelb_egress_nat_insert_failed_total`.
 - A node holds at most 16,384 Service ports across the egress addresses shared with a Service.
-- At boot a node's CNI can start pods before the plugin is chained. Those pods are reported per pod (`EgressSandboxUnrecorded`, `purelb_egress_cni_unrecorded_pods`) and attached. On Antrea this window measured about 7 seconds.
-- A local-pool address moves off with its node's Lease when that agent restarts, and back with the next agent: two takeovers of about 1 to 3 seconds each.
-- A selected pod starts once its device is tagged. A new pod is tagged on its own, as soon as its CNI ADD names its device; a pod under a `PerPod` policy, one that starts a new combination of policies, or one with a reserved port changes the node's whole plan and waits for a full datapath apply. Every tag costs a tcx attach, which the kernel runs one pod at a time (about 20 ms each). On small nodes (a few vCPUs) a burst of pod starts slows every netlink operation on the node, PureLB's and the CNI's alike; `purelb_egress_datapath_run_duration_seconds` and `purelb_egress_cni_add_duration_seconds` show what a node's bursts cost.
+
+### Traffic
+
+- On the eBPF stage, once either side sends a FIN, a flow's translation ends after 10 seconds idle: a half-closed TCP connection quiet for longer breaks. The netfilter stage follows conntrack's timeouts.
+- On the eBPF stage, when two CPUs start the same UDP flow at once, the flow can continue from a different source port.
+- The first packet sent to a next hop whose neighbour entry (ARP or NDP) isn't resolved yet is lost; the packets after it pass. This hits the eBPF stage's direct path and the holder's relay of tunnelled traffic, once per next hop.
+- While a slot's route changes, a few packets can leave by the main routing table with the egress address already applied.
+- The L2 tunnel mode over an uplink without an Ethernet header is untested: its tunnel traffic may be dropped while `to_tunnel` still counts it.
+- On netkit, if a pod's CNI DEL is missed and its address is given to a new pod within 30 seconds, the new pod can be translated under the old pod's policy until the next full apply.
+- On an eBPF-stage node with IPv6 Node addresses, an IPv6 packet with more extension headers than PureLB reads, from a pod no policy selects, isn't checked against the tunnel port. A CNI that masquerades such a packet to the node's address would let a peer accept it as tunnel traffic. None of the tested CNIs does both; where yours might, block pods' UDP to the nodes' addresses on `tunnelPort` with a network policy.
+
+### Pods and the CNI
+
+- At boot a node's CNI can start pods before the plugin is chained. Those pods are reported per pod (`EgressSandboxUnrecorded`, `purelb_egress_cni_unrecorded_pods`) and attached. On Antrea this window measured about 7 seconds. Enabling egress, and every agent restart, reports each pod that already existed the same way, so the gauge alone can't be alerted on.
+- A selected pod starts once its device is tagged. A new pod is tagged on its own, as soon as its CNI ADD names its device; a pod under a `PerPod` policy, one that starts a new combination of policies, or one with a reserved port changes the node's whole plan and waits for a full datapath apply. Every tag costs a tcx attach, which the kernel runs one pod at a time (about 20 ms each). On small nodes (a few vCPUs) a burst of pod starts slows every netlink operation on the node, PureLB's and the CNI's alike; `purelb_egress_datapath_run_duration_seconds` and `purelb_egress_cni_add_duration_seconds` show what a node's bursts cost. Every pod's ADD on an egress node, outside the system namespaces, waits for the agent's queue, which LoadBalancer work shares, even where no policy selects it.
+- A pod no policy selects starts without waiting for PureLB's source-address check on its device. Until that is attached, only the CNI's and the node's own checks stop it sending from an address that isn't its own.
+- One pod device that fails to attach holds up the node's whole datapath apply, including its acknowledgement of the addresses it holds, until the device attaches or goes. Retries back off from 250 ms to 30 seconds.
+- After a failed datapath apply, a selected pod can be started before its steering is in place. Its traffic is dropped, not sent from its own address, until the retry.
+- If the CNI rewrites its configuration list twice in quick succession, the plugin's installer can write back the CNI's older version, which stays until the CNI next rewrites it.
+
+### Policies and addresses
+
+- A ServiceGroup that serves egress needs a name of at most 63 characters, without dots. With a longer name, or with dots, egress on it never works and no condition says why.
+- `PerPod` addresses are kept or released by StatefulSet ordinal as if ordinals start at 0, whatever `spec.ordinals.start` says.
+- An EgressEndpoints left behind by a deleted policy is found at the 10-minute resync, so its address can stay held that long.
+- On Calico eBPF, a failed read of Felix's configuration (for example an API server 429) counts as not eBPF, so the `natOutgoing` conditions can flip until the next poll, a minute later.
+
+### Operations
+
+- `purelb_egress_lagging_nodes` for a deleted Egress stays until the allocator restarts, so its alert keeps firing.
+- The flow log stops after one read error on its conntrack socket, until the agent restarts.
+- Uninstalling while `purelb-cni` is down clears `status.programmed` with the plugin still chained, so the uninstall hook passes. Remove the entry with `kubectl purelb egress cleanup --node <node>`.
 
 See [Monitoring]({{< relref "/docs/operations/monitoring" >}}) for the alerts and their runbooks, and [`kubectl purelb egress`]({{< relref "/docs/reference/kubectl-plugin-reference" >}}#egress-trace) to trace a flow.
