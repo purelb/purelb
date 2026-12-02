@@ -422,3 +422,46 @@ func TestReRegisteredNodeGetsTheLabelBack(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "true", n.Labels[purelbv2.EgressCapableLabel], "the re-registered Node, still reporting egress-capable, is labelled again")
 }
+
+// A Redacted group's status names no node (statusDetail: Redacted): its
+// NodesLagging, SlotsExhausted and SliceExhausted messages give counts.
+func TestRedactedStatusNamesNoNode(t *testing.T) {
+	sel := map[string]string{"app": "a"}
+	grp := group("default")
+	grp.Spec.Egress.Tenancy = &purelbv2.EgressTenancy{StatusDetail: "Redacted"}
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{grp}, namespace("voice", nil),
+		node("n1", true), node("n2", true), pod("voice", "a-1", "n1", sel), liveLease("n2", t0),
+		egressObj("voice", "sip", nil))
+	g.reconcile(t, "egress/voice/sip")
+	ep := g.ep(t)
+	g.status(t, "n2", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: 0}}})
+	g.reconcile(t, "egress/voice/sip") // n2 behind from now
+	g.clock = t0.Add(60 * time.Second)
+	g.renew(t, "n2")
+	c := allocatedEndpoints(t, g.fixture, "egress/voice/sip")[condDatapathReady]
+	require.Equal(t, reasonNodesLagging, c.reason)
+	assert.NotContains(t, c.message, "n2", "a Redacted group's status names the lagging node: %q", c.message)
+	assert.Contains(t, c.message, "1 nodes evicted")
+
+	// SlotsExhausted: no slot left on the pod's node.
+	agent := &purelbv2.LBNodeAgent{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "default"},
+		Spec: purelbv2.LBNodeAgentSpec{Egress: &purelbv2.LBNodeAgentEgressSpec{ReservedClusterSlots: slotBudget}}}
+	s := newGatingFixture(t, []*purelbv2.ServiceGroup{grp}, namespace("voice", nil),
+		node("n1", true), pod("voice", "a-1", "n1", sel), agent, egressObj("voice", "sip", nil))
+	c = allocatedEndpoints(t, s.fixture, "egress/voice/sip")[condDatapathReady]
+	require.Equal(t, reasonSlotsExhausted, c.reason)
+	assert.NotContains(t, c.message, "n1", "%q", c.message)
+
+	// SliceExhausted: one slice of 32768 ports, two nodes with pods.
+	big := group("default")
+	big.Spec.Egress.Tenancy = grp.Spec.Egress.Tenancy
+	big.Spec.Egress.SliceSize = 32768
+	x := newGatingFixture(t, []*purelbv2.ServiceGroup{big}, namespace("voice", nil),
+		node("n1", true), node("n2", true), pod("voice", "a-1", "n1", sel), pod("voice", "a-2", "n2", sel),
+		egressObj("voice", "sip", nil))
+	c = allocatedEndpoints(t, x.fixture, "egress/voice/sip")[condPortCapacity]
+	require.Equal(t, reasonSliceExhausted, c.reason)
+	assert.NotContains(t, c.message, "n1", "%q", c.message)
+	assert.NotContains(t, c.message, "n2", "%q", c.message)
+}
