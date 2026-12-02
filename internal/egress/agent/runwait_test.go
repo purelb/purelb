@@ -23,6 +23,8 @@ import (
 	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"purelb.io/internal/egress/cnisock"
 	"purelb.io/internal/egress/datapath"
@@ -126,4 +128,31 @@ func TestGonePodsReadOnlyTheirSlots(t *testing.T) {
 	st = &dpState{podIPs: map[netip.Addr]bool{pod: true}, gone: map[netip.Addr]bool{}} // recovered from the pins
 	a.syncConntrack(st, dpWant{stage: stage})
 	assert.Len(t, read, 127, "no record: every slot")
+}
+
+// The agent keeps policies without their status, and replans for a new
+// generation or labels, never for a status write (the allocator rewrites
+// status as pods come and go, and every agent receives it).
+func TestAgentKeepsPolicySpecOnly(t *testing.T) {
+	e := &purelbv2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "e", Generation: 3, ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "x"}}},
+		Status: purelbv2.EgressStatus{SelectedPods: 9, Addresses: []purelbv2.EgressAddressStatus{{Address: "192.0.2.1"}}}}
+	slim, err := slimPolicy(e)
+	require.NoError(t, err)
+	assert.Equal(t, purelbv2.EgressStatus{}, slim.(*purelbv2.Egress).Status)
+	assert.Nil(t, slim.(*purelbv2.Egress).ManagedFields)
+	assert.Equal(t, int32(9), e.Status.SelectedPods, "the cache's object is copied, not changed")
+	c := &purelbv2.ClusterEgress{Status: purelbv2.EgressStatus{SelectedPods: 4}}
+	slimC, err := slimPolicy(c)
+	require.NoError(t, err)
+	assert.Equal(t, purelbv2.EgressStatus{}, slimC.(*purelbv2.ClusterEgress).Status)
+
+	statusOnly := e.DeepCopy()
+	statusOnly.Status.SelectedPods = 10
+	assert.False(t, policyChanged(e, statusOnly), "a status write")
+	spec := e.DeepCopy()
+	spec.Generation = 4
+	assert.True(t, policyChanged(e, spec), "a new generation")
+	relabelled := e.DeepCopy()
+	relabelled.Labels = map[string]string{"a": "b"}
+	assert.True(t, policyChanged(e, relabelled), "labels")
 }

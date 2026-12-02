@@ -299,6 +299,10 @@ type EgressAddressStatus struct {
 	// +kubebuilder:validation:items:MaxLength=253
 	// +optional
 	Announcers []string `json:"announcers,omitempty"`
+	// Slices is no longer written: a policy's status, which every agent
+	// receives, grew with the nodes. Each node's slices are in the
+	// address's EgressEndpoints (and the node's EgressNodeState spec).
+	// Deprecated: kept so existing objects stay valid.
 	// +kubebuilder:validation:MaxItems=1008
 	// +optional
 	Slices []EgressSliceStatus `json:"slices,omitempty"`

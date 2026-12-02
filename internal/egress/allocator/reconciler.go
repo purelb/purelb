@@ -110,6 +110,9 @@ type Reconciler struct {
 	// failing is each object whose writes are being refused (writeDone).
 	// Queue goroutine only.
 	failing map[string]failure
+	// statusAt is when each policy's status was last submitted
+	// (statusDebounce). Queue goroutine only.
+	statusAt map[string]time.Time
 	// deferred are EgressEndpoints write keys a reconcile left alone
 	// because a write to them was in flight, with the queue key to rerun
 	// when it finishes. Queue goroutine only.
@@ -160,6 +163,7 @@ func New(logger log.Logger, alloc *coreallocator.Allocator, namespace string) *R
 		behind: map[string]map[string]time.Time{}, drainSince: map[string]map[int32]time.Time{},
 		timers: map[string]time.Time{}, now: time.Now, split: map[string]time.Time{}, splitReported: map[string]bool{},
 		lastStatus: map[string]interface{}{}, deferred: map[string]writeOwner{}, failing: map[string]failure{},
+		statusAt: map[string]time.Time{},
 		creating: map[string]*purelbv2.EgressEndpoints{}}
 }
 

@@ -141,7 +141,7 @@ Cilium owns its CNI configuration and rewrites it, so `purelb-cni` can't add the
 
 ## Tenancy
 
-`spec.egress.tenancy` on a ServiceGroup limits what namespaces can do: `maxEgressesPerNamespace`, `priorityCeiling` and `allowClusterEgress`. `statusDetail: Redacted` hides nodes, slices and holders from a policy's status, sends events naming nodes to the PureLB namespace, and leaves the group's addresses out of per-address metrics. `onRevocation` says what happens when a policy stops being allowed.
+`spec.egress.tenancy` on a ServiceGroup limits what namespaces can do: `maxEgressesPerNamespace`, `priorityCeiling` and `allowClusterEgress`. `statusDetail: Redacted` hides nodes and holders from a policy's status (no policy's status lists each node's slices: they're in the address's EgressEndpoints), sends events naming nodes to the PureLB namespace, and leaves the group's addresses out of per-address metrics. `onRevocation` says what happens when a policy stops being allowed.
 
 ## Encryption
 
