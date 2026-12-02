@@ -184,6 +184,16 @@ static __noinline int record_frag(struct scratch *s)
 	return 0;
 }
 
+// A first fragment that leaves untranslated (its destination isn't egress,
+// a FailOpen policy without a slot) leaves a record with no slot, so its
+// later fragments pass after it instead of dropping as untracked.
+static __noinline int record_pass_frag(struct scratch *s)
+{
+	s->slot = 0;
+	__builtin_memset(s->n, 0, 16);
+	return record_frag(s);
+}
+
 // ---- MSS ---------------------------------------------------------------------
 
 // One TCP option per call: clamps an MSS option to s->mss in the packet. The
@@ -657,8 +667,11 @@ static __noinline int pod_out_sel(struct __sk_buff *skb, struct scratch *s)
 		}
 	} else {
 		r = pod_out_new(skb, s);
-		if (r != POD_NEW_OK)
+		if (r != POD_NEW_OK) {
+			if (r == TCX_NEXT && s->f.frag == 1)
+				record_pass_frag(s);
 			return r;
+		}
 	}
 	s->mss = s->sl.mss;
 	if (s->sl.target == TARGET_PROHIBIT) {
