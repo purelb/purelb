@@ -90,6 +90,7 @@ move the pod between nodes.
 
 from __future__ import annotations
 
+import datetime
 import ipaddress
 import json
 import os
@@ -1234,6 +1235,53 @@ BURST_PER_POD = 0.04
 # half of a burst of selected and unselected pods together.
 BURST_P90_LE, BURST_ALL_LE = "1", "2.5"
 MIXED_ADDS = 25
+# The burst's gate (user 2026-12-03, replacing the 1 s and 2.5 s bounds,
+# now reported): PureLB's share of its pods' start, the plugin's ADD time
+# over the runtime's sandbox time, both from the node's containerd journal.
+# A burst's ADDs queue behind the primary CNI's, so absolute times grade
+# the CNI (M5: Calico eBPF 0.2%, Flannel 5.1%).
+ADD_SHARE_MAX = 0.10
+GO_UNITS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 1e-3, "us": 1e-6, "µs": 1e-6, "ns": 1e-9}
+
+
+def go_duration(s: str) -> float:
+    """A Go time.Duration's String() in seconds."""
+    return sum(float(v) * GO_UNITS[u] for v, u in re.findall(r"([\d.]+)(h|ms|m|s|us|µs|ns)", s))
+
+
+def add_share(journal: str, names: List[str]) -> Optional[Dict[str, float]]:
+    """PureLB's share of the sandbox time of the pods `names`, from a
+    containerd journal (journalctl -o short-iso-precise): the plugin's
+    "pod admitted" durations over the RunPodSandbox times (start to
+    returns), for the pods with both; and the most plugin ADDs in flight
+    at once. None when no pod has both."""
+    def at(s: str) -> datetime.datetime:
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    want, start, sandbox, plugin = set(names), {}, {}, {}
+    for ln in journal.splitlines():
+        m = re.search(r'RunPodSandbox for &PodSandboxMetadata\{Name:([^,]+),', ln)
+        if m and m.group(1) in want:
+            t = at(re.search(r'time="([^"]+)"', ln).group(1))
+            if "returns sandbox id" in ln and m.group(1) in start:
+                sandbox[m.group(1)] = (t - start[m.group(1)]).total_seconds()
+            elif " returns " not in ln and " failed" not in ln:
+                start[m.group(1)] = t
+            continue
+        m = re.search(r'"duration":"([^"]+)".*"msg":"pod admitted".*"pod":"[^/"]+/([^"]+)"', ln)
+        if m and m.group(2) in want:
+            end = at(ln.split()[0])
+            plugin[m.group(2)] = (end - datetime.timedelta(seconds=go_duration(m.group(1))), end)
+    pods = sorted(set(sandbox) & set(plugin))
+    if not pods:
+        return None
+    adds = sum((plugin[p][1] - plugin[p][0]).total_seconds() for p in pods)
+    total = sum(sandbox[p] for p in pods)
+    in_flight = peak = 0
+    for _, step in sorted([(plugin[p][0], 1) for p in pods] + [(plugin[p][1], -1) for p in pods]):
+        in_flight += step
+        peak = max(peak, in_flight)
+    return {"pods": len(pods), "share": adds / total, "add_mean": adds / len(pods), "sandbox_mean": total / len(pods),
+            "in_flight": peak}
 
 
 def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[str, str], env: Env,
@@ -1255,10 +1303,13 @@ def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[st
     burst passes unclassified because its ADD beat the agent's pod watch.
 
     The fast path (fast-path design rev 3, user 2026-11-23): a burst's pods
-    are tagged by pod passes, not full applies, so its ADDs are answered at
-    the 90th percentile within 1 s and every one within 2.5 s, the selected
-    half of a mixed burst too; a full apply after a pod pass repairs nothing
-    of its pods. The 30 s reconcile waits while pods are bound to the node
+    are tagged by pod passes, not full applies; a full apply after a pod
+    pass repairs nothing of its pods. A burst's ADDs queue behind the
+    primary CNI's, so its gate is PureLB's share of its pods' start (user
+    2026-12-03): the plugin's ADD time at most 10% of the runtime's sandbox
+    time, from the node's containerd journal, for the burst and the
+    selected half of a mixed burst; the 90% within 1 s and every ADD within
+    2.5 s it replaced are reported, with the most ADDs in flight at once. The 30 s reconcile waits while pods are bound to the node
     without an address (user 2026-11-24), so no mixed ADD waits behind a
     full apply. Reported: the pods each kind of run tagged, the full applies
     (the reconcile's apart), the ADDs that waited behind a full apply, the
@@ -1306,6 +1357,27 @@ def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[st
     def delta(a: Dict[str, float], b: Dict[str, float]) -> Dict[str, float]:
         return {k: b[k] - a[k] for k in a}
 
+    runtime = cluster.core.read_node(n).status.node_info.container_runtime_version
+
+    def node_now() -> str:
+        """The node's clock, as journalctl --since reads it."""
+        return ssh(node_ips[n], "date '+%Y-%m-%d %H:%M:%S'").strip()
+
+    def share(what: str, since: str, names: List[str]) -> None:
+        """The gate: PureLB's share of the pods' sandbox time."""
+        if not runtime.startswith("containerd://"):
+            print(f"GATE cni_add_share_{what} on {n}: skipped: the runtime is {runtime}; the share is read from containerd's journal")
+            return
+        journal = ssh(node_ips[n], f"sudo journalctl -u containerd --no-pager -o short-iso-precise --since {shlex.quote(since)}"
+                      " | grep -E 'RunPodSandbox for|\"pod admitted\"' || true", check=False)
+        s = add_share(journal, names)
+        assert s, f"{n}: none of the {what}'s ADDs and sandboxes in containerd's journal since {since}"
+        print(f"GATE cni_add_share_{what} {s['share']:.4f} of {s['pods']} pods' sandbox time on {n} in PureLB's ADD "
+              f"(budget {ADD_SHARE_MAX}; ADD mean {s['add_mean'] * 1000:.0f} ms, sandbox mean {s['sandbox_mean']:.2f} s, "
+              f"at most {s['in_flight']} ADDs in flight)")
+        assert s["share"] <= ADD_SHARE_MAX, \
+            f"{n}: PureLB's ADD took {s['share']:.1%} of the {what}'s sandbox time, over {ADD_SHARE_MAX:.1%}"
+
     def gone(names: List[str]) -> None:
         for name in names:
             try:
@@ -1339,7 +1411,7 @@ def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[st
             f"{n}: {slow:.0f} of {d['count']:.0f} ADDs over {SERIAL_LE} s, {behind:.0f} of them behind a full apply"
         assert d[burst_le] == d["count"], f"{n}: {d['count'] - d[burst_le]:.0f} serial ADDs took over {burst_le} s"
 
-        before = adds()
+        before, since = adds(), node_now()
         for name in burst:
             cluster.core.create_namespaced_pod(NS, pod(name))
         wait_until(lambda: all(running(cluster, NS, x) for x in burst), timeout=300, interval=3,
@@ -1356,17 +1428,17 @@ def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[st
         report("burst", d)
         assert d["by_pod"] > 0, f"{n}: no pod pass tagged a pod of the burst"
         assert d["repairs"] == 0, f"{n}: a full apply repaired {d['repairs']:.0f} pod devices a pod pass had tagged"
-        assert d[BURST_P90_LE] >= 0.9 * d["count"], \
-            f"{n}: {d[BURST_P90_LE]:.0f} of {d['count']:.0f} burst ADDs within {BURST_P90_LE} s, want 90%"
-        assert d[BURST_ALL_LE] == d["count"], \
-            f"{n}: {d['count'] - d[BURST_ALL_LE]:.0f} burst ADDs took over {BURST_ALL_LE} s"
+        print(f"GATE cni_add_burst_{BURST_ADDS}_within_{BURST_P90_LE}s {d[BURST_P90_LE] / max(d['count'], 1):.3f} of "
+              f"{d['count']:.0f} ADDs on {n} (reported; was 0.9), {d['count'] - d[BURST_ALL_LE]:.0f} over {BURST_ALL_LE} s "
+              "(reported; was 0)")
+        share("burst", since, burst)
 
         # Selected and unselected pods together: the selected ones' ADDs as
         # fast. The histogram doesn't tell them apart, but an unselected
         # pod's ADD needs no device read (answered in milliseconds, measured):
         # those within 1 s less the unselected pods are the selected ones'.
         gone(serial + burst)
-        before = adds()
+        before, since = adds(), node_now()
         for a, b in zip(mixed, free):
             cluster.core.create_namespaced_pod(NS, pod(a))
             cluster.core.create_namespaced_pod(NS, pod(b, app="egress-e2e-free"))
@@ -1375,7 +1447,8 @@ def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[st
         d = delta(before, adds())
         selected_fast = d[BURST_P90_LE] - len(free)
         print(f"GATE cni_add_mixed_{len(mixed)}+{len(free)} {selected_fast / len(mixed):.3f} of the {len(mixed)} selected ADDs "
-              f"on {n} within {BURST_P90_LE} s, {d['count'] - d[BURST_ALL_LE]:.0f} over {BURST_ALL_LE} s")
+              f"on {n} within {BURST_P90_LE} s (reported; was 0.9), {d['count'] - d[BURST_ALL_LE]:.0f} over {BURST_ALL_LE} s "
+              "(reported; was 0)")
         report("mixed", d)
         assert d["pass"] == 0, f"{n}: {d['pass']:.0f} ADDs passed unclassified"
         assert d["repairs"] == 0, f"{n}: a full apply repaired {d['repairs']:.0f} pod devices a pod pass had tagged"
@@ -1383,9 +1456,7 @@ def test_cni_add_on_an_active_slice_is_quick(cluster: Cluster, node_ips: Dict[st
         # (user 2026-11-24): none of the burst's ADDs waits behind it.
         assert d["waited_full"] == 0, \
             f"{n}: {d['waited_full']:.0f} ADDs waited behind a full apply ({d['reconcile']:.0f} reconcile) while pods started"
-        assert selected_fast >= 0.9 * len(mixed), \
-            f"{n}: {selected_fast:.0f} of {len(mixed)} selected ADDs within {BURST_P90_LE} s, want 90%"
-        assert d[BURST_ALL_LE] == d["count"], f"{n}: {d['count'] - d[BURST_ALL_LE]:.0f} ADDs took over {BURST_ALL_LE} s"
+        share("mixed", since, mixed)
     finally:
         gone(serial + burst + mixed + free)
 
@@ -4424,7 +4495,10 @@ def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_i
     the router never sees the pod's traffic from the node's address or the
     pod's own, only from the policy's; purelb-cni chains the plugin again;
     the pod's new sandbox went through the plugin (recorded, not reported);
-    its traffic leaves from the address again."""
+    its traffic leaves from the address again. A sandbox started in the CNI
+    boot window (its CNI rewrote its configuration list without the plugin;
+    design 8.1) has no record: it is reported, and its traffic leaves
+    unclassified only until the agent holds it."""
     workers = [nd.metadata.name for nd in cluster.nodes()
                if "node-role.kubernetes.io/control-plane" not in (nd.metadata.labels or {}) and nd.metadata.name in node_ips]
     if not workers:
@@ -4437,12 +4511,20 @@ def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_i
     talker(cluster, name, NS, n, env.routed_dst4, {"app": "egress-e2e"})
 
     def probed() -> Optional[Dict[str, str]]:
-        return next((json.loads(ln) for ln in agent_log(cluster, n).splitlines()
+        # The latest: an agent container can outlive a change of its CNI's
+        # configuration (natOutgoing), and its first probe with it.
+        return next((json.loads(ln) for ln in reversed(agent_log(cluster, n).splitlines())
                      if '"op":"egressStageProbe"' in ln and '"stage"' in ln), None)
 
     try:
         before = wait_until(lambda: running(cluster, NS, name), timeout=120, description=f"{name} running on {n}")
         restarts = before.status.container_statuses[0].restart_count
+
+        def agent_status() -> Optional[client.V1ContainerStatus]:
+            p = agent_pod(cluster, n)
+            return next((c for c in (p.status.container_statuses or []) if c.name == "lbnodeagent"), None) if p else None
+
+        agent_restarts = agent_status().restart_count
         stage = wait_until(probed, timeout=60, description=f"{n}'s stage")["stage"]
         with router.capture("any", f"tcp dst port 22 and dst host {env.routed_dst4} and not src host {me}",
                             seconds=900) as cap:
@@ -4455,6 +4537,10 @@ def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_i
                                 p.status.container_statuses[0].restart_count > restarts and
                                 p.status.container_statuses[0].ready else None)(running(cluster, NS, name)),
                        timeout=600, interval=5, description=f"{name} running again after the reboot")
+            # EgressNodeState keeps the capability written before the boot:
+            # first the agent's own restart, ready (its caches synced).
+            wait_until(lambda: (lambda c: c and c.restart_count > agent_restarts and c.ready)(agent_status()),
+                       timeout=600, interval=5, description=f"{n}'s agent running again after the reboot")
             wait_until(lambda: egress.capable_nodes(cluster).get(n), timeout=300, interval=5,
                        description=f"{n} egress-capable again")
             time.sleep(20)
@@ -4462,13 +4548,23 @@ def test_a_rebooted_nodes_pod_never_leaves_unclassified(cluster: Cluster, node_i
         syns = router_syns(cap.lines)
         leaks = set(node_ips.values()) | {before.status.pod_ip, after.status.pod_ip}
         stray = sorted({src for src, _, _ in syns if src in leaks})
-        # Antrea rewrites its conflist at boot, so a sandbox can start without
-        # the plugin for some seconds: a window the user accepted (2026-11-03).
-        # It must then be held and reported. Every other CNI closes it.
-        boot_window = "antrea" in cni_chain(ip)[0] and bool(stray)
+        # The CNI boot window (design 8.1; user decisions 2026-10-20 and
+        # 2026-11-03): a CNI that rewrites its conflist at boot without the
+        # plugin lets a sandbox start without it, until purelb-cni chains it
+        # again (Antrea about 7 s, Calico's install-cni about 25 ms). /run is
+        # emptied at boot and refused sandboxes leave no record, so no record
+        # of the pod means its running sandbox bypassed the plugin. It must
+        # then be reported, and its traffic leave unclassified only until
+        # the agent holds it.
+        boot_window = not records_of(ip, name)
         # The router's lines, with its timestamps: when, against the reboot.
         when = [ln for ln in cap.lines if any(f" {s}." in ln for s in stray)][:10]
         assert boot_window or not stray, f"through the reboot the pod's SYNs left from {stray}, not only {env.r4}: {when}"
+        if stray:
+            first = next(i for i, (src, _, _) in enumerate(syns) if src in leaks)
+            back = next((i for i, (src, _, _) in enumerate(syns) if i > first and src == env.r4), len(syns))
+            assert not any(src in leaks for src, _, _ in syns[back:]), \
+                f"the pod's SYNs left unclassified again after it was held: {when}"
         assert any(src == env.r4 for src, _, _ in syns[-20:]), f"the pod's traffic not back on {env.r4}: {syns[-5:]}"
         assert PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), f"{n}: the plugin not chained again"
         reported = [e for e in unrecorded_events(cluster, NS, name)
