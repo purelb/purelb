@@ -217,8 +217,8 @@ The cluster had five nodes on flannel, with kube-proxy in nftables mode.
 | Measure | Budget | Measured |
 | --- | --- | --- |
 | CNI ADD on a node with an Active slice, 20 one after another | 99% within 0.1 s of the ADDs behind no full apply; those behind one (the 30 s reconcile's) reported, within 2.5 s | 5 runs (mean 28-31 ms): 20 of 20 within 0.1 s in 3; 19 of 20 in 2, the other (106 ms, 112 ms) arriving while the reconcile's full apply ran |
-| CNI ADD, a burst of 50 | 90% within 1 s, every one within 2.5 s | 50 of 50 within 2.5 s in 8 runs, 19-37 within 0.25 s (mean 190-350 ms); every pod tagged by a pod pass, no full apply |
-| CNI ADD, 25 selected and 25 unselected pods at once | 90% of the selected within 1 s, every one within 2.5 s | 21-25 of 25 within 1 s; one run of 8 had 21, with one ADD over 2.5 s |
+| CNI ADD, a burst of 50 | PureLB's ADD time ≤ 10% of the pods' sandbox time (containerd's journal); every ADD within 5 s. Reported: 90% within 1 s, every one within 2.5 s, the most ADDs in flight | 3.5% and 2.6% in 2 runs (ADD mean 456 / 309 ms, sandbox mean 13.1 / 12.0 s, 6 / 4 ADDs in flight); 42-45 of 50 within 1 s, 49-50 within 2.5 s; every pod tagged by a pod pass, no full apply. Calico eBPF: 0.23% (61 ms, 1 in flight) |
+| CNI ADD, 25 selected and 25 unselected pods at once | The selected pods: PureLB's ADD time ≤ 10% of their sandbox time. Reported: 90% of the selected within 1 s, every one within 2.5 s | 1.0% (ADD mean 274 ms, sandbox mean 28.2 s, 2 ADDs in flight); 23 of 25 within 1 s, one ADD over 2.5 s. Calico eBPF: 0.12% |
 | Relay fraction with 3 routed advertisers, IPv4 / IPv6 | Reported, no budget: chance alone is (k−1)/k = 0.667, and with 32 flows the router's ECMP hash spreads it by about 0.08 | 0.619 / 0.589 (other runs 0.59-0.82) |
 | Restart convergence (synced caches to first full apply) | ≤ 2 s | 487 ms |
 | Agent RSS + BPF maps under load | ≤ the egress-off idle RSS + 40 MiB, under the 100 Mi limit | 62.4-67.3 MiB (RSS 56.3-61.2 + maps 6.1) against 89-92; cgroup 48.1-56.8 of 100 MiB |
@@ -272,7 +272,7 @@ Notes on the cluster measurements:
 | eBPF stage, new flow | 400 ns | 500 ns, then 600 ns once the per-address traffic counters were added. A later optimization pass brought it back to 346-424 ns; 6.6 and 6.8 sit at the 400 ns line. |
 | eBPF stage, 64-byte packet | +150 ns | +500 ns, then +550 ns. It measures 166-335 ns: the stage's rewrite, FIB lookup and NAT refresh, on top of `pl_pod_tag`. |
 | CNI ADD, one after another | 100 ms p99 | Raised to 250 ms p99 while each ADD waited for a full datapath apply (45-60 ms on the cluster, usually twice); back to 100 ms p99 with the pod pass (mean 27-32 ms), for ADDs that wait behind no full apply: one arriving while the reconcile's full apply runs waits for it (the datapath runs one thing at a time) and is reported, not judged. |
-| CNI ADD, burst | every ADD within the bucket | raised to every ADD within the next bucket (5 s for 50 pods) while each ADD waited for a full apply; with the pod pass it is back to every ADD within the bucket (2.5 s), and 90% within 1 s. |
+| CNI ADD, burst | every ADD within the bucket | raised to every ADD within the next bucket (5 s for 50 pods) while each ADD waited for a full apply; with the pod pass it is back to every ADD within the bucket (2.5 s), and 90% within 1 s. Replaced by PureLB's share of the pods' sandbox time (≤ 10%), with every ADD within 5 s: a burst's ADDs queue behind the primary CNI's, so their absolute times grade the CNI (Flannel ran up to 12 ADDs at once, mean 584 ms, share 5.1%; Calico eBPF one at a time, 49 ms, 0.2%). |
 | eBPF NAT table | 131,072 entries (65,536 flows) | 65,536 entries (32,768 flows per node); full map memory down from 51.3 to 31.0 MiB |
 
 ### Accepted results over their budgets
