@@ -13,6 +13,14 @@ supersedes this page and installs v0.17.0 directly.
 
 ## Read this first
 
+**Kubernetes 1.31 or newer is required, egress or not.** The v0.17.0 CRDs,
+including the LBNodeAgent CRD every install uses, validate addresses and
+networks with the CEL IP and CIDR functions, which earlier API servers reject.
+Upgrade Kubernetes first. **On Calico**, set IPv6 node-address autodetection to
+`canReach` or `cidrs` before upgrading: `interface` and `firstFound` can adopt
+PureLB's IPv6 addresses as a node's own (see [Calico node
+addresses]({{< relref "/docs/installation/prerequisites#calico-node-addresses" >}})).
+
 This release adds [egress]({{< relref "/docs/configuration/egress" >}}), idle until an LBNodeAgent enables it. Apply the CRDs before upgrading the agents. Enabling it needs its hostPaths and DaemonSet, which `install-<version>.yaml` and the chart's `egress.enabled` (off by default) add; use `install-noegress-<version>.yaml` to leave them out. A local pool's down-link subnets now leave the node's Lease, with hold-downs, so an address moves off a link that's down.
 
 **v0.17.0 changes the `v2` API in place.** There is no version bump and no
@@ -259,6 +267,41 @@ While the rollout is in progress, an old v0.2.4 pod cannot write an unhealthy
 node's BGPNodeStatus against the new CRD (`healthy` is now required); this
 clears as each pod is replaced.
 
+## Egress, and changes that apply without it
+
+[Egress]({{< relref "/docs/configuration/egress" >}}) is beta in v0.17.0 and
+does nothing until an LBNodeAgent sets `spec.egress.enabled`. What changes
+for an upgrade:
+
+- **Install files.** `install-<version>.yaml` now includes egress's RBAC,
+  hostPaths and the `purelb-cni` DaemonSet. For PureLB and k8gobgp without
+  it, switch to `install-noegress-<version>.yaml` (CRDs:
+  `install-crds-noegress-<version>.yaml`). The `-nobgp` files leave egress
+  out as well.
+- **Helm.** `egress.enabled` defaults to `false`, so a chart upgrade adds
+  nothing of egress but its CRDs (Helm always installs `crds/`, and never
+  upgrades them: apply `install-crds-<version>.yaml` yourself).
+- **The chart checks the CRDs.** Every PureLB CRD now carries its release
+  (`purelb.io/crd-version`); `helm upgrade` stops before changing anything if
+  an installed CRD is from another release. CRDs from v0.16.x have no stamp,
+  so apply the v0.17.0 CRDs before `helm upgrade`. The allocator and agents
+  report a stale CRD in `purelb_crd_stale` and a Warning event, and keep
+  running; their ClusterRoles gain `get` on PureLB's own
+  `customresourcedefinitions` (by `resourceNames`).
+- **Lease traffic gets its own priority.** A FlowSchema,
+  `purelb-lbnodeagent-leases`, puts the agents' Lease requests in the
+  built-in `leader-election` priority level, and the election uses its own
+  client and rate limiter, so a busy API server can't delay renewals behind
+  other requests.
+- **A link that goes down takes its subnets out of the node's Lease** after
+  2 s, and back in after it has been up 10 s (`PURELB_LINK_DOWN_HOLDDOWN`,
+  `PURELB_LINK_UP_HOLDDOWN`), so a local address moves off a dead link
+  instead of staying until the Lease expires. This applies to every local
+  pool.
+- **Helm: the lbnodeagent container's root filesystem is read-only**, as it
+  already was in the manifests. A values override that sets it explicitly is
+  unaffected.
+
 ## Address guard, and changes that apply without it
 
 v0.17.0 adds the [address guard]({{< relref "/docs/configuration/address-guard" >}}):
@@ -314,6 +357,12 @@ Rolling back needs nothing for the guard: it detaches when the v0.17.0 agent
 exits, and an older agent ignores the field.
 
 ## Rolling back to v0.16.x
+
+**If any LBNodeAgent enables egress, turn it off first** and wait until no
+node reports it programmed ([Turning it
+off]({{< relref "/docs/configuration/egress#turning-it-off" >}})). v0.16.x
+can't remove egress's programs and CNI chain entry, and a manifest install
+can't refuse the downgrade.
 
 Reinstall the v0.16.x CRDs and workloads.
 
