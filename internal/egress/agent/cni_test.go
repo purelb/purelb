@@ -390,6 +390,14 @@ func TestCNISocket(t *testing.T) {
 	assert.Equal(t, cnisock.ResultPass, call(cnisock.Request{Op: cnisock.OpAdd, ContainerID: "c-u", Namespace: "web", Name: "unknown",
 		UID: "u-u", IPs: []string{"10.1.0.8"}}).Result, "not known, and no FailClosed policy covers its namespace")
 
+	// Until a probe reports, the node's stage is Unprobed, not left out.
+	eventually(t, "Unprobed", func() string {
+		if ns := f.nodeState(); ns != nil && ns.Status.Capability != nil {
+			return ns.Status.Capability.PodNodeStage
+		}
+		return ""
+	}, "the stage before a probe")
+
 	// The stage probe's report (design 6.1): only from the sandbox asked.
 	// Classified by mark from then on, and reported.
 	assert.Contains(t, call(cnisock.Request{Op: cnisock.OpProbe, ContainerID: "c-b", Namespace: "web", Name: "b",

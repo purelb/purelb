@@ -381,9 +381,7 @@ func traceAddress(ctx context.Context, c *clients, r *traceResult, p *policyOf, 
 		r.Notes = append(r.Notes, "no EgressNodeState for "+node+": egress isn't enabled there")
 		return nil
 	}
-	if state.Status.Capability != nil {
-		r.Stage = state.Status.Capability.PodNodeStage
-	}
+	r.Stage = podStage(state)
 	eps, err := listTyped[purelbv2.EgressEndpoints](ctx, c, gvrEgressEndpoints, purelbNamespace)
 	if err != nil {
 		return err
@@ -449,12 +447,21 @@ func traceLiveNodes(ctx context.Context, c *clients, r *traceResult) {
 			nodes = append(nodes, h)
 		}
 	}
+	states, err := listTyped[purelbv2.EgressNodeState](ctx, c, gvrEgressNodeStates, "")
+	if err != nil {
+		r.Notes = append(r.Notes, "live: "+err.Error())
+	}
 	for _, n := range nodes {
 		role := "holder"
 		if n == r.Node {
 			role = "pod node"
 		}
-		l := traceLive{Node: n, Role: role}
+		l := traceLive{Node: n, Role: role, Stage: "Unprobed"}
+		for i := range states {
+			if states[i].Name == n {
+				l.Stage = podStage(&states[i])
+			}
+		}
 		for i := range pods.lbnodeagent {
 			if p := &pods.lbnodeagent[i]; p.Spec.NodeName == n {
 				if rep, err := runDiag(ctx, c, p); err != nil {
@@ -472,7 +479,6 @@ func traceLiveNodes(ctx context.Context, c *clients, r *traceResult) {
 // fillLive picks the flow's address out of a node's report, naming the owner
 // of the slice its ports are in by node when the report's nodes include it.
 func fillLive(l *traceLive, rep *diagreport.Report, addr, ports string) {
-	l.Stage = rep.Stage
 	for i := range rep.Addresses {
 		a := &rep.Addresses[i]
 		if a.Address != addr {
@@ -541,7 +547,9 @@ func renderTrace(r *traceResult) {
 
 // egressDump is one node's dump: its datapath and what it reports in the API.
 type egressDump struct {
-	Node       string                        `json:"node"`
+	Node string `json:"node"`
+	// Stage is the node's pod stage as its agent reports it (podStage).
+	Stage      string                        `json:"stage"`
 	Conditions []metav1.Condition            `json:"conditions,omitempty"`
 	Faults     []purelbv2.EgressAddressFault `json:"addressFaults,omitempty"`
 	Datapath   *diagreport.Report            `json:"datapath,omitempty"`
@@ -600,10 +608,11 @@ func runDump(ctx context.Context, c *clients, node string) ([]egressDump, error)
 		if node != "" && p.Spec.NodeName != node {
 			continue
 		}
-		d := egressDump{Node: p.Spec.NodeName}
+		d := egressDump{Node: p.Spec.NodeName, Stage: "Unprobed"}
 		for i := range states {
 			if states[i].Name == d.Node {
 				d.Conditions, d.Faults = states[i].Status.Conditions, states[i].Status.AddressFaults
+				d.Stage = podStage(&states[i])
 			}
 		}
 		if rep, err := runDiag(ctx, c, &p); err != nil {
@@ -639,7 +648,7 @@ func renderDump(dumps []egressDump) {
 			fmt.Println("  no egress datapath")
 			continue
 		}
-		fmt.Printf("  stage %s, %d NAT flows, %d pod devices\n", rep.Stage, rep.NATFlows, len(rep.PodDevices))
+		fmt.Printf("  stage %s, %d NAT flows, %d pod devices\n", d.Stage, rep.NATFlows, len(rep.PodDevices))
 		names := map[uint64]string{}
 		for _, ds := range dumps {
 			names[diagreport.NodeID(ds.Node)] = ds.Node
@@ -973,4 +982,14 @@ func endpointsOf(ep *purelbv2.EgressEndpoints, policies []policyOf, target strin
 		}
 	}
 	return false
+}
+
+// podStage is a node's pod stage as its agent reports it: Netfilter, EBPF
+// or Unprobed. An agent from before Unprobed leaves the field out until its
+// stage probe reports, which means the same.
+func podStage(st *purelbv2.EgressNodeState) string {
+	if st != nil && st.Status.Capability != nil && st.Status.Capability.PodNodeStage != "" {
+		return st.Status.Capability.PodNodeStage
+	}
+	return "Unprobed"
 }
