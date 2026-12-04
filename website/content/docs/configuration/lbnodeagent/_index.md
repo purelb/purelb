@@ -31,8 +31,10 @@ spec:
 
 Value | Behavior
 ------|--------
-`default` | Use the interface with the lowest-cost default route (recommended)
+`default` | Use the interface of the lowest-metric default route in the **main** routing table (recommended)
 Regex pattern | Match interface names (e.g., `^eth[12]$`)
+
+`default` reads only the main table: a default route in another table, such as one added for source-based policy routing, is ignored. With a regex, the node advertises the subnets of every matching interface, and each address goes on one of them: the first, in name order, whose subnet contains it.
 
 > [!WARNING]
 > Regex matching is **unanchored**: the pattern `eth` matches `veth1a2b3c` and every other name containing "eth". Always anchor your pattern (`^eth1$`, `^(eth1|eth2)$`) — an under-anchored regex on a busy node pulls pod and bridge interfaces into subnet detection, and the selected interface list is logged at info level when it changes so this is visible in the agent logs.
@@ -65,6 +67,8 @@ spec:
     - bond0
 ```
 
+On a multi-NIC node with policy routing, name the interfaces in a `localInterface` regex instead, such as `^(eth1|eth2)$`. With `default`, which NIC counts as the default depends on the main table's route metrics: if they change, `interfaces` can end up naming the default interface again and the other NIC's subnet drops out of the election, with no warning.
+
 ## Node Selection (nodeSelector)
 
 By default an LBNodeAgent resource applies to every node. The optional `nodeSelector` (a standard Kubernetes label selector) scopes it to matching nodes, enabling per-node-group configuration — the natural pattern for clusters with heterogeneous NIC naming or a few special multi-NIC nodes: one catch-all `default` resource plus a scoped override.
@@ -79,6 +83,8 @@ metadata:
 spec:
   local:
     localInterface: default
+    addressGuard:
+      mode: enforce
 ---
 # Override for the dual-homed node(s)
 apiVersion: purelb.io/v2
@@ -89,11 +95,45 @@ metadata:
 spec:
   nodeSelector:
     matchLabels:
-      example.com/dual-homed: "true"
+      dual-homed: "true"
   local:
-    localInterface: default
-    interfaces:
-    - eth2
+    localInterface: '^(eth1|eth2)$'
+    addressGuard:          # repeated: nothing is inherited from the catch-all
+      mode: enforce
+```
+
+On the nodes it selects, an override's `local` block replaces the catch-all's whole `local` block: nothing in it is merged. Repeat every `local` setting those nodes need, such as `addressGuard`, `garpConfig` or `addressConfig`; without the `addressGuard` above, the guard would be off on the dual-homed nodes. `spec.egress` is chosen separately, so an override without it keeps the catch-all's egress.
+
+### Labelling nodes
+
+A `nodeSelector` matches labels on Node objects. Set the label with `kubectl label`:
+
+```sh
+kubectl label node node-3 dual-homed=true
+```
+
+List which nodes carry it:
+
+```sh
+kubectl get nodes -l dual-homed=true
+```
+
+Remove it with a trailing `-`:
+
+```sh
+kubectl label node node-3 dual-homed-
+```
+
+The agent applies a label change at its next re-sync (see **Label evaluation** below). To apply it now, restart the agent on that node:
+
+```sh
+kubectl -n purelb-system delete pod -l component=lbnodeagent --field-selector spec.nodeName=node-3
+```
+
+To see which LBNodeAgent each node uses:
+
+```sh
+kubectl purelb election -o json | jq -r '.nodes[] | "\(.name)\t\(.config.agent)"'
 ```
 
 **Precedence** when multiple resources match a node: a resource with a specific selector beats a catch-all (`nodeSelector` absent **or** empty `{}` — both match all nodes); remaining ties are broken by namespace/name sort order, first wins. Ignored matches are logged and receive a Warning Event, visible in `kubectl describe lbnodeagent`.
@@ -114,6 +154,7 @@ Announcing a VIP on a NIC that does **not** hold the node's default route works 
 
 - Reply traffic follows the default route out the *other* NIC (asymmetric routing). With strict reverse-path filtering (`rp_filter=1`, the RHEL-family default) the kernel drops the inbound connection on the VIP's NIC before PureLB's announcement even matters.
 - Fix it with source-based policy routing — route traffic *from* the VIP's subnet via that NIC's gateway — or relax `rp_filter` to loose (`2`) on the announcing NIC. Deployments whose clients are all on the VIP's own subnet are unaffected.
+- `localInterface: default` reads only the main table, so the policy-routing default route in table 250 below doesn't change which NIC it picks. On such nodes, name both NICs in a `localInterface` regex (see [Node Selection](#node-selection-nodeselector)).
 
 Example (netplan, second NIC `eth2` on `192.0.2.0/24`, gateway `.1`; keeps DHCP and demotes eth2's default route so eth1 stays primary):
 

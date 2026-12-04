@@ -163,7 +163,7 @@ Flag | Description
 `--node` | Only this node
 `-o`, `--output` | `json` or `yaml`
 
-The node's conditions that are False and its faults, then what the kernel has: pod stage, NAT flow count, pod devices, each address with its slice owners and traffic, slots, and with `-o json` packet counts by reason. Needs the same `pods/exec` access as `trace --live`.
+The node's conditions that are False and its faults, its pod stage as its agent reports it (`Unprobed` until a selected pod starts there), then what the kernel has: NAT flow count, pod devices, each address with its slice owners and traffic, slots, and with `-o json` packet counts by reason. Needs the same `pods/exec` access as `trace --live`.
 
 ## egress cleanup
 

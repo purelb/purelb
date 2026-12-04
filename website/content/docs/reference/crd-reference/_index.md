@@ -22,6 +22,7 @@ Field | Type | Required | Description
 `namespaces` | []string | No | Service namespaces this ServiceGroup serves. Empty means all. Several ServiceGroups may serve one namespace
 `enforceNamespaces` | bool | No | Make `namespaces` a boundary rather than a default. Requires a non-empty `namespaces`
 `namespaceDefault` | bool | No | Which ServiceGroup an unannotated Service gets, where several serve one namespace. Requires a non-empty `namespaces`
+`egress` | [ServiceGroupEgressSpec](#servicegroupegressspec) | No | Lets this group's pools serve Egress and ClusterEgress policies, and bounds what they may do. Absent, egress is refused
 
 Exactly one of `local`, `remote` or `external` must be specified.
 
@@ -66,6 +67,35 @@ Field | Type | Required | Description
 `subnet` | string | Yes | CIDR of the containing network (`192.168.1.0/24`). All pool addresses must be within this subnet.
 `aggregation` | string | No | Address mask override. `"default"` uses subnet mask. Explicit values like `"/32"` or `"/128"` create host routes.
 
+### ServiceGroupEgressSpec
+
+`spec.egress`. A policy that asks for something the group doesn't allow reports `Contained=False`. See [Egress]({{< relref "/docs/configuration/egress" >}}).
+
+Field | Type | Default | Description
+------|------|---------|------------
+`allowed` | bool | `false` | Serve egress. `false` refuses new policies and withdraws existing ones
+`allowSharedServiceAddress` | bool | `false` | Permit a policy's `serviceRef`, which gives pods a LoadBalancer Service's address
+`affinityModes` | []string | `[Hash, PerPod, Inherit]` | The `affinity.mode` values a policy may use
+`helpers` | []string | | The conntrack helpers a policy may request: `SIP`, `FTP`, `H323`. Absent, none
+`announcerNodeSelector` | LabelSelector | | The nodes that announce (local pools) or advertise (routed pools) egress addresses. Absent, every egress-capable node
+`preferPodNodes` | bool | `false` | Local pools prefer nodes holding an Active slice
+`sliceSize` | int | `4096` | Ports per slice when a policy sets no `ports.sliceSize`: 64 to 16,384, a power of two
+`reserveSlices` | int | `4` | Unassigned slices each address keeps ready for new nodes, as free slices allow. 0 to 64
+`releaseQuarantine` | duration | `"1h"` | How long a released address is held before reuse. 0s to 720h
+`tenancy` | [EgressTenancy](#egresstenancy) | | What the namespaces using this group may do
+
+### EgressTenancy
+
+`spec.egress.tenancy`.
+
+Field | Type | Default | Description
+------|------|---------|------------
+`allowClusterEgress` | bool | `true` | ClusterEgress policies may use this group
+`priorityCeiling` | int | `999` | Clamps the `priority` of namespaced Egresses. 0 to 999
+`statusDetail` | string | `"Full"` | `Redacted` hides nodes, slices and holders in status, sends events naming nodes to the PureLB namespace, and leaves the group's addresses out of per-address metrics
+`onRevocation` | string | `"Withdraw"` | When a policy stops being allowed: `Withdraw` or `RetainUntilDelete`
+`maxEgressesPerNamespace` | int | | Egresses per namespace. Counts policies, not addresses. Absent, unlimited
+
 ### ServiceGroupStatus
 
 Field | Type | Description
@@ -97,6 +127,7 @@ Field | Type | Description
 ------|------|------------
 `nodeSelector` | metav1.LabelSelector | Limits which nodes this resource applies to. Absent or empty = all nodes (catch-all). When multiple resources match a node: specific selector beats catch-all, then namespace/name sort order. See [Node Selection]({{< relref "/docs/configuration/lbnodeagent#node-selection-nodeselector" >}}).
 `local` | LBNodeAgentLocalSpec | Local announcer configuration
+`egress` | [LBNodeAgentEgressSpec](#lbnodeagentegressspec) | Enables egress on the selected nodes. Absent or disabled, the nodes are exactly as without egress
 
 ### LBNodeAgentLocalSpec
 
@@ -147,6 +178,22 @@ Field | Type | Default (local) | Default (dummy) | Description
 `preferredLifetime` | int (seconds) | Same as `validLifetime` | `0` | Preferred lifetime. Must be <= `validLifetime`.
 `noPrefixRoute` | bool | `true` | `false` | Prevent kernel from creating a prefix route for the address.
 
+### LBNodeAgentEgressSpec
+
+`spec.egress`. See [Egress]({{< relref "/docs/configuration/egress" >}}).
+
+Field | Type | Default | Description
+------|------|---------|------------
+`enabled` | bool | `false` | `false` leaves the node exactly as without egress
+`excludedNetworks` | []string | | CIDRs egress leaves alone, added to the detected cluster networks. At most 64
+`podNetworks` | []string | | Pod CIDRs discovery can't see. At most 64
+`tunnelEncapsulation` | string | `"Auto"` | `Auto` (L3 where the kernel supports it), `L3` or `L2`. Every node must agree
+`tunnelPort` | int | `6082` | The Geneve UDP port, 1024 to 65535. Must differ from the CNI's
+`markField` | string | | The mark byte: `0x000000ff`, `0x0000ff00`, `0x00ff0000` or `0xff000000`. Unset, a node moves to a free one on a conflict; set, it reports `MarkConflict` instead
+`reservedClusterSlots` | int | `0` | Per-node slots reserved for ClusterEgresses. 0 to 127
+`flowLog` | bool | `false` | Log egress flows, on netfilter-stage nodes
+`snapshotMaxAge` | duration | `"1h"` | How long the CNI plugin trusts the agent's snapshot while the agent is down. 1m to 720h
+
 ### LBNodeAgentStatus
 
 Field | Type | Description
@@ -181,38 +228,7 @@ Field | Type | Description
 `priority` | int | Orders overlapping policies, higher first
 `optOut` | string | `Allowed`: pods annotated `purelb.io/egress: "false"` are excluded. `Denied`: the annotation is ignored
 
-### LBNodeAgentEgressSpec
-
-`spec.egress` on an LBNodeAgent.
-
-Field | Type | Description
-------|------|------------
-`enabled` | bool | `false` leaves the node exactly as without egress
-`excludedNetworks` | []string | Destinations egress leaves alone, added to the detected cluster networks
-`podNetworks` | []string | Pod ranges discovery can't see
-`tunnelEncapsulation` | string | `Auto`, `L3` or `L2`. Every node must agree
-`tunnelPort` | int | The Geneve UDP port. Must differ from the CNI's
-`markField` | string | The mark byte, for example `0x000000ff`. Unset, a node moves to a free one on a conflict; set, it reports `MarkConflict` instead
-`reservedClusterSlots` | int | Per-node slots reserved for ClusterEgresses
-`flowLog` | bool | Log egress flows, on netfilter-stage nodes
-`snapshotMaxAge` | duration | How long the CNI plugin trusts the agent's snapshot while the agent is down
-
-### ServiceGroupEgressSpec
-
-`spec.egress` on a ServiceGroup.
-
-Field | Type | Description
-------|------|------------
-`allowed` | bool | `false` refuses new policies and withdraws existing ones
-`allowSharedServiceAddress` | bool | Permit `serviceRef`
-`affinityModes` | []string | The modes a policy may use
-`helpers` | []string | The helpers a policy may request
-`announcerNodeSelector` | LabelSelector | The nodes that announce or advertise. Absent, every egress-capable node
-`preferPodNodes` | bool | Local pools prefer nodes holding an Active slice
-`sliceSize` | int | Default ports per slice
-`reserveSlices` | int | Unassigned slices each address keeps ready
-`releaseQuarantine` | duration | How long a released address waits before reuse
-`tenancy` | object | `allowClusterEgress`, `priorityCeiling`, `statusDetail`, `onRevocation`, `maxEgressesPerNamespace`
+A policy is served only by a ServiceGroup that allows egress ([ServiceGroupEgressSpec](#servicegroupegressspec)), on nodes whose LBNodeAgent enables it ([LBNodeAgentEgressSpec](#lbnodeagentegressspec)).
 
 ### Status and other kinds
 
