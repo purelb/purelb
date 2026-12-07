@@ -84,9 +84,11 @@ func (r *Reconciler) ownedMembers(ref egress.PolicyRef) []*purelbv2.EgressMember
 
 // latestEndpoints is the newest copy of an EgressEndpoints: the
 // informer's, or the one the allocator's own last write returned while the
-// informer has yet to see it. Planning from it builds on what was written
-// (read-your-writes) instead of failing the write's resourceVersion check
-// and requeueing.
+// informer has yet to see it, or the one being created. Planning from it
+// builds on what was written (read-your-writes) instead of failing the
+// write's resourceVersion check and requeueing; an address being created
+// exists, so busy holds a plan for it until the create finishes instead
+// of creating it again.
 func (r *Reconciler) latestEndpoints(name string) (*purelbv2.EgressEndpoints, bool) {
 	cur, err := r.endpoints.EgressEndpointses(r.namespace).Get(name)
 	if v, ok := r.written.Load(name); ok {
@@ -95,6 +97,9 @@ func (r *Reconciler) latestEndpoints(name string) (*purelbv2.EgressEndpoints, bo
 			return w, true
 		}
 		r.written.Delete(name) // the informer has caught up
+	}
+	if c, ok := r.creating[name]; ok && err != nil {
+		return c, true
 	}
 	return cur, err == nil
 }

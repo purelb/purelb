@@ -159,12 +159,17 @@ func (r *Reconciler) syncEndpoints(run *run, addrs []address) map[string]*purelb
 			}
 			out[name] = want
 			r.creating[name] = want
+			// A new object, whatever was written to one of the name before
+			// (an address released and allocated again): its status is empty.
+			delete(r.lastStatus, "EgressEndpoints/"+name+"/status")
+			var evs onWrite
+			evs.event(r, run.p.ref, nil, run.group, false, false, "AddressAllocated", "%s allocated from ServiceGroup %s", a.ip, run.group.Name)
 			r.write(owner, "EgressEndpoints/"+name, len(spec.Slices) > 0, func(ctx context.Context) error {
 				out, err := client.Create(ctx, want, metav1.CreateOptions{})
 				r.wrote(want.Name, out, err)
+				evs.record(err == nil)
 				return err
 			})
-			r.event(run.p.ref, nil, run.group, false, false, "AddressAllocated", "%s allocated from ServiceGroup %s", a.ip, run.group.Name)
 			continue
 		}
 		if len(cur.Spec.Slices) > 0 && cur.Spec.SliceSize != spec.SliceSize {
@@ -186,7 +191,7 @@ func (r *Reconciler) syncEndpoints(run *run, addrs []address) map[string]*purelb
 		if apiequality.Semantic.DeepEqual(cur.Spec, spec) && apiequality.Semantic.DeepEqual(cur.Labels, lbls) {
 			continue
 		}
-		r.sliceEvents(run, cur, cur.Spec.Slices, spec.Slices)
+		evs := r.sliceEvents(run, cur, cur.Spec.Slices, spec.Slices)
 		upd := cur.DeepCopy()
 		upd.Spec, upd.Labels = spec, lbls
 		out[name] = upd
@@ -194,6 +199,7 @@ func (r *Reconciler) syncEndpoints(run *run, addrs []address) map[string]*purelb
 			func(ctx context.Context) error {
 				out, err := client.Update(ctx, upd, metav1.UpdateOptions{})
 				r.wrote(upd.Name, out, err)
+				evs.record(err == nil)
 				return err
 			})
 	}

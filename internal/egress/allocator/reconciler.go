@@ -71,7 +71,8 @@ const writePrefix = "write:"
 // Reconciler is the allocator's egress controller. Its state belongs to
 // the allocator's queue goroutine, which calls every hook; only the
 // informers' handlers (which just enqueue) and the writer's workers (which
-// just write) run elsewhere.
+// just write, and record the events of the writes that succeed: onWrite)
+// run elsewhere.
 type Reconciler struct {
 	logger    log.Logger
 	alloc     *coreallocator.Allocator
@@ -650,8 +651,10 @@ type writeOwner struct {
 // owner is reconciled again when the backoff ends (writeDone).
 func (r *Reconciler) write(owner, key string, priority bool, w func(context.Context) error) {
 	if f, ok := r.failing[key]; ok && time.Now().Before(f.until) {
-		// Not written: what statusWritten recorded for it isn't so.
+		// Not written: what statusWritten recorded for it isn't so, and
+		// an EgressEndpoints isn't being created.
 		delete(r.lastStatus, key)
+		delete(r.creating, strings.TrimPrefix(key, "EgressEndpoints/"))
 		return
 	}
 	r.writeOwner[key] = writeOwner{key: owner, priority: priority}

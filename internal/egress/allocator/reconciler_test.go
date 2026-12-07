@@ -375,4 +375,5 @@ func TestRefusedWriteBacksOff(t *testing.T) {
 	run(3 * time.Second)
 	assert.Len(t, f.endpoints(t), 1, "written once the refusal ends")
 	assert.Empty(t, f.r.failing, "and the backoff forgotten")
+	assert.Equal(t, 1, countEvents(f.r.recorder.(*recorder).take(), "AddressAllocated"), "recorded once, when written")
 }
