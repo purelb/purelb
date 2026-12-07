@@ -288,6 +288,9 @@ for an upgrade:
   report a stale CRD in `purelb_crd_stale` and a Warning event, and keep
   running; their ClusterRoles gain `get` on PureLB's own
   `customresourcedefinitions` (by `resourceNames`).
+- **From a v0.17.0 release candidate**, apply the v0.17.0 CRDs before the
+  agents too: the API server rejects every EgressNodeState status write from
+  an agent newer than its CRD, so the node's egress status stops updating.
 - **Lease traffic gets its own priority.** A FlowSchema,
   `purelb-lbnodeagent-leases`, puts the agents' Lease requests in the
   built-in `leader-election` priority level, and the election uses its own
