@@ -367,6 +367,12 @@ def default_servicegroup(cluster: Cluster, topo: topology.Topology, lbnodeagent:
     spec: Dict[str, object] = {"local": {"v4pools": v4pools}}
     if v6pools:
         spec["local"]["v6pools"] = v6pools  # type: ignore[index]
+    # The pools are the suite's; whether the group allows egress is the
+    # cluster's, and dropping it would take egress away from its Services.
+    before = cluster.get_cr("servicegroup", "default", cluster.purelb_namespace) or {}
+    prior_egress = (before.get("spec") or {}).get("egress")
+    if prior_egress is not None:
+        spec["egress"] = prior_egress
     cluster.apply_cr(
         {
             "apiVersion": "purelb.io/v2",

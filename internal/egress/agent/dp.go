@@ -547,6 +547,9 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 		a.syncMarkByte(st, w)
 	}
 	a.markByte.Store(uint32(st.shift))
+	if r := a.replies.Load(); r != nil {
+		r.MarkByte(st.shift, true)
+	}
 	c.MarkField = fieldName(st.shift)
 	// A slot the table is about to mark gets a rule first: prohibit until
 	// syncSteering gives it its target, so its flows are never routed by

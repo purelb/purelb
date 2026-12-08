@@ -21,6 +21,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"purelb.io/internal/replyroute"
 )
 
 // FixedClusterNetworks are in every node's cluster networks: link-local,
@@ -169,7 +171,8 @@ func PrefixOf(n *net.IPNet) (netip.Prefix, bool) {
 
 // ownTable reports whether a routing table is egress's own.
 func ownTable(t int) bool {
-	return t == TunnelTable || t == ProhibitTable || t == ReplyTable || (t >= PoolTableBase && t < PoolTableBase+MaxPoolInterfaces)
+	return t == TunnelTable || t == ProhibitTable || t == ReplyTable || (t >= PoolTableBase && t < PoolTableBase+MaxPoolInterfaces) ||
+		replyroute.OwnTable(t)
 }
 
 // defaultDst reports whether a route is a default route; netlink gives some

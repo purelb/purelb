@@ -220,20 +220,20 @@ func agentMetricsPort(pod v1.Pod) string {
 // cluster takes longer but doesn't time out waiting its turn.
 const guardFetchWorkers = 32
 
-// collectGuardStates reads every node's agent's metrics, guardFetchWorkers
-// at a time; each read writes only its own slot. One row per node: during
-// a rollout a node has a terminating and a new pod, and only a running
-// pod that isn't terminating is read.
-func collectGuardStates(ctx context.Context, fetch metricsFetcher, agentPods []v1.Pod,
-	nodes *v1.NodeList, agents []*purelbv2.LBNodeAgent) []guardNodeState {
-	labels := map[string]map[string]string{}
-	if nodes != nil {
-		for _, n := range nodes.Items {
-			labels[n.Name] = n.Labels
-		}
-	}
+// agentRead is one node's agent's metrics, or why they couldn't be read.
+type agentRead struct {
+	pod  v1.Pod
+	body []byte
+	err  error
+}
+
+// readAgents reads every node's agent's metrics, guardFetchWorkers at a
+// time; each read writes only its own slot. One read per node: during a
+// rollout a node has a terminating and a new pod, and only a running pod
+// that isn't terminating is read.
+func readAgents(ctx context.Context, fetch metricsFetcher, agentPods []v1.Pod) []agentRead {
 	pods := agentPerNode(agentPods)
-	states := make([]guardNodeState, len(pods))
+	reads := make([]agentRead, len(pods))
 	work := make(chan int)
 	done := make(chan struct{})
 	for range min(guardFetchWorkers, len(pods)) {
@@ -241,14 +241,12 @@ func collectGuardStates(ctx context.Context, fetch metricsFetcher, agentPods []v
 			defer func() { done <- struct{}{} }()
 			for i := range work {
 				pod := pods[i]
-				mode := resolveNodeConfig(agents, labels[pod.Spec.NodeName]).Guard
+				reads[i].pod = pod
 				if !agentReadable(pod) {
-					states[i] = guardNodeState{Node: pod.Spec.NodeName, Mode: mode, State: guardStateUnknown,
-						Error: fmt.Sprintf("lbnodeagent pod %s is %s", pod.Name, podCondition(pod))}
+					reads[i].err = fmt.Errorf("lbnodeagent pod %s is %s", pod.Name, podCondition(pod))
 					continue
 				}
-				body, err := fetch(ctx, pod)
-				states[i] = guardStateFrom(pod.Spec.NodeName, mode, body, err)
+				reads[i].body, reads[i].err = fetch(ctx, pod)
 			}
 		}()
 	}
@@ -259,7 +257,30 @@ func collectGuardStates(ctx context.Context, fetch metricsFetcher, agentPods []v
 	for range min(guardFetchWorkers, len(pods)) {
 		<-done
 	}
-	sort.Slice(states, func(a, b int) bool { return states[a].Node < states[b].Node })
+	sort.Slice(reads, func(a, b int) bool { return reads[a].pod.Spec.NodeName < reads[b].pod.Spec.NodeName })
+	return reads
+}
+
+// collectGuardStates reads every node's agent's metrics for its guard
+// state, one row per node.
+func collectGuardStates(ctx context.Context, fetch metricsFetcher, agentPods []v1.Pod,
+	nodes *v1.NodeList, agents []*purelbv2.LBNodeAgent) []guardNodeState {
+	return guardStates(readAgents(ctx, fetch, agentPods), nodes, agents)
+}
+
+// guardStates is each node's guard state from its agent's metrics.
+func guardStates(reads []agentRead, nodes *v1.NodeList, agents []*purelbv2.LBNodeAgent) []guardNodeState {
+	labels := map[string]map[string]string{}
+	if nodes != nil {
+		for _, n := range nodes.Items {
+			labels[n.Name] = n.Labels
+		}
+	}
+	states := make([]guardNodeState, len(reads))
+	for i, r := range reads {
+		node := r.pod.Spec.NodeName
+		states[i] = guardStateFrom(node, resolveNodeConfig(agents, labels[node]).Guard, r.body, r.err)
+	}
 	return states
 }
 

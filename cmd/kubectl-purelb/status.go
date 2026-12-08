@@ -38,6 +38,8 @@ type statusOverview struct {
 	Services   svcStatus       `json:"services"`
 	// AddressGuard counts nodes per address guard mode.
 	AddressGuard string `json:"addressGuard"`
+	// Replies is nil where no Service has a local pool address.
+	Replies *replySummary `json:"replies,omitempty"`
 	// Egress is nil where it isn't installed.
 	Egress   *egressSummary `json:"egress,omitempty"`
 	Overall  string         `json:"overall"`
@@ -112,6 +114,8 @@ func runStatus(ctx context.Context, c *clients, format outputFormat) error {
 	// The address guard's configured mode comes from the API; whether it is
 	// actually running, or waiting for a restart, only from the agents --
 	// one read per agent, so only when one might have something to say.
+	// The same read gives the reply steering, wanted where local pool
+	// addresses are.
 	if pods != nil {
 		agentPods := categorizePureLBPods(pods).lbnodeagent
 		agents := decodeLBNodeAgents(lbnaList)
@@ -120,8 +124,15 @@ func runStatus(ctx context.Context, c *clients, format outputFormat) error {
 			events, _ = c.core.CoreV1().Events(purelbNamespace).List(ctx, metav1.ListOptions{
 				ResourceVersion: "0", FieldSelector: "reason=AddressGuardRestartRequired"})
 		}
-		if guardReadNeeded(agents, lbnaList, events, agentPods) {
-			snap.guard = collectGuardStates(ctx, proxyMetricsFetcher(c), agentPods, nodeList, agents)
+		guard, replies := guardReadNeeded(agents, lbnaList, events, agentPods), hasLocalVIPs(svcList)
+		if guard || replies {
+			reads := readAgents(ctx, proxyMetricsFetcher(c), agentPods)
+			if guard {
+				snap.guard = guardStates(reads, nodeList, agents)
+			}
+			if replies {
+				snap.replies = replyStates(reads)
+			}
 		}
 	}
 	return renderStatus(snap, format)
@@ -406,6 +417,10 @@ func renderStatus(snap *clusterSnapshot, format outputFormat) error {
 	guardNote, guardWarnings := guardLiveSummary(snap.guard)
 	warnings = append(warnings, guardWarnings...)
 
+	// === Reply steering ===
+	replySum, replyWarnings := replyStatus(snap.replies)
+	warnings = append(warnings, replyWarnings...)
+
 	// === Egress ===
 	egressLine := ""
 	if snap.egress != nil {
@@ -431,6 +446,7 @@ func renderStatus(snap *clusterSnapshot, format outputFormat) error {
 		BGP:          bgpStatus{Summary: bgpSummary},
 		Services:     svcStatus{Summary: fmt.Sprintf("%d services, %d IPs | %d problem(s)", totalSvcs, totalIPs, svcProblems)},
 		AddressGuard: guardSummary(guardModes) + guardNote,
+		Replies:      replySum,
 		Egress:       snap.egress,
 		Overall:      overall,
 		Warnings:     warnings,
@@ -458,6 +474,7 @@ func renderStatus(snap *clusterSnapshot, format outputFormat) error {
 		fmt.Printf("Egress:      %s\n", egressLine)
 	}
 	fmt.Printf("Addr guard:  %s\n", overview.AddressGuard)
+	printReplyStatus(replySum)
 	fmt.Println()
 
 	if overall == "OK" {

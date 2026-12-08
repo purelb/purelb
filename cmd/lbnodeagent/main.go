@@ -40,11 +40,13 @@ import (
 	"purelb.io/internal/egress/cleanup"
 	"purelb.io/internal/egress/cniinstall"
 	"purelb.io/internal/egress/cniplugin"
+	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/egress/diag"
 	"purelb.io/internal/egress/uninstall"
 	"purelb.io/internal/election"
 	"purelb.io/internal/k8s"
 	"purelb.io/internal/logging"
+	"purelb.io/internal/replyroute"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 	"purelb.io/pkg/generated/clientset/versioned"
 )
@@ -454,12 +456,30 @@ func main() {
 	// LBNodeAgent enables it for this node (D-idle).
 	egress := egressagent.New(logger, *myNode, *namespace)
 
+	// client is captured by configChanged and the reply steering before it
+	// is assigned. That is safe because the k8s client only invokes
+	// callbacks from inside client.Run(), and the steering's goroutine
+	// starts after the assignment below.
+	var client *k8s.Client
+
+	// replies steers a local VIP's traffic through its own interface when
+	// that isn't the default route's. It shares egress's mark byte.
+	replies := replyroute.New(logger, replyroute.Deps{
+		MarkUses:           datapath.SteeringMarkUses,
+		EnsureSrcValidMark: datapath.EnsureSrcValidMark,
+		ResetSrcValidMark:  datapath.ResetSrcValidMark,
+		EgressPool:         egress.PoolInterface,
+		Changed:            func() { client.ForceSync() },
+	})
+	egress.SetReplyRoute(replies)
+
 	// Set up controller
 	ctrl, err := NewController(
 		logger,
 		*myNode,
 		guardEnabled,
 		egress,
+		replies,
 	)
 	if err != nil {
 		logging.Info(logger, "op", "startup", "error", err, "msg", "failed to create controller")
@@ -474,11 +494,6 @@ func main() {
 	// to default-interface detection, today's behavior. An empty
 	// selector means "advertise nothing".
 	var selector atomic.Pointer[election.InterfaceSelector]
-
-	// client is captured by configChanged before it is assigned. That is
-	// safe because the k8s client only invokes callbacks from inside
-	// client.Run(), which happens-after the assignment below.
-	var client *k8s.Client
 
 	// A fail-closed address guard that isn't working takes this node out
 	// of the election (no subnets below) and the announcer withdraws
@@ -606,6 +621,7 @@ func main() {
 		return out, nil
 	}
 	go k8s.RunMetrics(logger, *host, *port, client, nodeAddrs, client.CloseConnections)
+	go replies.Run()
 
 	// the k8s client doesn't return until it's time to shut down
 	if err := client.Run(stopCh); err != nil {
@@ -635,6 +651,8 @@ func main() {
 	// Step 2: Withdraw every address. The queue has shut down, so a
 	// ForceSync here would do nothing; the announcers are called directly.
 	ctrl.WithdrawAll()
+	// The VIPs are gone: so is their reply steering.
+	replies.Close(10 * time.Second)
 
 	// Step 3: Stop lease renewals and delete our lease so other nodes see
 	// us gone immediately

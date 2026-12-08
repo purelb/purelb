@@ -42,6 +42,9 @@ type clusterSnapshot struct {
 	// guard is the address guard's live state on each node, read from the
 	// agents' metrics; nil when it wasn't read.
 	guard []guardNodeState
+	// replies is each node's reply steering, read from the agents'
+	// metrics; nil when it wasn't read.
+	replies []replyNodeState
 	// egress is egress's summary; nil where it isn't installed.
 	egress *egressSummary
 }

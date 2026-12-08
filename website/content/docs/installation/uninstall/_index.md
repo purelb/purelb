@@ -72,4 +72,15 @@ sudo rm -f /run/purelb/cni-status.json
 sudo rmdir /run/purelb /var/lib/purelb /sys/fs/bpf/purelb
 ```
 
+The node agent removes its [reply steering]({{< relref "/docs/configuration/lbnodeagent#multi-nic-nodes-reply-routing" >}}) when it stops. An agent that was killed instead, and never restarted, leaves the nftables tables `ip purelb_lb` and `ip6 purelb_lb`, routing rules at preferences 69 to 71 (`fwmark` rules, IPv4 and IPv6), routes in tables 8000 to 8060, and `src_valid_mark` on the NICs those routes use. `kubectl purelb egress cleanup --node <node>` removes them too; by hand:
+
+```sh
+sudo nft delete table ip purelb_lb
+sudo nft delete table ip6 purelb_lb
+ip rule show; ip -6 rule show       # delete each fwmark rule at 69, 70 and 71:
+sudo ip rule del pref 70 fwmark <mark>/<mask>
+sudo ip route flush table <8000-8060, as the pref 71 rules name>
+sudo sysctl net.ipv4.conf.<nic>.src_valid_mark=0
+```
+
 `rmdir` removes only empty directories. If it reports one isn't empty, egress wasn't turned off on that node before the uninstall, and the node may still have egress's programs, CNI chain entry and plugin. `kubectl purelb egress cleanup --node <node>` removes them, but it runs the installed agent's image, so it needs PureLB installed: reinstall the same release, run it, then uninstall again.

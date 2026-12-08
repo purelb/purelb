@@ -17,6 +17,7 @@ package local
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"regexp"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"purelb.io/internal/egresshook"
+	"purelb.io/internal/replyroute"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
 
@@ -1798,4 +1800,68 @@ func TestWithdrawalKeepsEgressReferencedAddress(t *testing.T) {
 	announceForTest(a, "default/svc-a", "192.0.2.1")
 	assert.NoError(t, a.deleteAddress("default/svc-a", "test", ip))
 	assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals))
+}
+
+// fakeReplies is the reply steering as the announcer sees it: what it was
+// last told, and a fixed status per family.
+type fakeReplies struct {
+	want   map[netip.Addr]replyroute.VIP
+	status map[bool]replyroute.Status
+}
+
+func (f *fakeReplies) Want(v map[netip.Addr]replyroute.VIP) { f.want = maps.Clone(v) }
+func (f *fakeReplies) SetMarkField(string)                  {}
+func (f *fakeReplies) Status(_ int, v6 bool) (replyroute.Status, bool) {
+	s, ok := f.status[v6]
+	return s, ok
+}
+
+// A local VIP is handed to the reply steering once it is on its interface
+// and taken back once it is off it, not while another Service shares it;
+// the AnnouncingLocal event says how its replies leave, a Warning when
+// they can't be steered.
+func TestNetnsAnnounceLocalSteersReplies(t *testing.T) {
+	a, eth1, _ := placeSandbox(t)
+	ev := &recordingServiceEvent{}
+	a.client = ev
+	a.election = &fakeElection{winner: "n1"}
+	r := &fakeReplies{status: map[bool]replyroute.Status{
+		false: {Ifname: "eth1", Via: "192.0.2.254", VIPs: 1},
+		true:  {Ifname: "eth1", Reason: replyroute.ReasonNoGateway, VIPs: 1},
+	}}
+	a.replies = r
+	cfg := a.cfg.Load()
+	vip := replyroute.VIP{Ifindex: eth1.Attrs().Index, Ifname: "eth1"}
+	announce := func(name, ip string, bits int) {
+		t.Helper()
+		svc := lbSvc(ip)
+		svc.Namespace, svc.Name = "default", name
+		svc.Annotations = map[string]string{purelbv2.SkipIPv6DADAnnotation: "true"}
+		lbIP := net.ParseIP(ip)
+		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, net.IPNet{IP: lbIP, Mask: net.CIDRMask(bits, len(lbIP.To16())*8)}))
+	}
+
+	announce("a", "192.0.2.10", 24)
+	announce("b", "192.0.2.10", 24) // shared
+	announce("c", "2001:db8:1::10", 64)
+	assert.Equal(t, map[netip.Addr]replyroute.VIP{
+		netip.MustParseAddr("192.0.2.10"):     vip,
+		netip.MustParseAddr("2001:db8:1::10"): vip,
+	}, r.want)
+	require.Len(t, ev.events, 3)
+	assert.Equal(t, "AnnouncingLocal: Node n1 announcing 192.0.2.10 on interface eth1, replies via 192.0.2.254 dev eth1", ev.events[0])
+	assert.Contains(t, ev.events[2], "AnnouncingLocal: Node n1 announcing 2001:db8:1::10 on interface eth1, but its replies aren't steered back out of eth1")
+
+	require.NoError(t, a.deleteAddress("default/a", "test", net.ParseIP("192.0.2.10")))
+	assert.Contains(t, r.want, netip.MustParseAddr("192.0.2.10"), "b still announces it")
+	require.NoError(t, a.deleteAddress("default/b", "test", net.ParseIP("192.0.2.10")))
+	require.NoError(t, a.deleteAddress("default/c", "test", net.ParseIP("2001:db8:1::10")))
+	assert.Empty(t, r.want)
+	assert.Nil(t, addrOn(t, eth1, "192.0.2.10"))
+
+	// Without reply steering the event is as before.
+	a.replies = nil
+	announce("d", "192.0.2.11", 24)
+	assert.Equal(t, "AnnouncingLocal: Node n1 announcing 192.0.2.11 on interface eth1", ev.events[3])
+	require.NoError(t, a.deleteAddress("default/d", "test", net.ParseIP("192.0.2.11")))
 }

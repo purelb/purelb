@@ -561,13 +561,16 @@ class Router:
         return out.strip() == "OPEN"
 
     def http_status(self, address: str, path: str = "/", timeout: int = 10,
-                    netns: Optional[str] = None, port: int = 80) -> Tuple[int, int]:
+                    netns: Optional[str] = None, port: int = 80,
+                    source: Optional[str] = None) -> Tuple[int, int]:
         """(HTTP status, bytes received) for a GET from the router, or from
-        a network namespace on it. Status 0 means no response."""
+        a network namespace on it, from source if given. Status 0 means no
+        response."""
         host = f"[{address}]:{int(port)}" if ":" in address else f"{address}:{int(port)}"
         prefix = f"sudo ip netns exec {shlex.quote(netns)} " if netns else ""
+        bind = f"--interface {shlex.quote(source)} " if source else ""
         out = ssh(self.host,
-                  f"{prefix}curl -s -o /dev/null -m {int(timeout)} "
+                  f"{prefix}curl -s -o /dev/null -m {int(timeout)} {bind}"
                   f"-w '%{{http_code}} %{{size_download}}' http://{host}{path} || true",
                   timeout=timeout + 30, check=False).split()
         try:
