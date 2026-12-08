@@ -179,6 +179,9 @@ func (a *Agent) teardown() error {
 	markConflict.Set(0)
 	a.setForwardBlocked(st, nil)
 	a.pools.Store(nil)
+	if r := a.replies.Load(); r != nil {
+		r.MarkByte(0, false)
+	}
 	logging.Info(a.logger, "op", "egressTeardown", "node", a.node, "msg", "egress datapath removed")
 	return nil
 }

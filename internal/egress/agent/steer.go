@@ -396,8 +396,12 @@ func (a *Agent) repointSlots(steer map[uint8]dpSteer) error {
 
 // resetSrcValidMark turns src_valid_mark off on ifindex once it is no
 // longer a pool interface (user, 2026-10-31): whoever turned it on, since
-// its value before egress isn't known. Nothing when the interface is gone.
+// its value before egress isn't known. Nothing when the interface is gone,
+// or while the LB's reply steering uses it.
 func (a *Agent) resetSrcValidMark(h *netlink.Handle, ifindex int) error {
+	if r := a.replies.Load(); r != nil && r.Holds(ifindex) {
+		return nil
+	}
 	l, err := h.LinkByIndex(ifindex)
 	if err != nil {
 		if errors.As(err, new(netlink.LinkNotFoundError)) {

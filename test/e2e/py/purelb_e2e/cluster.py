@@ -37,6 +37,8 @@ from purelb_e2e import egress
 
 PURELB_GROUP = "purelb.io"
 PURELB_VERSION = "v2"
+# apply_cr reads and replaces this many times before a 409 is the caller's.
+APPLY_ATTEMPTS = 5
 
 
 def utcnow() -> _dt.datetime:
@@ -451,16 +453,25 @@ class Cluster:
         kind = body["kind"].lower()
         ns = namespace or body.get("metadata", {}).get("namespace") or self.purelb_namespace
         name = body["metadata"]["name"]
-        existing = self.get_cr(kind, name, ns)
-        if existing is None:
-            return self.custom.create_namespaced_custom_object(
-                PURELB_GROUP, PURELB_VERSION, ns, self._plural(kind), body
-            )
-        body = dict(body)
-        body.setdefault("metadata", {})["resourceVersion"] = existing["metadata"]["resourceVersion"]
-        return self.custom.replace_namespaced_custom_object(
-            PURELB_GROUP, PURELB_VERSION, ns, self._plural(kind), name, body
-        )
+        # The controllers write status between our read and our replace
+        # (the allocator a ServiceGroup's, in bursts): a 409 reads again.
+        for attempt in range(APPLY_ATTEMPTS):
+            existing = self.get_cr(kind, name, ns)
+            if existing is None:
+                return self.custom.create_namespaced_custom_object(
+                    PURELB_GROUP, PURELB_VERSION, ns, self._plural(kind), body
+                )
+            replace = dict(body)
+            replace["metadata"] = {**body.get("metadata", {}),
+                                   "resourceVersion": existing["metadata"]["resourceVersion"]}
+            try:
+                return self.custom.replace_namespaced_custom_object(
+                    PURELB_GROUP, PURELB_VERSION, ns, self._plural(kind), name, replace
+                )
+            except ApiException as exc:
+                if exc.status != 409 or attempt == APPLY_ATTEMPTS - 1:
+                    raise
+        raise AssertionError("unreachable")
 
     def delete_cr(self, kind: str, name: str, namespace: Optional[str] = None) -> None:
         try:

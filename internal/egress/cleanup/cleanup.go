@@ -27,7 +27,9 @@ import (
 	"purelb.io/internal/egress/agent"
 	"purelb.io/internal/egress/cniinstall"
 	"purelb.io/internal/egress/cnisock"
+	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/logging"
+	"purelb.io/internal/replyroute"
 )
 
 // Command is the lbnodeagent subcommand.
@@ -61,6 +63,10 @@ func Main(args []string) {
 	}
 	if err := agent.Cleanup(logger, *node, bpfpin.Dir); err != nil {
 		errs = append(errs, fmt.Errorf("removing the datapath: %w", err))
+	}
+	// The LB's reply steering shares egress's mark byte: it goes too.
+	if err := replyroute.Cleanup(logger, datapath.ResetSrcValidMark); err != nil {
+		errs = append(errs, fmt.Errorf("removing the reply steering: %w", err))
 	}
 	for _, path := range []string{cnisock.SnapshotPath, cnisock.StatusPath, cnisock.RecordDir} {
 		if err := os.RemoveAll(path); err != nil {

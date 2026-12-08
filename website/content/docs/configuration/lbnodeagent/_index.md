@@ -108,14 +108,22 @@ spec:
 - Upgrade the CRD and **all** agents before creating any resource that uses `nodeSelector`. Older CRDs silently prune the field (turning a scoped resource into a second catch-all), and older agent binaries ignore it and adopt the first Local resource in arbitrary order — a one-node override could be applied cluster-wide.
 - Delete scoped resources **before** rolling the agent binary back, for the same reason.
 
-## Multi-NIC Nodes: Routing Requirements
+## Multi-NIC Nodes: Reply Routing
 
-Announcing a VIP on a NIC that does **not** hold the node's default route works at the PureLB layer, but the host's routing must cooperate when clients are outside the VIP's subnet:
+A local VIP can be announced on a NIC that doesn't hold the node's default route, such as a second NIC on another subnet. Left alone, that VIP's traffic is routed asymmetrically: replies to clients outside the VIP's subnet leave by the default route's NIC. With strict reverse-path filtering (`rp_filter=1`, the RHEL-family default) on the node or on the client's router, those connections fail.
 
-- Reply traffic follows the default route out the *other* NIC (asymmetric routing). With strict reverse-path filtering (`rp_filter=1`, the RHEL-family default) the kernel drops the inbound connection on the VIP's NIC before PureLB's announcement even matters.
-- Fix it with source-based policy routing — route traffic *from* the VIP's subnet via that NIC's gateway — or relax `rp_filter` to loose (`2`) on the announcing NIC. Deployments whose clients are all on the VIP's own subnet are unaffected.
+The node agent steers this traffic back through the VIP's own NIC, in IPv4 and IPv6. For each NIC that holds a local VIP and isn't the default route's:
 
-Example (netplan, second NIC `eth2` on `192.0.2.0/24`, gateway `.1`; keeps DHCP and demotes eth2's default route so eth1 stays primary):
+- It marks the VIPs' connections, in both directions, in the nftables tables `ip purelb_lb` and `ip6 purelb_lb`.
+- Three routing rules route the marked traffic, at preferences 69, 70 and 71:
+  - local addresses first;
+  - then any specific route in the main table (pods, Services, other nodes, connected subnets);
+  - then the NIC's own default route, copied into table `8000`+n.
+- It turns on IPv4 `src_valid_mark` on the NIC, so a strict `rp_filter` checks the client's packets with the mark and accepts them there. An IPv6 reverse-path filter that matches on the mark, as firewalld's does, accepts them the same way.
+
+The `AnnouncingLocal` event on the Service says where the replies go: `Node node-3 announcing 192.0.2.10 on interface eth2, replies via 192.0.2.1 dev eth2`.
+
+**The main table needs a default route out of each VIP's NIC**, at any metric. Without one, the VIP's replies aren't steered: the `AnnouncingLocal` event is a Warning, and [`purelb_lbnodeagent_reply_unsteered`]({{< relref "/docs/reference/metrics#lbnodeagent-local-pool-metrics" >}}) counts the VIP with `reason="no_gateway"`. DHCP with a higher route metric gives the NIC one. In this netplan example, the second NIC `eth2` is on `192.0.2.0/24`; its default route is demoted so `eth1` stays primary:
 
 ```yaml
 network:
@@ -124,13 +132,18 @@ network:
     eth2:
       dhcp4: true
       dhcp4-overrides: {route-metric: 200, use-dns: false}
-      routes:
-      - {to: default, via: 192.0.2.1, table: 250}
-      routing-policy:
-      - {from: 192.0.2.0/24, to: 10.244.0.0/16, table: 254, priority: 990}   # pods stay on main
-      - {from: 192.0.2.0/24, to: 198.51.100.0/24, table: 254, priority: 991} # other node subnets stay on main
-      - {from: 192.0.2.0/24, table: 250, priority: 1000}                      # everything else via eth2
 ```
+
+Source-based policy rules (`from <subnet> table N`) don't route a VIP's replies: the main table routes them while their source is still the pod's address, before conntrack restores the VIP. Those rules only route what the node sends from its own address on the NIC. The VIPs don't need them, and they don't get in the way: the steering rules come first.
+
+The mark is one byte of the packet mark, values `0xc1` to `0xfd`. With [egress](#egress) on, steering uses egress's byte, whose values never overlap. Otherwise it uses the LBNodeAgent's `egress.markField` if set, else the first byte no other nftables or iptables rule uses. If another program's rules use that byte, the VIPs aren't steered: the gauge counts them with `reason="mark_conflict"`, and the agent's log names the rules.
+
+Steering covers kube-proxy in iptables and nftables mode. kube-proxy in IPVS mode hasn't been tested. It doesn't cover:
+
+- eBPF service dataplanes (Cilium's kube-proxy replacement, Calico eBPF, Antrea `proxyAll`), which translate Service traffic outside nftables and conntrack;
+- a NodePort or hostPort on the node's own address;
+- a VIP on the default route's NIC whose client is on another NIC's subnet;
+- a client the main table has a specific route to through another NIC: that route wins, by design.
 
 ## Known Limitations
 

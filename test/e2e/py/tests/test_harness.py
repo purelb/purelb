@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import pytest
 
+from kubernetes.client.rest import ApiException
+
 from purelb_e2e import announcing, egress, metrics
+from purelb_e2e.cluster import APPLY_ATTEMPTS, Cluster
 from purelb_e2e.wait import WaitTimeout, wait_until
 
 SAMPLE = """\
@@ -423,3 +426,40 @@ def test_egress_session_enables_egress_on_every_agent_written():
             assert egress.agent_body(body) is body
     finally:
         egress.configure(session)
+
+
+class _RacingCustom:
+    """A custom-objects API whose object a controller writes between each
+    read and replace, `races` times."""
+
+    def __init__(self, races: int) -> None:
+        self.version, self.races, self.replaced = 1, races, []
+
+    def get_namespaced_custom_object(self, *args):  # noqa: ANN002
+        return {"metadata": {"resourceVersion": str(self.version)}}
+
+    def replace_namespaced_custom_object(self, *args):  # noqa: ANN002
+        body = args[-1]
+        if self.races:
+            self.races -= 1
+            self.version += 1  # the controller's status write
+        if body["metadata"]["resourceVersion"] != str(self.version):
+            raise ApiException(status=409, reason="Conflict")
+        self.replaced.append(body)
+        return body
+
+
+def test_apply_cr_reads_again_on_a_conflict():
+    """A status write between apply_cr's read and replace is a 409: it
+    reads again, up to APPLY_ATTEMPTS, without changing the caller's body."""
+    cluster = object.__new__(Cluster)
+    cluster.purelb_namespace = "purelb-system"
+    body = {"kind": "ServiceGroup", "metadata": {"name": "default"}, "spec": {}}
+    cluster.custom = _RacingCustom(races=APPLY_ATTEMPTS - 1)
+    got = cluster.apply_cr(body)
+    assert got["metadata"]["resourceVersion"] == str(APPLY_ATTEMPTS)
+    assert "resourceVersion" not in body["metadata"], "the caller's body is not changed"
+    cluster.custom = _RacingCustom(races=APPLY_ATTEMPTS)
+    with pytest.raises(ApiException) as exc:
+        cluster.apply_cr(body)
+    assert exc.value.status == 409, "a conflict that never clears is the caller's"

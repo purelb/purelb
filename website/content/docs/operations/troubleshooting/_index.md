@@ -61,6 +61,42 @@ kubectl purelb inspect <namespace>/<service>
 
 4. **The address guard is dropping the port.** With the [address guard]({{< relref "/docs/configuration/address-guard" >}}) enforcing, only the Service's own ports reach the address. `kubectl purelb inspect <namespace>/<service>` lists what it allows on each address; a client using any other port (or a NodePort on the VIP) is dropped by design. `purelb_address_guard_vip_packets_total{ip="<vip>"}` on the node's `:7472/metrics` shows the drops. Switch to `mode: monitor` to confirm: the traffic then flows and is counted as `would_drop`. A node can also have **stood down**: with the guard's default `failurePolicy: closed`, a node whose guard isn't working announces nothing. Conversely, if the guard seems to do nothing, it may be waiting for an agent restart: it is loaded only when the agent starts. `kubectl purelb guard` shows both, per node (`STANDING DOWN`, `RESTART REQUIRED`), along with where the guard is attached and whether another program runs before it; see [Checking it with kubectl purelb]({{< relref "/docs/configuration/address-guard#checking-it-with-kubectl-purelb" >}}). `kubectl purelb validate` says why a guard can't run, and the LBNodeAgent's Warning Events say what happened.
 
+## Replies Leave by the Wrong NIC (Multi-NIC Nodes)
+
+A local VIP on a NIC other than the default route's answers clients on its own subnet, but TCP connections to the Service from clients outside it time out. ping to the VIP may still work. The node routes the VIP's replies through the VIP's NIC itself; see [Multi-NIC Nodes: Reply Routing]({{< relref "/docs/configuration/lbnodeagent#multi-nic-nodes-reply-routing" >}}).
+
+**From a console:**
+
+```sh
+# The announcing node's AnnouncingLocal event says "replies via <gateway> dev <nic>",
+# or is a Warning when they aren't steered:
+kubectl describe svc <service> -n <namespace>
+
+# One line per node with unsteered VIPs, and why:
+kubectl purelb status
+
+# The gauge itself, from one node's agent:
+kubectl get --raw "/api/v1/namespaces/purelb-system/pods/<lbnodeagent-pod>:7472/proxy/metrics" \
+    | grep reply_unsteered
+
+# What the agent did:
+kubectl logs -n purelb-system <lbnodeagent-pod> | grep replyRoute
+```
+
+`reason="no_gateway"`: give the main table a default route out of the NIC, at any metric. `reason="mark_conflict"`: the agent's log names the rules that use the mark byte. Set the LBNodeAgent's `egress.markField` to a byte nothing else uses.
+
+**On the node** (`kubectl purelb ip ...` runs `ip` on a node where k8gobgp runs; otherwise SSH or `kubectl debug node`):
+
+```sh
+ip rule show | grep -E '^(69|70|71):'      # local, main suppress_prefixlength 0, table 8000+n
+ip -6 rule show | grep -E '^(69|70|71):'
+ip route show table 8000                   # the NIC's default route
+ip -6 route show table 8000
+nft list table ip purelb_lb                # the VIPs and their marks
+nft list table ip6 purelb_lb
+sysctl net.ipv4.conf.<nic>.src_valid_mark  # 1 on a steered NIC
+```
+
 ## Address Not Reachable (Remote Pool)
 
 The Service has an external IP on kube-lb0 but clients cannot reach it.

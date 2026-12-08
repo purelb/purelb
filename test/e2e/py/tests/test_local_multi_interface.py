@@ -41,14 +41,16 @@ elections it cannot serve: a blackhole.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import time
-from typing import Dict, Iterator, List
+from typing import Dict, Iterator, List, Optional
 
 import pytest
 
 from purelb_e2e import TEST_NAMESPACE, guard, metrics, nodes, topology
 from purelb_e2e.cluster import Cluster, utcnow
+from purelb_e2e.nodes import Router
 from purelb_e2e.wait import wait_until, wait_while
 
 NAMESPACE = TEST_NAMESPACE
@@ -314,16 +316,39 @@ def test_scoped_agent_adds_the_second_nics_subnets(
     assert "subnetsChanged" in logs, f"{node} widened its lease without logging subnetsChanged"
 
 
+def off_link_source(router: Router, topo: topology.Topology, v6: bool) -> Optional[str]:
+    """A global address of the router outside every node subnet: a client
+    the nodes reach only through their default routes."""
+    subnets = []
+    for s in topo.subnets:
+        subnets += [ipaddress.ip_network(n) for n in (s.v4, s.v6) if n]
+    for s in topo.secondaries:
+        subnets += [ipaddress.ip_network(n) for n in (s.v4, s.v6) if n]
+    out = nodes.ssh(router.host, f"ip -{6 if v6 else 4} -o addr show scope global")
+    for line in out.splitlines():
+        addr = ipaddress.ip_interface(line.split()[3])
+        if addr.network.prefixlen != addr.max_prefixlen and not any(addr.ip in n for n in subnets):
+            return str(addr.ip)
+    return None
+
+
 def test_vip_on_the_second_subnet_announces_on_that_nic(
     cluster: Cluster, topo: topology.Topology, default_servicegroup: str,
     dual_homed: topology.SecondaryInterface, scoped_agent, lb_service, agent_metrics,
-    pinned_backend,
+    pinned_backend, router: Optional[Router],
 ):
     """A dual-stack VIP from the second subnet lands on the second NIC.
 
     The interface matters as much as the node. An address announced from
     the right node but the wrong interface is not on the second subnet's
     wire at all.
+
+    Its replies leave by that NIC too, not by the default route's (the
+    agent's reply steering): the AnnouncingLocal event names the NIC's
+    gateway, the node counts no unsteered VIP, the agent logged the
+    steering, and with --router-host a client off every node subnet gets
+    an answer. Without the steering that client's replies leave by the
+    other NIC, and a strict reverse-path check drops them.
 
     The announcer is forced with a pinned backend plus node-affinity,
     because the second subnet's OWN nodes are equally valid winners --
@@ -385,6 +410,40 @@ def test_vip_on_the_second_subnet_announces_on_that_nic(
                 f"{address} is on {holder[1]} on {node}, not on "
                 f"{dual_homed.interface} which faces {dual_homed.v4}"
             )
+
+        uid = cluster.core.read_namespaced_service("multi-if-lb", NAMESPACE).metadata.uid
+        for address in ips:
+            steered = f"announcing {address} on interface {dual_homed.interface}, replies via "
+            wait_until(
+                lambda s=steered: any(
+                    e.reason == "AnnouncingLocal" and s in (e.message or "")
+                    for e in cluster.core.list_namespaced_event(
+                        NAMESPACE, field_selector=f"involvedObject.uid={uid}").items) or None,
+                timeout=60, interval=2.0,
+                description=f"an AnnouncingLocal event naming {address}'s reply gateway",
+            )
+        unsteered = "purelb_lbnodeagent_reply_unsteered"
+        assert not agent_metrics(node).has_series(unsteered), (
+            f"{node} reports unsteered VIPs: "
+            f"{ {k: v for k, v in agent_metrics(node).samples.items() if k.startswith(unsteered)} }"
+        )
+        agent = cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", node)
+        logs = cluster.pod_logs(cluster.purelb_namespace, agent.metadata.name,
+                                agent.status.start_time, container="lbnodeagent")
+        steering = [json.loads(line) for line in logs.splitlines()
+                    if "steering VIP traffic through its own interface" in line]
+        for family in families:
+            assert any(e.get("interface") == dual_homed.interface and e.get("family") == family
+                       for e in steering), (
+                f"{node}'s agent never logged steering {family} on {dual_homed.interface}: {steering}")
+        if router is not None:
+            for address in ips:
+                source = off_link_source(router, topo, ":" in address)
+                assert source, f"router {router.host} has no address outside the node subnets"
+                status, _ = router.http_status(address, source=source)
+                assert status == 200, (
+                    f"GET {address} from {source}, off every node subnet: status {status}; "
+                    f"its replies didn't come back by {dual_homed.interface}")
 
         # An unsolicited Neighbour Advertisement is the IPv6 counterpart
         # of a gratuitous ARP: without it the upstream neighbour caches
