@@ -1,0 +1,73 @@
+# Combined LoadBalancer + Egress test app: Deployment, dual-stack
+# LoadBalancer Service, and an Egress that sends the pod's outbound traffic
+# from the Service's own address. See README.md for the deploy commands.
+#
+# Namespace `egress-lb-test` and ConfigMap `egress-lb` are expected to exist.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-lb
+  namespace: egress-lb-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: egress-lb }
+  template:
+    metadata:
+      labels: { app: egress-lb }
+    spec:
+      terminationGracePeriodSeconds: 3
+      containers:
+      - name: egress-lb
+        image: python:3.12-alpine
+        command: ["python3", "/app/server.py"]
+        ports:
+        - { containerPort: 8080 }
+        env:
+        - name: POD_NAME
+          valueFrom: { fieldRef: { fieldPath: metadata.name } }
+        - name: NODE_NAME
+          valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+        - name: POD_IPS
+          valueFrom: { fieldRef: { fieldPath: status.podIPs } }
+        volumeMounts:
+        - { name: app, mountPath: /app }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 3
+      volumes:
+      - name: app
+        configMap: { name: egress-lb }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-lb
+  namespace: egress-lb-test
+  annotations:
+    # A ServiceGroup with egress.allowed and egress.allowSharedServiceAddress
+    # set to true (see README.md).
+    purelb.io/service-group: default
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  ipFamilyPolicy: RequireDualStack
+  ipFamilies: [ IPv4, IPv6 ]
+  selector: { app: egress-lb }
+  ports:
+  - { name: http, port: 80, targetPort: 8080 }
+---
+# serviceRef: select the Service's pods and send from the Service's address
+# (affinity Inherit, the default with serviceRef). Every destination outside
+# the cluster; in-cluster destinations never use egress.
+apiVersion: purelb.io/v2
+kind: Egress
+metadata:
+  name: egress-lb
+  namespace: egress-lb-test
+spec:
+  serviceRef:
+    name: egress-lb
+  destinations:
+    include:
+    - cidrs: ["0.0.0.0/0", "::/0"]

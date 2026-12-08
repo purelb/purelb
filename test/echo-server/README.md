@@ -87,6 +87,22 @@ text form's `socket_family = IPv4 (v4-mapped on a v6 socket)` is split into
 asserting the address family never has to parse prose. Absent headers are
 `null` rather than `<none>`.
 
+## Request log
+
+The server prints one line per request on stdout (`kubectl logs`, or the
+terminal when you run it yourself): the time (UTC), the source address and
+port it saw, the local address, the family, the request line, the status and
+the Host header. `/healthz` isn't logged.
+
+```
+2026-12-07T20:29:25Z 192.0.2.202:4864 -> 203.0.113.10:8080 IPv4 GET / 200 host=203.0.113.10:8080
+2026-12-07T20:29:26Z [2001:db8::3]:6748 -> [2001:db8:ffff::10]:8080 IPv6 GET / 200 host=[2001:db8:ffff::10]:8080
+```
+
+Run outside the cluster (`python3 server.py` on any host with Python 3), it
+shows the source address traffic from the cluster arrives with, e.g. an
+egress address.
+
 ## Watch service affinity move the VIP
 
 Pin the pod to a node, then move it and watch the VIP + counter follow. Only

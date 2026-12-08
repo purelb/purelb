@@ -8,7 +8,7 @@
 # in via a ConfigMap (see README.md).
 
 import http.server, socket, os, ipaddress, threading, signal
-import hashlib, json, urllib.parse
+import hashlib, json, urllib.parse, time
 
 # Hash of the source THIS PROCESS loaded, computed once at import.
 #
@@ -181,6 +181,21 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def log_request(self, code="-", size="-"):
+        """One stdout line per response: who sent it and where it landed.
+
+        Skips /healthz, which the readiness probe hits every 3 seconds.
+        """
+        if urllib.parse.urlparse(self.path).path == "/healthz":
+            return
+        peer, loc = self.client_address, self.connection.getsockname()
+        print("{} {} -> {} IPv{} {} {} {} host={}".format(
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            hostport(peer[0], peer[1]), hostport(loc[0], loc[1]),
+            ipaddress.ip_address(unmap(peer[0])).version,
+            self.command, self.path, getattr(code, "value", code),  # HTTPStatus -> int
+            self.headers.get("Host") or "<none>"), flush=True)
+
     def log_message(self, *a):
         pass
 
