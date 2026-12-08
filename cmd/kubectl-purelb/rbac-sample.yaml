@@ -114,7 +114,8 @@ rules:
   verbs: [create]
 ---
 # The break-glass commands: egress cleanup runs a privileged pod on each node,
-# release-finalizers removes finalizers. Bind these only when they're needed.
+# release-finalizers removes finalizers, and release-quarantine ends an
+# address's quarantine early. Bind these only when they're needed.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -149,9 +150,10 @@ rules:
   - clusteregresses
   verbs: [get, list, patch]
 ---
-# Operator commands that change Services: `services reevaluate` sets
-# purelb.io/re-evaluate on LoadBalancer Services in any namespace. Bind it
-# with the viewer role, which it reads ServiceGroups through.
+# Operator commands that change Services and pods: `services reevaluate` sets
+# purelb.io/re-evaluate on LoadBalancer Services in any namespace, and
+# `egress opt-out`/`opt-in` set or remove purelb.io/egress on pods. Bind it
+# with the viewer role, which they read ServiceGroups and egress through.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -160,13 +162,15 @@ metadata:
     app: purelb
 rules:
 - apiGroups: [""]
-  resources: [services]
+  resources: [services, pods]
   verbs: [get, list, patch]
 ---
 # Operator commands on PureLB's own pods: `agent restart` deletes agent and
 # allocator pods and reads the nodes' Leases; it and `bgp reset` read BGP
 # sessions live with gobgp through kubectl exec, which runs as the k8gobgp
-# sidecar does. Namespaced, so it reaches only PureLB's own pods.
+# sidecar does. `egress enable`/`disable` patch an LBNodeAgent; enable runs
+# the node checks through the agents with kubectl exec. Namespaced, so it
+# reaches only PureLB's own pods and LBNodeAgents.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -184,3 +188,6 @@ rules:
 - apiGroups: ["coordination.k8s.io"]
   resources: [leases]
   verbs: [get]
+- apiGroups: ["purelb.io"]
+  resources: [lbnodeagents]
+  verbs: [get, list, patch]

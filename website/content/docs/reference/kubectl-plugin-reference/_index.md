@@ -286,6 +286,63 @@ Flag | Description
 
 The node's conditions that are False and its faults, its pod stage as its agent reports it (`Unprobed` until a selected pod starts there), then what the kernel has: NAT flow count, pod devices, each address with its slice owners and traffic, slots, and with `-o json` packet counts by reason. Needs the same `pods/exec` access as `trace --live`.
 
+## egress opt-out / opt-in
+
+Take pods out of egress, or put them back.
+
+```sh
+kubectl purelb egress opt-out (<namespace/pod>... | <namespace> -l <selector>) [flags]
+kubectl purelb egress opt-in  (<namespace/pod>... | <namespace> -l <selector>) [flags]
+```
+
+Flag | Description
+-----|------------
+`-l`, `--selector` | Label selector for pods in the namespace given
+`--dry-run` | Show what would change, and change nothing
+`--yes` | Don't ask before changing more than one pod
+`--timeout` | How long to wait (default `60s`)
+`--debug` | Print each API call
+
+`opt-out` annotates the pods `purelb.io/egress: "false"` and waits until each policy that honours it (`optOut: Allowed`, an Egress's default) no longer selects them. It lists the policies with `optOut: Denied` (a ClusterEgress's default) that keep selecting the pod, and refuses a pod that only such policies select, or that no policy selects. The annotation is on the pod: a replacement its controller creates doesn't carry it, so to keep a workload out put it in the pod template. `opt-in` removes the annotation and waits until each policy that listed the pod as `OptedOut` selects it again. Needs the `purelb:plugin-operator` ClusterRole in `rbac-sample.yaml`.
+
+## egress enable / disable
+
+Turn egress on or off on the nodes that take it from an LBNodeAgent.
+
+```sh
+kubectl purelb egress enable  --lbnodeagent <name> [flags]
+kubectl purelb egress disable --lbnodeagent <name> [flags]
+```
+
+Flag | Description
+-----|------------
+`--lbnodeagent` | The LBNodeAgent, in the PureLB namespace
+`--dry-run` | Show the nodes, and with `enable` run the checks, and change nothing
+`--yes` | Don't ask before changing more than one node
+`--timeout` | How long to wait (default `5m`)
+`--debug` | Print each API call
+
+The nodes are those that take their egress settings from that LBNodeAgent: a node takes them from the first matching LBNodeAgent that has an `egress` block. One without the block gets one, which for `disable` turns egress off on the nodes it selects even when another LBNodeAgent enables it there.
+
+`enable` first runs the node checks `validate --live` runs, through each of those nodes' agents, and refuses if any fails or a node can't be read. It then sets `spec.egress.enabled: true` and waits until each node reports egress programmed and `DatapathReady`. `disable` sets `enabled: false` and waits until each node reports its egress removed (`status.programmed` empty); a node that doesn't finish is listed, and `egress cleanup --node` removes egress from it without its agent. While a node's egress is off, a `serviceRef` Egress whose Service that node announces has no announcer for that address. Needs the `purelb:plugin-operator-agents` Role in `rbac-sample.yaml`.
+
+## egress release-quarantine
+
+Free quarantined egress addresses before their quarantine ends.
+
+```sh
+kubectl purelb egress release-quarantine <address>... [flags]
+```
+
+Flag | Description
+-----|------------
+`--dry-run` | Show the quarantined addresses, and change nothing
+`--yes` | Don't ask
+`--timeout` | How long to wait (default `60s`)
+`--debug` | Print each API call
+
+When a policy is deleted, its addresses stay allocated for the ServiceGroup's `releaseQuarantine`, so that a partner who allow-listed one doesn't see another workload's traffic from it too soon. This shows each address's policy and quarantine end, always asks first (or takes `--yes`), sets the quarantined EgressEndpoints' `spec.until` to now, and waits until the allocator has released each address to its pool and deleted its EgressEndpoints. Needs the `purelb:plugin-egress-admin` Role in `rbac-sample.yaml`.
+
 ## egress cleanup
 
 Break-glass: remove egress from nodes whose agent can't.

@@ -50,6 +50,9 @@ Command | Description
 `kubectl purelb egress nodes` | Each node's egress state from its EgressNodeState: stage, ready, slots, Lease
 `kubectl purelb egress trace <ns/pod> [--dst <dst>]` | What egress does with a pod, or with one flow: policy, address, ports, holders, route
 `kubectl purelb egress dump` | Each node's egress conditions and datapath, read live
+`kubectl purelb egress opt-out` / `opt-in` | Take pods out of egress, or put them back, and wait until the policies follow
+`kubectl purelb egress enable` / `disable` | Turn egress on or off on an LBNodeAgent's nodes, with checks first and waiting after
+`kubectl purelb egress release-quarantine <address>` | Free a deleted policy's quarantined address now
 `kubectl purelb egress cleanup` | Break-glass: remove egress from a node whose agent can't
 `kubectl purelb egress release-finalizers` | Break-glass: free policies stuck without the allocator
 `kubectl purelb gobgp <args>` | Proxy the gobgp CLI into the k8gobgp sidecar

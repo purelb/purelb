@@ -49,7 +49,15 @@ func (o *mutateOpts) addFlags(cmd *cobra.Command, timeout time.Duration) {
 // confirm asks before a change to more than one object. Without a terminal
 // there is no one to ask, so it takes --yes.
 func (o *mutateOpts) confirm(in io.Reader, out io.Writer, isTTY bool, n int, what string) error {
-	if n <= 1 || o.yes || o.dryRun {
+	if n <= 1 {
+		return nil
+	}
+	return o.confirmAny(in, out, isTTY, n, what)
+}
+
+// confirmAny asks before any change, even to one object.
+func (o *mutateOpts) confirmAny(in io.Reader, out io.Writer, isTTY bool, n int, what string) error {
+	if o.yes || o.dryRun {
 		return nil
 	}
 	if !isTTY {

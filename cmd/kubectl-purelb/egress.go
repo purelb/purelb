@@ -63,10 +63,12 @@ const diagBinary = "/ko-app/lbnodeagent"
 func newEgressCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "egress",
-		Short: "Inspect, trace, dump and repair egress",
+		Short: "Inspect, trace, dump, change and repair egress",
 	}
 	cmd.AddCommand(newEgressListCmd(flags), newEgressInspectCmd(flags), newEgressNodesCmd(flags),
-		newEgressTraceCmd(flags), newEgressDumpCmd(flags), newEgressCleanupCmd(flags), newEgressReleaseCmd(flags))
+		newEgressTraceCmd(flags), newEgressDumpCmd(flags), newEgressCleanupCmd(flags), newEgressReleaseCmd(flags),
+		newEgressOptCmd(flags, true), newEgressOptCmd(flags, false), newEgressEnableCmd(flags, true),
+		newEgressEnableCmd(flags, false), newEgressReleaseQuarantineCmd(flags))
 	return cmd
 }
 
@@ -209,6 +211,7 @@ type policyOf struct {
 	uid      string
 	status   purelbv2.EgressStatus
 	service  string // an Egress's serviceRef
+	optOut   string // Allowed or Denied; empty takes the kind's default
 }
 
 // allPolicies lists Egresses and ClusterEgresses.
@@ -226,7 +229,7 @@ func allPolicies(ctx context.Context, c *clients) ([]policyOf, error) {
 		e := &es[i]
 		out = append(out, policyOf{ref: egress.PolicyRef{Kind: egress.KindEgress, Namespace: e.Namespace, Name: e.Name},
 			spec: e.Spec.EgressPolicy, group: e.Spec.ServiceGroup, priority: e.Spec.Priority,
-			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status})
+			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status, optOut: e.Spec.OptOut})
 		if e.Spec.ServiceRef != nil {
 			out[len(out)-1].service = e.Spec.ServiceRef.Name
 		}
@@ -235,7 +238,7 @@ func allPolicies(ctx context.Context, c *clients) ([]policyOf, error) {
 		e := &cs[i]
 		out = append(out, policyOf{ref: egress.PolicyRef{Kind: egress.KindClusterEgress, Name: e.Name},
 			spec: e.Spec.EgressPolicy, group: e.Spec.ServiceGroup, priority: e.Spec.Priority,
-			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status})
+			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status, optOut: e.Spec.OptOut})
 	}
 	return out, nil
 }
