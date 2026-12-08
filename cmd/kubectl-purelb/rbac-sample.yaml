@@ -148,3 +148,17 @@ rules:
   - egresses
   - clusteregresses
   verbs: [get, list, patch]
+---
+# Operator commands that change Services: `services reevaluate` sets
+# purelb.io/re-evaluate on LoadBalancer Services in any namespace. Bind it
+# with the viewer role, which it reads ServiceGroups through.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: purelb:plugin-operator
+  labels:
+    app: purelb
+rules:
+- apiGroups: [""]
+  resources: [services]
+  verbs: [get, list, patch]

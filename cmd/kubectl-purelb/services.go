@@ -66,8 +66,9 @@ func newServicesCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	var problems bool
 
 	cmd := &cobra.Command{
-		Use:   "services",
-		Short: "Show PureLB-managed services with IPs, announcers, and status",
+		Use:     "services",
+		Aliases: []string{"service", "svc"},
+		Short:   "Show PureLB-managed services with IPs, announcers, and status",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := parseOutputFormat(output)
 			if err != nil {
@@ -86,6 +87,7 @@ func newServicesCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	cmd.Flags().StringVar(&node, "node", "", "Filter to services announced by a specific node")
 	cmd.Flags().StringVar(&ip, "ip", "", "Find the service owning a specific IP address")
 	cmd.Flags().BoolVar(&problems, "problems", false, "Show only services with issues")
+	cmd.AddCommand(newReevaluateCmd(flags))
 
 	return cmd
 }

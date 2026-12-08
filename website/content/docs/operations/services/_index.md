@@ -141,6 +141,22 @@ Some addresses are never moved:
 - an address from an external IPAM ServiceGroup, whose pools can't tell PureLB which addresses they hold;
 - a shared address moves for the re-evaluated service only, so re-evaluate every service that shares it.
 
+`kubectl purelb services reevaluate` sets the annotation, re-evaluates the services sharing an address together, skips the ones that never move, and waits for the result:
+
+```sh
+kubectl purelb services reevaluate shop/web
+```
+
+```
+Re-evaluate 1 Service(s):
+  shop/web  192.0.2.201, 2001:db8::2
+SERVICE   FAMILY  BEFORE       AFTER          RESULT
+shop/web  IPv4    192.0.2.201  198.51.100.1   moved
+shop/web  IPv6    2001:db8::2  2001:db8:1::2  moved
+```
+
+See the [plugin reference]({{< relref "/docs/reference/kubectl-plugin-reference" >}}#services-reevaluate) for selecting by ServiceGroup.
+
 **Common use cases:**
 - A ServiceGroup's pool or subnet changed and existing services need addresses from the new range.
 - The service's `purelb.io/service-group` annotation now names another group.

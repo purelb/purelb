@@ -52,6 +52,29 @@ Flag | Description
 `--ip` | Filter by allocated IP
 `--problems` | Show only services with detected issues
 
+## services reevaluate
+
+Sets `purelb.io/re-evaluate` on Services and waits for the allocator to process them, then shows each address before and after, by family. An address that no pool of the Service's ServiceGroup contains any more is allocated again; the others are kept (see [Force Re-Evaluation]({{< relref "/docs/operations/services" >}}#force-re-evaluation)).
+
+```sh
+kubectl purelb services reevaluate <namespace/name>... [flags]
+kubectl purelb services reevaluate --service-group <name> [flags]
+```
+
+Services sharing an address with a selected one are added, since a shared address moves for each Service separately. Pinned Services (`purelb.io/addresses` or `spec.loadBalancerIP`) and Services of an external IPAM ServiceGroup are listed as skipped. `--service-group` selects every LoadBalancer Service, in any namespace, that names the group or has addresses from it.
+
+More than one Service needs confirmation: a prompt, or `--yes` without a terminal. The command exits non-zero when a Service isn't processed in time or is left without an address of one of its families.
+
+Flag | Description
+-----|------------
+`--service-group` | Every Service that names this ServiceGroup or has addresses from it
+`--dry-run` | Print what would change, and change nothing
+`--yes` | Don't ask before changing more than one Service
+`--timeout` | How long to wait for the allocator (default `60s`)
+`--debug` | Print each API call and decision
+
+It needs `patch` on Services: see the `purelb:plugin-operator` role in `cmd/kubectl-purelb/rbac-sample.yaml`.
+
 ## election
 
 Node Lease status and subnet coverage.
