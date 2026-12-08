@@ -52,6 +52,7 @@ func main() {
 		newStatusCmd(flags),
 		newPoolsCmd(flags),
 		newServicesCmd(flags),
+		newAgentCmd(flags),
 		newElectionCmd(flags),
 		newBGPCmd(flags),
 		newInspectCmd(flags),

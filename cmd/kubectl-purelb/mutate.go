@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,10 +39,10 @@ type mutateOpts struct {
 	errOut io.Writer
 }
 
-func (o *mutateOpts) addFlags(cmd *cobra.Command) {
+func (o *mutateOpts) addFlags(cmd *cobra.Command, timeout time.Duration) {
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "Print what would change, and change nothing")
 	cmd.Flags().BoolVar(&o.yes, "yes", false, "Don't ask before changing more than one object")
-	cmd.Flags().DurationVar(&o.timeout, "timeout", 60*time.Second, "How long to wait for the result")
+	cmd.Flags().DurationVar(&o.timeout, "timeout", timeout, "How long to wait for the result")
 	cmd.Flags().BoolVar(&o.debug, "debug", false, "Print each API call and decision")
 }
 
@@ -66,5 +67,25 @@ func (o *mutateOpts) confirm(in io.Reader, out io.Writer, isTTY bool, n int, wha
 func (o *mutateOpts) debugf(format string, a ...any) {
 	if o.debug && o.errOut != nil {
 		fmt.Fprintf(o.errOut, "debug: "+format+"\n", a...)
+	}
+}
+
+// waitFor calls done every poll until it reports true, returns an error, or
+// timeout passes.
+func waitFor(ctx context.Context, timeout, poll time.Duration, done func() (bool, error)) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		ok, err := done()
+		if err != nil || ok {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("not within %s", timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
 	}
 }

@@ -71,7 +71,7 @@ the group or has addresses from it.`,
 		},
 	}
 	cmd.Flags().StringVar(&group, "service-group", "", "Every Service that names this ServiceGroup or has addresses from it")
-	opts.addFlags(cmd)
+	opts.addFlags(cmd, 60*time.Second)
 	return cmd
 }
 

@@ -116,6 +116,62 @@ Flag | Description
 `--import-only` | Show only import pipeline
 `--export-only` | Show only export pipeline
 
+## bgp reset
+
+Resets a node's BGP sessions with gobgp, in its k8gobgp sidecar, and waits until each is established again. Session state is read live from gobgp, not from BGPNodeStatus, which k8gobgp writes only on its heartbeat.
+
+```sh
+kubectl purelb bgp reset (--node <node> | --all) [--neighbor <address>] [--soft] [flags]
+```
+
+```
+NODE    NEIGHBOR      BEFORE                         AFTER                          RESULT
+node-1  2001:db8::1   up since 2026-12-08T14:42:30Z  up since 2026-12-08T15:31:27Z  established again after 32.9s
+```
+
+A reset drops the session; how soon it comes back depends on the peers' timers. `--soft` sends a route refresh and keeps the session. More than one session needs confirmation: a prompt, or `--yes` without a terminal.
+
+Flag | Description
+-----|------------
+`--node` | Only this node
+`--all` | Every node
+`--neighbor` | Only this neighbor address
+`--soft` | Route refresh, without dropping the session
+`--dry-run` | Print what would change, and change nothing
+`--yes` | Don't ask before changing more than one session
+`--timeout` | How long to wait for each session (default `3m`)
+`--debug` | Print each gobgp call and decision
+
+It needs `create` on pods/exec in the PureLB namespace: see the `purelb:plugin-operator-agents` role in `cmd/kubectl-purelb/rbac-sample.yaml`.
+
+## agent restart
+
+Restarts PureLB's components and waits until each works again.
+
+```sh
+kubectl purelb agent restart (--node <node> | --all | --allocator) [flags]
+```
+
+For a node, it deletes the node's lbnodeagent pod, then waits until the DaemonSet's new pod is Ready, holds the node's Lease (the Lease's `purelb.io/instance` is the new pod's UID, renewed within its duration), and has every BGP session the old pod had established again. An agent's readiness only says its caches have synced, which is why it waits for the Lease and BGP as well. `--all` restarts every node's agent, one at a time, and stops at the first node that doesn't recover. `--allocator` deletes the allocator pod and waits for the new one to be Ready.
+
+```
+node-1: lbnodeagent-5nxgl -> lbnodeagent-9v9lw: Ready at 12.2s, Lease held at 12.2s, 1 BGP session(s) established at 12.4s
+```
+
+While a node's agent restarts, the addresses it holds move to other nodes, and back when the election returns them. With `imagePullPolicy: Always`, the new pod runs whatever image its tag names now.
+
+Flag | Description
+-----|------------
+`--node` | Restart this node's agent
+`--all` | Restart every node's agent, one at a time
+`--allocator` | Restart the allocator
+`--dry-run` | Print what would change, and change nothing
+`--yes` | Don't ask before restarting more than one agent
+`--timeout` | How long to wait, for each node (default `3m`)
+`--debug` | Print each API call and decision
+
+It needs `delete` on pods, `create` on pods/exec and `get` on leases in the PureLB namespace: see the `purelb:plugin-operator-agents` role.
+
 ## inspect
 
 Deep-dive diagnosis of a single service.

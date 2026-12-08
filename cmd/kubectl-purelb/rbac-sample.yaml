@@ -162,3 +162,25 @@ rules:
 - apiGroups: [""]
   resources: [services]
   verbs: [get, list, patch]
+---
+# Operator commands on PureLB's own pods: `agent restart` deletes agent and
+# allocator pods and reads the nodes' Leases; it and `bgp reset` read BGP
+# sessions live with gobgp through kubectl exec, which runs as the k8gobgp
+# sidecar does. Namespaced, so it reaches only PureLB's own pods.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: purelb:plugin-operator-agents
+  namespace: purelb-system
+  labels:
+    app: purelb
+rules:
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [get, list, delete]
+- apiGroups: [""]
+  resources: [pods/exec]
+  verbs: [create]
+- apiGroups: ["coordination.k8s.io"]
+  resources: [leases]
+  verbs: [get]
