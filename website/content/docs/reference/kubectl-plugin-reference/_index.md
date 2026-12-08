@@ -420,6 +420,34 @@ kubectl purelb dashboard
 
 Shows a consolidated live view of pool status, election health, and BGP sessions.
 
+## collect
+
+Write a support bundle for a bug report.
+
+```sh
+kubectl purelb collect [-o <file.tgz>]
+```
+
+Flag | Description
+-----|------------
+`-o`, `--output` | Bundle file. Default `purelb-collect-<UTC time>.tgz` in the current directory
+
+The bundle is a gzipped tar file, readable only by you:
+
+Path | Contents
+-----|---------
+`index.txt` | When and where it was collected, and each part with `ok`, `skip` or `FAIL` and its error
+`resources/<resource>.<group>.yaml` | Every object of every resource in `purelb.io` and `bgp.purelb.io`
+`services.yaml` | LoadBalancer Services, and Services with a `purelb.io/` annotation, in every namespace
+`leases.yaml` | The Leases in PureLB's namespace
+`logs/<pod>/<container>.log` | Every container of the agent and allocator pods; `<container>.previous.log` too when it has restarted
+`metrics/<pod>/<port>.txt` | Each pod's metrics ports: `monitoring` (7472), and k8gobgp's `metrics` (7473) and `gobgp-metrics` (7475)
+`commands/<command>.txt` | The output of `status`, `validate --live`, `election`, `bgp sessions`, `bgp dataplane`, `guard` and `egress dump`
+
+Secrets are never read. Every `authPassword` value (the BGP configuration's inline password) is replaced with `REDACTED`, and objects lose their `kubectl.kubernetes.io/last-applied-configuration` annotation, which repeats the password, and their `managedFields`. Check the bundle before you share it: logs and metrics carry your addresses and node names.
+
+A part it can't read, for example without access, is listed in `index.txt` and the rest is still collected. It never overwrites a file. Logs need get on `pods/log` (the `purelb:plugin-collect` Role in `rbac-sample.yaml`), metrics get on `pods/proxy`, and `validate --live` and `egress dump` create on `pods/exec`.
+
 ## version
 
 Show plugin and component versions.

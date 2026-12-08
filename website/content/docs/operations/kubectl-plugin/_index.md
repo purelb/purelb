@@ -59,6 +59,7 @@ Command | Description
 `kubectl purelb ip <args>` | Proxy the `ip` command into a lbnodeagent pod
 `kubectl purelb dashboard` | Live monitoring view in the terminal
 `kubectl purelb version` | Show plugin and component versions
+`kubectl purelb collect` | Write a support bundle for a bug report: resources, logs, metrics and command output, with passwords redacted
 
 All commands support `--namespace`, `--context`, and `--kubeconfig` flags. Most support `--output json` or `--output yaml` for scripting.
 

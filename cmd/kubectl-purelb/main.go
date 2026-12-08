@@ -63,6 +63,7 @@ func main() {
 		newGoBGPCmd(flags),
 		newIPCmd(flags),
 		newDashboardCmd(flags),
+		newCollectCmd(flags),
 	)
 
 	// cobra prints the error (and, for an unknown command, the --help hint).
