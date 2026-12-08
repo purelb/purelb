@@ -49,9 +49,9 @@ type controller struct {
 // the controller object shouldn't be used. guardEnabled is whether the
 // address guard is configured for this node at startup: its program is
 // loaded only then.
-func NewController(l log.Logger, myNode string, guardEnabled bool, egress egresshook.Agent) (*controller, error) {
+func NewController(l log.Logger, myNode string, guardEnabled bool, egress egresshook.Agent, replies local.Replies) (*controller, error) {
 	guard := addrguard.NewAnnouncer(l, myNode, guardEnabled)
-	announcer := local.NewAnnouncer(l, myNode, guard.StandingDown, guard.Withheld, egress)
+	announcer := local.NewAnnouncer(l, myNode, guard.StandingDown, guard.Withheld, egress, replies)
 	con := &controller{
 		logger: l,
 		myNode: myNode,

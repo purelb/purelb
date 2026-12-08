@@ -47,6 +47,7 @@ import (
 	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/egresshook"
 	"purelb.io/internal/logging"
+	"purelb.io/internal/replyroute"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 	"purelb.io/pkg/generated/clientset/versioned"
 	"purelb.io/pkg/generated/informers/externalversions"
@@ -174,6 +175,9 @@ type Agent struct {
 	flows    *flowLog
 	flowView atomic.Pointer[flowView]
 	markByte atomic.Uint32
+	// replies is the LB's reply steering, nil without it: it shares the
+	// mark byte (told by the datapath goroutine) and src_valid_mark.
+	replies atomic.Pointer[replyroute.Owner]
 	// checkTable asks the next apply to read the egress table back from
 	// the kernel (datapath.TableIntact): set by the nftables watch when the
 	// table loses something and by the periodic reconcile (for element
@@ -711,6 +715,17 @@ func (a *Agent) placedAddrs() map[netip.Addr]bool {
 		return *p
 	}
 	return nil
+}
+
+// SetReplyRoute hands egress the LB's reply steering.
+func (a *Agent) SetReplyRoute(r *replyroute.Owner) {
+	a.replies.Store(r)
+}
+
+// PoolInterface reports whether ifindex is one of the pool interfaces the
+// datapath last mirrored.
+func (a *Agent) PoolInterface(ifindex int) bool {
+	return a.poolSet()[ifindex]
 }
 
 // poolSet is the pool interfaces the datapath last mirrored.

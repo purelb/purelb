@@ -23,6 +23,8 @@ import (
 	"github.com/google/nftables/xt"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
+
+	"purelb.io/internal/replyroute"
 )
 
 // Where a foreign rule sees packets, against the pod stage's classify
@@ -108,7 +110,10 @@ func ForeignMarks(c *nftables.Conn) ([]MarkUse, error) {
 	}
 	g := newRuleGraph()
 	for _, t := range tables {
-		if t.Family == nftables.TableFamilyINet && t.Name == NftTable {
+		// PureLB's own: egress's, and the reply steering's, which shares
+		// egress's byte.
+		if (t.Family == nftables.TableFamilyINet && t.Name == NftTable) ||
+			((t.Family == nftables.TableFamilyIPv4 || t.Family == nftables.TableFamilyIPv6) && t.Name == replyroute.NftTable) {
 			continue
 		}
 		// Maps a rule looks up may hold verdicts (the library reports a
@@ -169,6 +174,38 @@ func ForeignMarks(c *nftables.Conn) ([]MarkUse, error) {
 		}
 	}
 	return g.uses(), nil
+}
+
+// SteeringMarkUses reads the node's other netfilter rules' mark uses, nft's
+// and legacy iptables', once, and returns for a mark byte the ones that
+// conflict with the LB's reply steering (internal/replyroute): those that
+// set its bits in the conntrack mark anywhere, or match or set them where
+// steering marks (prerouting from -85, output) or routing reads the mark.
+func SteeringMarkUses() (func(shift uint8) []string, error) {
+	c, err := nftables.New()
+	if err != nil {
+		return nil, fmt.Errorf("opening an nftables connection: %w", err)
+	}
+	uses, err := ForeignMarks(c)
+	if err != nil {
+		return nil, err
+	}
+	legacy, err := LegacyMarks()
+	if err != nil {
+		return nil, err
+	}
+	uses = append(uses, legacy...)
+	return func(shift uint8) []string {
+		b := uint32(0xff) << shift
+		var out []string
+		for _, u := range uses {
+			if (u.Sees != 0 && u.CtSet&b != 0) ||
+				(u.Sees&(SeesAfter|SeesLocal) != 0 && (u.Mark|u.MarkSet|u.Ct)&b != 0) {
+				out = append(out, u.Where)
+			}
+		}
+		return out
+	}, nil
 }
 
 // verdictChain is the chain a map element's verdict jumps or goes to, ""

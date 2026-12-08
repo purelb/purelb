@@ -36,6 +36,7 @@ import (
 	"purelb.io/internal/lbnodeagent"
 	"purelb.io/internal/logging"
 	"purelb.io/internal/netutil"
+	"purelb.io/internal/replyroute"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 
 	"github.com/go-kit/log"
@@ -120,6 +121,13 @@ type announcer struct {
 	// egress is how the announcer reaches egress. nil means
 	// egresshook.Noop; read it through egressHook.
 	egress egresshook.Agent
+
+	// replies steers a VIP's traffic through its interface, nil without
+	// it; replyVIPs are the local VIPs on an interface, as it was last
+	// told. Written only on the service-sync goroutine (and by
+	// WithdrawAll once that has exited).
+	replies   Replies
+	replyVIPs map[netip.Addr]replyroute.VIP
 
 	// quietWithdrawn records, per renewalKey, the reason an address was
 	// last withdrawn for while the node announces nothing (or withholds
@@ -226,9 +234,76 @@ func init() {
 // because the address guard is fail-closed and not working. withheld (may
 // be nil) reports whether one address must not be announced because the
 // fail-closed guard couldn't write its rules.
-func NewAnnouncer(l log.Logger, node string, standingDown func() bool, withheld func(net.IP) bool, egress egresshook.Agent) lbnodeagent.Announcer {
+//
+// replies (may be nil) steers the traffic of a VIP on an interface other
+// than the default route's back out of it.
+func NewAnnouncer(l log.Logger, node string, standingDown func() bool, withheld func(net.IP) bool, egress egresshook.Agent,
+	replies Replies) lbnodeagent.Announcer {
 	return &announcer{logger: l, myNode: node, svcIngresses: map[string][]v1.LoadBalancerIngress{},
-		standingDown: standingDown, withheld: withheld, egress: egress}
+		standingDown: standingDown, withheld: withheld, egress: egress, replies: replies}
+}
+
+// Replies is the reply steering (internal/replyroute) as the announcer
+// uses it.
+type Replies interface {
+	// Want hands it the node's local VIPs and their interfaces.
+	Want(map[netip.Addr]replyroute.VIP)
+	// Status is what it last found for an interface's VIPs in a family.
+	Status(ifindex int, v6 bool) (replyroute.Status, bool)
+	// SetMarkField is the LBNodeAgent's egress markField.
+	SetMarkField(string)
+}
+
+// steer records that lbIP is on link, for the reply steering.
+func (a *announcer) steer(lbIP net.IP, link netlink.Link) {
+	addr, ok := netip.AddrFromSlice(lbIP)
+	if a.replies == nil || !ok {
+		return
+	}
+	addr = addr.Unmap()
+	v := replyroute.VIP{Ifindex: link.Attrs().Index, Ifname: link.Attrs().Name}
+	if cur, ok := a.replyVIPs[addr]; ok && cur == v {
+		return
+	}
+	if a.replyVIPs == nil {
+		a.replyVIPs = map[netip.Addr]replyroute.VIP{}
+	}
+	a.replyVIPs[addr] = v
+	a.replies.Want(a.replyVIPs)
+}
+
+// unsteer records that lbIP is on no interface.
+func (a *announcer) unsteer(lbIP net.IP) {
+	addr, ok := netip.AddrFromSlice(lbIP)
+	if a.replies == nil || !ok {
+		return
+	}
+	addr = addr.Unmap()
+	if _, ok := a.replyVIPs[addr]; !ok {
+		return
+	}
+	delete(a.replyVIPs, addr)
+	a.replies.Want(a.replyVIPs)
+}
+
+// announcingLocal says on svc that this node announces lbIP on link, and
+// how the reply steering routes its traffic: a Warning when it can't.
+func (a *announcer) announcingLocal(svc *v1.Service, lbIP net.IP, link netlink.Link) {
+	name := link.Attrs().Name
+	msg := fmt.Sprintf("Node %s announcing %s on interface %s", a.myNode, lbIP, name)
+	if a.replies != nil {
+		if s, ok := a.replies.Status(link.Attrs().Index, lbIP.To4() == nil); ok {
+			switch {
+			case s.Steered():
+				msg += fmt.Sprintf(", replies via %s dev %s", s.Via, name)
+			case s.Reason == replyroute.ReasonNoGateway:
+				a.client.Errorf(svc, "AnnouncingLocal",
+					"%s, but its replies aren't steered back out of %s: the main table has no default route out of it, so they leave by the default route's interface", msg, name)
+				return
+			}
+		}
+	}
+	a.client.Infof(svc, "AnnouncingLocal", "%s", msg)
 }
 
 // egressHook returns the egress hook, egresshook.Noop when none is set.
@@ -274,6 +349,13 @@ func (a *announcer) SetClient(client *k8s.Client) {
 // is wanted. Every path that means "announce nothing" now stores nil
 // explicitly, and nothing else disturbs the live config.
 func (a *announcer) SetConfig(cfg *purelbv2.Config) error {
+	if a.replies != nil {
+		field := ""
+		if e := purelbv2.EgressSpecFor(cfg.Agents); e != nil {
+			field = e.MarkField
+		}
+		a.replies.SetMarkField(field)
+	}
 	// The election selector uses the same helper, so both sides always
 	// choose the same agent (the coherence invariant).
 	agent := purelbv2.FirstLocalAgent(cfg.Agents)
@@ -681,6 +763,7 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 		return err
 	}
 	RecordAddressAddition()
+	a.steer(lbIP, announceInt)
 	key := renewalKey(nsName, lbIP.String())
 	a.announced.Store(key, struct{}{})
 	a.egressHook().ServiceAddress(nsName, lbIP, true)
@@ -701,7 +784,7 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 		}
 		a.dadFailed.Delete(lbIP.String()) // passed: a later failure starts at the first retry
 	}
-	a.client.Infof(svc, "AnnouncingLocal", "Node %s announcing %s on interface %s", a.myNode, lbIP, announceInt.Attrs().Name)
+	a.announcingLocal(svc, lbIP, announceInt)
 
 	// Claim this IP's slot in the announcing-<family> annotation. The IP is
 	// the slot key: whichever node wins the election for it owns the entry,
@@ -946,6 +1029,7 @@ func (a *announcer) deleteAddress(nsName, reason string, svcAddr net.IP) error {
 			"reason", reason, "removed", removed, "error", err)
 		return err
 	}
+	a.unsteer(svcAddr)
 	logging.Info(a.logger, "event", "withdrawAddress", "ip", svcAddr, "service", nsName,
 		"reason", reason, "removed", removed)
 	if removed == 0 {

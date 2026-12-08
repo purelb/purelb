@@ -21,7 +21,7 @@ Cluster-wide health overview.
 kubectl purelb status
 ```
 
-Shows: component health (allocator, lbnodeagent pods), pool utilization summary, election health, BGP session summary, managed service count, the [address guard]({{< relref "/docs/configuration/address-guard" >}}) mode across nodes (for example `enforce 4 | monitor 1`, or `off`) with any nodes that need an `lbnodeagent` restart or have stood down (read live from the agents, as `guard` does), and overall status with warnings.
+Shows: component health (allocator, lbnodeagent pods), pool utilization summary, election health, BGP session summary, managed service count, the [address guard]({{< relref "/docs/configuration/address-guard" >}}) mode across nodes (for example `enforce 4 | monitor 1`, or `off`) with any nodes that need an `lbnodeagent` restart or have stood down (read live from the agents, as `guard` does), where Services have local pool addresses the nodes whose [reply steering]({{< relref "/docs/configuration/lbnodeagent#multi-nic-nodes-reply-routing" >}}) leaves VIPs unsteered or whose agent couldn't be read (the same read), and overall status with warnings.
 
 ## pools
 
@@ -173,7 +173,7 @@ Break-glass: remove egress from nodes whose agent can't.
 kubectl purelb egress cleanup (--node <node> | --all) [--force]
 ```
 
-Runs a privileged pod on each node that removes the CNI chain entry and plugin, programs, pins, nft table, routing rules and tunnel, and the plugin's files. It resets egress's flows. It refuses while an LBNodeAgent enables egress, since the agent would put it all back, unless given `--force`. Needs the `purelb:plugin-egress-admin` Role in `rbac-sample.yaml`.
+Runs a privileged pod on each node that removes the CNI chain entry and plugin, programs, pins, nft table, routing rules and tunnel, and the plugin's files, and the node agent's reply steering. It resets egress's flows. It refuses while an LBNodeAgent enables egress, since the agent would put it all back, unless given `--force`. Needs the `purelb:plugin-egress-admin` Role in `rbac-sample.yaml`.
 
 ## egress release-finalizers
 

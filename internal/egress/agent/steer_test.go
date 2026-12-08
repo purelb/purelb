@@ -29,6 +29,7 @@ import (
 
 	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/egresshook"
+	"purelb.io/internal/replyroute"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 	listers "purelb.io/pkg/generated/listers/purelb/v2"
 )
@@ -251,4 +252,16 @@ func TestSlotMTU(t *testing.T) {
 	assert.Equal(t, 1444, slotMTU(v6, 1464, 1444, 1500))
 	assert.Equal(t, 1400, slotMTU(v6, 1464, 0, 1400), "no tunnel peer")
 	assert.Zero(t, slotMTU(v6, 1464, 0, 0))
+}
+
+// Reply steering shares the mark byte and the rule space: its values sit
+// between egress's pool interface values and the tunnel field, its tables
+// above the pool tables, and egress counts those tables its own.
+func TestReplySteeringApartFromEgress(t *testing.T) {
+	lastPool := replyFlag + 1 + (datapath.MaxPoolInterfaces - 1)
+	assert.Less(t, lastPool, int(replyroute.ValueBase))
+	assert.Less(t, int(replyroute.ValueBase)+replyroute.MaxInterfaces-1, int(datapath.TunnelField))
+	assert.Less(t, datapath.PoolTableBase+datapath.MaxPoolInterfaces-1, replyroute.TableBase)
+	assert.Less(t, replyroute.PrefTable, datapath.PrefReply, "steering's rules come before egress's")
+	assert.True(t, ownTable(replyroute.TableBase) && ownTable(replyroute.TableBase+replyroute.MaxInterfaces-1))
 }

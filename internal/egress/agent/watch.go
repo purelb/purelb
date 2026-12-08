@@ -28,6 +28,7 @@ import (
 
 	"purelb.io/internal/egress/datapath"
 	"purelb.io/internal/logging"
+	"purelb.io/internal/replyroute"
 )
 
 // The datapath's kernel objects can change under the agent: the main
@@ -374,7 +375,8 @@ func poolRoute(r netlink.Route, pools map[int]bool) bool {
 // prohibit and reply targets, or a pool interface's.
 func ownTable(table int) bool {
 	return table == datapath.TunnelTable || table == datapath.ProhibitTable || table == datapath.ReplyTable ||
-		(table >= datapath.PoolTableBase && table < datapath.PoolTableBase+datapath.MaxPoolInterfaces)
+		(table >= datapath.PoolTableBase && table < datapath.PoolTableBase+datapath.MaxPoolInterfaces) ||
+		replyroute.OwnTable(table)
 }
 
 // defaultRoute reports whether r is a default route, either family.
