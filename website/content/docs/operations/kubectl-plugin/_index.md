@@ -36,13 +36,19 @@ Command | Description
 `kubectl purelb status` | Cluster-wide health overview: components, pools, election, BGP, services, address guard
 `kubectl purelb pools` | ServiceGroup pool utilization (total, used, free per range)
 `kubectl purelb services` | All PureLB-managed services with announcer info
+`kubectl purelb services reevaluate` | Have the allocator re-evaluate Services' addresses, and show each before and after
 `kubectl purelb election` | Node Lease status, subnet coverage, health
 `kubectl purelb bgp sessions` | BGP neighbor state per node
 `kubectl purelb bgp dataplane` | Route pipeline: netlinkImport -> RIB -> advertise -> netlinkExport
+`kubectl purelb bgp reset` | Reset BGP sessions, hard or soft, and wait until each is established again
+`kubectl purelb agent restart` | Restart node agents or the allocator, and wait until each is working again
 `kubectl purelb inspect <ns/svc>` | Deep-dive single service diagnosis, including what the address guard allows on each address
 `kubectl purelb guard` | Address guard state per node, live from the agents: loaded, attached, restart pending, drops
 `kubectl purelb validate` | Configuration consistency checks; `--live` also checks each node's egress settings
-`kubectl purelb egress trace <ns/pod> --dst <dst>` | What egress does with a pod's flow: policy, address, ports, holders, route
+`kubectl purelb egress list` | Every Egress and ClusterEgress, one row per address: announcers, slices, problems
+`kubectl purelb egress inspect <ns/name>` | One policy: conditions, addresses, slices by node, selected and excluded pods, events
+`kubectl purelb egress nodes` | Each node's egress state from its EgressNodeState: stage, ready, slots, Lease
+`kubectl purelb egress trace <ns/pod> [--dst <dst>]` | What egress does with a pod, or with one flow: policy, address, ports, holders, route
 `kubectl purelb egress dump` | Each node's egress conditions and datapath, read live
 `kubectl purelb egress cleanup` | Break-glass: remove egress from a node whose agent can't
 `kubectl purelb egress release-finalizers` | Break-glass: free policies stuck without the allocator

@@ -211,21 +211,63 @@ State | Meaning
 
 This state exists only in the agents' metrics, which the plugin reads through the API server's pod proxy: it needs `get` on `pods/proxy` in the PureLB namespace, which `cmd/kubectl-purelb/rbac-sample.yaml` grants with a separate namespaced Role (`purelb:plugin-metrics`). That permission is wider than reading metrics: it lets its holder send an HTTP GET to any port of any pod in the namespace, and because lbnodeagent runs with `hostNetwork`, that means any HTTP service on a node's address the API server can reach. Bind it only to users who should have that. Without it, the command says so and shows the state as unknown. `status` reads the same state to flag nodes that need a restart or have stood down: while some LBNodeAgent configures the guard, and after a change that may have removed it (an LBNodeAgent edited, or an `AddressGuardRestartRequired` Event, since the oldest agent started).
 
-## egress trace
+## egress list
 
-What egress does with a pod's flow.
+Every Egress and ClusterEgress, one row per address.
 
 ```sh
-kubectl purelb egress trace <namespace/pod> --dst <address[:port][/protocol]> [flags]
+kubectl purelb egress list [-o json|yaml]
+```
+
+Each policy's `Ready` condition, the pods it selects, and for each address its family, the nodes announcing it, its slices active and free, and the policy's False conditions. A policy without addresses has one row. Under a ServiceGroup's `statusDetail: Redacted` the announcers are left out.
+
+## egress inspect
+
+Everything about one policy: `namespace/name` for an Egress, `name` for a ClusterEgress.
+
+```sh
+kubectl purelb egress inspect (<namespace/name> | <name>) [-o json|yaml]
+```
+
+Its ServiceGroup (or, with `serviceRef`, its Service), priority and `failurePolicy`; its conditions with their messages; its addresses with pool, placement, announcers and capacity; each node's slice of each address, with its ports and state; the pods it selects, by node; the pods it excludes and why; and its last 20 events. A ClusterEgress's events are in the `default` namespace; under `Redacted` the events that name nodes are on the address's EgressEndpoints, and are shown too.
+
+## egress nodes
+
+Each node's egress state, from its EgressNodeState.
+
+```sh
+kubectl purelb egress nodes [-o json|yaml]
+```
+
+Column | Meaning
+-------|--------
+`CAPABLE` | The node's `purelb.io/egress-capable` label
+`STAGE` | The pod stage its agent reports: `Netfilter`, `EBPF`, or `Unprobed` until a selected pod starts there
+`READY` | Its `DatapathReady` condition
+`SLOTS` | Pod-set slots in use
+`PROGRAMMED` | The release of the agent that programmed it
+`LEASE` | Whether the node's election Lease is `live` or `lapsed`
+`PROBLEMS` | Its False conditions and address faults
+
+Read from the API, without exec. A node without an EgressNodeState shows `-`. `egress dump` reads the nodes themselves.
+
+## egress trace
+
+What egress does with a pod, or with one of its flows.
+
+```sh
+kubectl purelb egress trace <namespace/pod> [--dst <address[:port][/protocol]>] [flags]
 ```
 
 Flag | Description
 -----|------------
 `--dst` | Destination. IPv6 with a port: `[2001:db8::1]:53/udp`. The protocol defaults to TCP
-`--live` | Also read the pod's node's and the holders' datapaths
+`--live` | Also read the pod's node's and the holders' datapaths. Needs `--dst`
 `-o`, `--output` | `json` or `yaml`
 
-The policies selecting the pod, by rank, and which cover the destination; the winner and its `failurePolicy`; the address and ports the pod's node has; the pod stage; the nodes holding the address, and whether the flow goes `direct` or through the `tunnel`. It's computed from API objects, without knowing the cluster's networks, so a destination inside the cluster reads as covered and doesn't use egress.
+Without `--dst`: the policies selecting the pod, highest rank first, with their destinations, and the address and ports the pod's node has for each; the policies that exclude it, and why; or that no policy selects it.
+
+With `--dst`: the policies selecting the pod, by rank, and which cover the destination; the winner and its `failurePolicy`; the address and ports the pod's node has; the pod stage; the nodes holding the address, and whether the flow goes `direct` or through the `tunnel`. It's computed from API objects, without knowing the cluster's networks, so a destination inside the cluster reads as covered and doesn't use egress.
 
 `--live` needs `create` on `pods/exec` in the PureLB namespace: the `purelb:plugin-egress-live` Role in `rbac-sample.yaml`. That runs commands as the agent, with its capabilities.
 

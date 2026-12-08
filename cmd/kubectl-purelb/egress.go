@@ -63,9 +63,10 @@ const diagBinary = "/ko-app/lbnodeagent"
 func newEgressCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "egress",
-		Short: "Trace, dump and repair egress",
+		Short: "Inspect, trace, dump and repair egress",
 	}
-	cmd.AddCommand(newEgressTraceCmd(flags), newEgressDumpCmd(flags), newEgressCleanupCmd(flags), newEgressReleaseCmd(flags))
+	cmd.AddCommand(newEgressListCmd(flags), newEgressInspectCmd(flags), newEgressNodesCmd(flags),
+		newEgressTraceCmd(flags), newEgressDumpCmd(flags), newEgressCleanupCmd(flags), newEgressReleaseCmd(flags))
 	return cmd
 }
 
@@ -206,6 +207,8 @@ type policyOf struct {
 	priority int32
 	created  time.Time
 	uid      string
+	status   purelbv2.EgressStatus
+	service  string // an Egress's serviceRef
 }
 
 // allPolicies lists Egresses and ClusterEgresses.
@@ -223,13 +226,16 @@ func allPolicies(ctx context.Context, c *clients) ([]policyOf, error) {
 		e := &es[i]
 		out = append(out, policyOf{ref: egress.PolicyRef{Kind: egress.KindEgress, Namespace: e.Namespace, Name: e.Name},
 			spec: e.Spec.EgressPolicy, group: e.Spec.ServiceGroup, priority: e.Spec.Priority,
-			created: e.CreationTimestamp.Time, uid: string(e.UID)})
+			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status})
+		if e.Spec.ServiceRef != nil {
+			out[len(out)-1].service = e.Spec.ServiceRef.Name
+		}
 	}
 	for i := range cs {
 		e := &cs[i]
 		out = append(out, policyOf{ref: egress.PolicyRef{Kind: egress.KindClusterEgress, Name: e.Name},
 			spec: e.Spec.EgressPolicy, group: e.Spec.ServiceGroup, priority: e.Spec.Priority,
-			created: e.CreationTimestamp.Time, uid: string(e.UID)})
+			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status})
 	}
 	return out, nil
 }
@@ -259,17 +265,22 @@ func newEgressTraceCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	var output, dst string
 	var live bool
 	cmd := &cobra.Command{
-		Use:   "trace <namespace/pod> --dst <address[:port][/protocol]>",
-		Short: "Show what egress does with a pod's flow",
-		Long: `Show which policy gives a pod's flow its address, the address and ports it
-leaves by, the nodes holding that address and whether the flow goes direct or
-through the tunnel. Destinations inside the cluster's own networks never use
-egress, whatever a policy says.
+		Use:   "trace <namespace/pod> [--dst <address[:port][/protocol]>]",
+		Short: "Show what egress does with a pod, or with one of its flows",
+		Long: `With --dst, show which policy gives a pod's flow its address, the address and
+ports it leaves by, the nodes holding that address and whether the flow goes
+direct or through the tunnel. Destinations inside the cluster's own networks
+never use egress, whatever a policy says.
+
+Without --dst, show the pod's view: every policy that selects it, highest rank
+first, with its destinations and the pod's node's slice of each address, and
+every policy that excludes it, with the reason.
 
 It is computed from API objects. With --live it also reads the pod's node's and
 the holders' datapaths, through kubectl exec, which needs create on pods/exec in
 the PureLB namespace (see rbac-sample.yaml).`,
-		Example: `  kubectl purelb egress trace voice/sip-0 --dst 203.0.113.50:443/tcp
+		Example: `  kubectl purelb egress trace voice/sip-0
+  kubectl purelb egress trace voice/sip-0 --dst 203.0.113.50:443/tcp
   kubectl purelb egress trace voice/sip-0 --dst [2001:db8::50]:53/udp --live -o json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -281,11 +292,25 @@ the PureLB namespace (see rbac-sample.yaml).`,
 			if !ok {
 				return fmt.Errorf("want <namespace/pod>, got %q", args[0])
 			}
-			d, err := parseDst(dst)
+			c, err := newClients(flags)
 			if err != nil {
 				return err
 			}
-			c, err := newClients(flags)
+			if dst == "" {
+				if live {
+					return fmt.Errorf("--live needs --dst")
+				}
+				v, err := runPodView(cmd.Context(), c, ns, name)
+				if err != nil {
+					return err
+				}
+				if format != outputTable {
+					return printStructured(format, v)
+				}
+				renderPodView(os.Stdout, v)
+				return nil
+			}
+			d, err := parseDst(dst)
 			if err != nil {
 				return err
 			}
@@ -301,9 +326,8 @@ the PureLB namespace (see rbac-sample.yaml).`,
 		},
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table, json, yaml")
-	cmd.Flags().StringVar(&dst, "dst", "", "Destination: address[:port][/protocol]")
-	cmd.Flags().BoolVar(&live, "live", false, "Also read the nodes' datapaths through kubectl exec")
-	_ = cmd.MarkFlagRequired("dst")
+	cmd.Flags().StringVar(&dst, "dst", "", "Destination: address[:port][/protocol]; without it, the pod's view")
+	cmd.Flags().BoolVar(&live, "live", false, "Also read the nodes' datapaths through kubectl exec (needs --dst)")
 	return cmd
 }
 
@@ -396,12 +420,7 @@ func traceAddress(ctx context.Context, c *clients, r *traceResult, p *policyOf, 
 			if s.Endpoints != ep.Name {
 				continue
 			}
-			r.Address, r.SliceState = ep.Spec.Address, s.State
-			if s.Identity != "" || s.SliceSize == 0 {
-				r.Ports = "1-65535"
-			} else {
-				r.Ports = fmt.Sprintf("%d-%d", s.Index*s.SliceSize, (s.Index+1)*s.SliceSize-1)
-			}
+			r.Address, r.SliceState, r.Ports = ep.Spec.Address, s.State, slicePorts(s)
 		}
 		if r.Address == "" {
 			continue
