@@ -39,12 +39,13 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
 import pytest
 
-from purelb_e2e import TEST_NAMESPACE, backend, metrics, nodes, topology
+from purelb_e2e import TEST_NAMESPACE, backend, guard, metrics, nodes, topology
 from purelb_e2e.cluster import Cluster
 from purelb_e2e.wait import wait_until, wait_while
 
@@ -250,7 +251,7 @@ def test_the_router_is_peered_with_every_node(
 @pytest.mark.parametrize("family", ["IPv4", "IPv6"])
 def test_the_router_learns_a_host_route_via_every_node(
     cluster: Cluster, topo: topology.Topology, router, bgp_group, lb_service,
-    gobgpd_metrics, family: str,
+    gobgpd_metrics, family: str, kube_context: str,
 ):
     """A VIP becomes a /32 (or /128) in the router's RIB, ECMP over all nodes.
 
@@ -258,6 +259,10 @@ def test_the_router_learns_a_host_route_via_every_node(
     and the router should end up with one next-hop per node. Fewer
     next-hops is not a cosmetic difference: it is capacity and redundancy
     silently missing. Cross-check that every node's gobgpd advertises it.
+
+    Then `kubectl purelb bgp reset --node` hard-resets one node's
+    sessions: it returns once they are established again, gobgpd reports
+    the session established, and the router has the node's next-hop back.
     """
     if family == "IPv6" and not topo.has_ipv6:
         pytest.skip("cluster has no IPv6")
@@ -286,6 +291,19 @@ def test_the_router_learns_a_host_route_via_every_node(
     )
 
     wait_advertised(topo, gobgpd_metrics, family, advertised, rose=True)
+
+    node = sorted(topo.node_ips)[0]
+    out = guard.plugin_run(kube_context, "bgp", "reset", "--node", node)
+    assert re.search(rf"^{re.escape(node)}\s+\S+\s+up since \S+\s+up since \S+\s+established again after ", out, re.M), out
+    assert "not established" not in out, out
+    assert gobgpd_metrics(node).counter(
+        "bgp_peer_state", session_state="SESSION_STATE_ESTABLISHED") >= 1, f"{node}: gobgpd reports no established session"
+    hops = wait_until(
+        lambda: (lambda got: got if len(got) >= len(topo.node_ips) else None)(router.nexthops(prefix)),
+        timeout=CONVERGE, interval=3.0,
+        description=f"{prefix} to have every node's next-hop again after resetting {node}",
+    )
+    assert len(hops) == len(topo.node_ips), f"{prefix} after the reset: {hops}"
 
 
 @pytest.mark.parametrize(

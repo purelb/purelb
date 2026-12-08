@@ -39,6 +39,7 @@ visibly rather than silently allocating something else.
 from __future__ import annotations
 
 import json
+import re
 import ipaddress
 import time
 from typing import Dict, Iterator, List, Optional
@@ -719,34 +720,40 @@ def test_a_remote_address_survives_losing_one_node(
 
 
 def test_a_restarted_agent_re_announces(
-    cluster: Cluster, topo: topology.Topology, remote_group, lb_service
+    cluster: Cluster, topo: topology.Topology, remote_group, lb_service, kube_context: str
 ):
     """An agent that restarts must put the address back.
 
     Remote announcements are not renewed on a timer, so if a restarting
     agent failed to re-add the address nothing else would, and that node
     would drop out of the ECMP set silently.
+
+    The restart is `kubectl purelb agent restart --node`, which returns
+    only once the new pod is Ready and holds the node's Lease; the new
+    agent logs its start.
     """
     group = remote_group()
-    vip = lb_service("remote-restart", ["IPv4"], annotations={SERVICE_GROUP: group})[0]
-    wait_every_node_announcing(topo, vip, timeout=90, cluster=cluster)
+    families = ["IPv4", "IPv6"] if topo.has_ipv6 else ["IPv4"]
+    vips = lb_service("remote-restart", families, annotations={SERVICE_GROUP: group})
+    for vip in vips:
+        wait_every_node_announcing(topo, vip, timeout=90, cluster=cluster)
 
     node = sorted(topo.node_ips)[0]
     pod = cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", node)
     assert pod is not None
-    cluster.delete_pod(cluster.purelb_namespace, pod.metadata.name, grace_seconds=10)
+    out = guard.plugin_run(kube_context, "agent", "restart", "--node", node)
+    assert re.search(rf"^{re.escape(node)}: {re.escape(pod.metadata.name)} -> \S+: Ready at .*, Lease held at ", out, re.M), out
+    new = cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", node)
+    assert new is not None and new.metadata.uid != pod.metadata.uid, f"{node}: the agent pod wasn't replaced"
+    started = cluster.pod_logs(cluster.purelb_namespace, new.metadata.name, new.metadata.creation_timestamp, "lbnodeagent")
+    assert '"msg":"Starting"' in started, f"{node}: the new agent logged no start"
 
-    wait_until(
-        lambda: cluster.daemonset_ready(
-            cluster.purelb_namespace, "lbnodeagent", expect_nodes=len(topo.node_ips)
-        ) or None,
-        timeout=180, interval=3.0, description="the DaemonSet to be whole again",
-    )
-    wait_until(
-        lambda: (lambda got: got if node in got else None)(nodes_announcing(topo, vip)),
-        timeout=120, interval=3.0,
-        description=f"{node} to re-announce {vip} after its agent restarted",
-    )
+    for vip in vips:
+        wait_until(
+            lambda vip=vip: (lambda got: got if node in got else None)(nodes_announcing(topo, vip)),
+            timeout=120, interval=3.0,
+            description=f"{node} to re-announce {vip} after its agent restarted",
+        )
 
 
 # ------------------------------------------------------------ multi-pool

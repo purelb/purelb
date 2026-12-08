@@ -36,13 +36,14 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import threading
 from typing import Dict, List
 
 import pytest
 
-from purelb_e2e import TEST_NAMESPACE, metrics, nodes, topology
-from purelb_e2e.cluster import Cluster
+from purelb_e2e import TEST_NAMESPACE, guard, metrics, nodes, topology
+from purelb_e2e.cluster import Cluster, utcnow
 from purelb_e2e.wait import wait_until, wait_while
 
 NAMESPACE = TEST_NAMESPACE
@@ -250,15 +251,21 @@ def test_allow_local_annotation_preserves_etp_local(
 
 
 def test_re_evaluate_annotation_is_consumed(
-    cluster: Cluster, default_servicegroup: str, lb_service
+    cluster: Cluster, default_servicegroup: str, lb_service, topo: topology.Topology,
+    kube_context: str,
 ):
     """The one-shot trigger is cleared, and the address survives it.
 
     A trigger that is not cleared re-fires on every resync. An address
     that does not survive would make the annotation a re-allocation, and
     a live service would change address under a support command.
+
+    Then `kubectl purelb services reevaluate` does the same: it waits for
+    the allocator, reports each family's address kept, and the allocator
+    logged the reprocessing.
     """
-    before = lb_service("echo-reeval", ["IPv4"])[0]
+    families = ["IPv4", "IPv6"] if topo.has_ipv6 else ["IPv4"]
+    before = lb_service("echo-reeval", families)
     cluster.core.patch_namespaced_service(
         "echo-reeval", NAMESPACE,
         {"metadata": {"annotations": {RE_EVALUATE: "true"}}},
@@ -270,7 +277,17 @@ def test_re_evaluate_annotation_is_consumed(
         description="the re-evaluate annotation to be consumed",
     )
     after = cluster.service_ingress_ips(NAMESPACE, "echo-reeval")
-    assert after == [before], f"address changed across re-evaluate: {before} -> {after}"
+    assert sorted(after) == sorted(before), f"address changed across re-evaluate: {before} -> {after}"
+
+    since = utcnow()
+    out = guard.plugin_run(kube_context, "services", "reevaluate", f"{NAMESPACE}/echo-reeval", timeout=120)
+    for fam in families:
+        assert re.search(rf"echo-reeval\s+{fam}\s+\S+\s+\S+\s+kept", out), f"{fam} not reported kept:\n{out}"
+    assert cluster.annotation(NAMESPACE, "echo-reeval", RE_EVALUATE) in (None, ""), "the plugin left the annotation"
+    after = cluster.service_ingress_ips(NAMESPACE, "echo-reeval")
+    assert sorted(after) == sorted(before), f"address changed across the plugin's re-evaluate: {before} -> {after}"
+    logs = "".join(cluster.component_logs("allocator", since).values())
+    assert "re-evaluate annotation detected" in logs, "the allocator didn't log the plugin's re-evaluate"
 
 
 def _in_band(address: str, band: str) -> bool:

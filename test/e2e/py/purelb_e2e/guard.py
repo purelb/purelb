@@ -118,3 +118,16 @@ def plugin_json(context: str, *args: str) -> Any:
     )
     assert proc.returncode == 0, f"kubectl purelb {' '.join(args)} failed: {proc.stderr[:400]}"
     return json.loads(proc.stdout)
+
+
+def plugin_run(context: str, *args: str, timeout: float = 600) -> str:
+    """Run a kubectl-purelb command that changes the cluster, with --yes, and
+    return its output. The command waits for its own result, so a non-zero
+    exit is the command saying it didn't work."""
+    assert PLUGIN.exists(), f"{PLUGIN} not built; run `make plugin`"
+    proc = subprocess.run(  # noqa: S603
+        [str(PLUGIN), *args, "--yes", "--context", context],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    assert proc.returncode == 0, f"kubectl purelb {' '.join(args)} failed:\n{proc.stdout[-1500:]}\n{proc.stderr[-800:]}"
+    return proc.stdout
