@@ -262,7 +262,7 @@ kubectl get podmonitors,servicemonitors -A -o yaml | grep -nE 'gobgp-(metrics|he
 ### Upgrade order
 
 Apply the CRDs, then the workloads. On Helm, apply the CRDs by hand: Helm never
-upgrades them (see [Upgrading]({{< relref "/docs/getting-started/install#upgrading" >}})).
+upgrades them (see [Upgrading]({{< relref "/docs/migration/upgrading" >}})).
 While the rollout is in progress, an old v0.2.4 pod cannot write an unhealthy
 node's BGPNodeStatus against the new CRD (`healthy` is now required); this
 clears as each pod is replaced.

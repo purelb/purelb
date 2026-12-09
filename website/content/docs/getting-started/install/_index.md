@@ -2,104 +2,167 @@
 title: "Install"
 description: "Install PureLB with a manifest or with Helm, and check that it is running."
 weight: 20
-aliases: ["/docs/installation/helm/"]
+aliases: ["/docs/installation/helm/", "/docs/installation/manifest/"]
 ---
 
-Helm provides full configuration control and is recommended for production deployments.
+PureLB installs into the `purelb-system` namespace, from a manifest or a Helm chart. Check the [prerequisites]({{< relref "/docs/getting-started/prerequisites" >}}) first.
 
-## Add the Helm Repository
+## What Each Install Includes
 
-```sh
-helm repo add purelb https://purelb.io/charts
-helm repo update
-```
+Every install runs the **allocator** (a Deployment) and a **node agent** on every node (the `lbnodeagent` DaemonSet), and creates a default **LBNodeAgent** resource that suits most clusters. Two parts are optional:
+
+- **BGP**: the k8gobgp sidecar in each node agent pod, which advertises remote (routed) addresses. Needed only for remote pools.
+- **Egress**: the egress RBAC, the node agent's egress host paths, and the `purelb-cni` DaemonSet. Installed, egress is idle: it does nothing until you [turn it on]({{< relref "/docs/getting-started/first-egress" >}}) in an LBNodeAgent.
+
+Install | BGP | Egress
+--------|-----|-------
+`install-<version>.yaml` | Yes | Yes
+`install-noegress-<version>.yaml` | Yes | No
+`install-nobgp-<version>.yaml` | No | No
+Helm chart, defaults | Yes | No
+Helm, `--set egress.enabled=true` | Yes | Yes
+Helm, `--set gobgp.enabled=false` | No | As `egress.enabled`
+
+The manifest includes egress by default and the Helm chart doesn't. Either way, nothing changes on the nodes until an LBNodeAgent enables egress. Every install installs all the CRDs it needs; the Helm chart always installs the egress CRDs.
 
 ## Install
 
+{{< tabs >}}
+
+{{% tab "Manifest" %}}
+Apply the CRDs first, then the install manifest. The manifest includes a default `LBNodeAgent`, which the API server accepts only once its CRD is registered.
+
 ```sh
-helm install --create-namespace --namespace=purelb-system purelb purelb/purelb
+VERSION=v0.17.0
+kubectl apply -f https://github.com/purelb/purelb/releases/download/${VERSION}/install-crds-${VERSION}.yaml
+kubectl apply -f https://github.com/purelb/purelb/releases/download/${VERSION}/install-${VERSION}.yaml
 ```
 
-### Install Without BGP
+For the other variants, use the matching pair of files:
+
+Variant | CRDs | Manifest
+--------|------|---------
+Without egress | `install-crds-noegress-${VERSION}.yaml` | `install-noegress-${VERSION}.yaml`
+Without BGP (and without egress) | `install-crds-nobgp-${VERSION}.yaml` | `install-nobgp-${VERSION}.yaml`
+
+Each release also publishes `SHA256SUMS` for its files.
+{{% /tab %}}
+
+{{% tab "Helm" %}}
+From the chart repository:
 
 ```sh
-helm install --create-namespace --namespace=purelb-system purelb purelb/purelb \
-    --set gobgp.enabled=false
+VERSION=v0.17.0
+helm repo add purelb https://purelb.io/charts
+helm repo update
+helm install --create-namespace --namespace=purelb-system purelb purelb/purelb --version ${VERSION}
 ```
 
-### Install via OCI Registry (Helm 3.8+)
+or from the OCI registry, with no repository to add:
 
 ```sh
+VERSION=v0.17.0
 helm install --create-namespace --namespace=purelb-system purelb \
-    oci://ghcr.io/purelb/purelb/charts/purelb --version v0.16.6
+    oci://ghcr.io/purelb/purelb/charts/purelb --version ${VERSION}
 ```
 
-## Key Configuration Values
+Add these to either command as needed:
 
-Value | Default | Description
-------|---------|------------
-`gobgp.enabled` | `true` | Enable k8gobgp BGP sidecar
-`lbnodeagent.localInterface` | `default` | Interface for local address announcement
-`lbnodeagent.dummyInterface` | `kube-lb0` | Dummy interface for remote addresses
-`leaseConfig.leaseDuration` | `10s` | Election lease duration; renewed every half of it
-`leaseConfig.renewDeadline` | `7s` | Accepted but not used
-`leaseConfig.retryPeriod` | `2s` | Accepted but not used
-`serviceGroup.create` | `false` | Create a default ServiceGroup during install
-`defaultAnnouncer` | `PureLB` | LoadBalancer controller name
+Option | Effect
+-------|-------
+`--set egress.enabled=true` | Installs egress, idle until an LBNodeAgent enables it
+`--set gobgp.enabled=false` | Leaves out the k8gobgp sidecar
+`--values my-values.yaml` | Any other [chart values]({{< relref "/docs/reference/helm-values" >}})
 
-See the [Helm Values Reference]({{< relref "/docs/reference/helm-values" >}}) for the complete list.
-
-## Overriding Values
-
-Create a YAML file with your overrides:
+On k3s with its own flannel, egress's `purelb-cni` must find k3s's CNI directories:
 
 ```yaml
----
+egress:
+  enabled: true
+  cni:
+    confDir: /var/lib/rancher/k3s/agent/etc/cni/net.d
+    binDir: /var/lib/rancher/k3s/data/cni
+```
+
+RKE2 uses the default paths.
+
+A values file sets the rest the same way. For example, to let the allocator run on control-plane nodes and tune Gratuitous ARP:
+
+```yaml
 allocator:
   tolerations:
   - effect: NoSchedule
     key: node-role.kubernetes.io/control-plane
-
 lbnodeagent:
   garpConfig:
     enabled: true
     count: 3
     interval: 500ms
 ```
+{{% /tab %}}
 
-Install with the overrides file:
+{{< /tabs >}}
 
-```sh
-helm install --create-namespace --namespace=purelb-system \
-    --values=my-values.yaml purelb purelb/purelb
-```
-
-## Upgrading
-
-> **Note:** These instructions are for upgrading between `purelb.io/v2` releases.
-> If you are upgrading from the GitLab **v0.13** release (or any pre-v2 version),
-> the CRD API version and namespace changed — follow the
-> [v1 to v2 migration guide]({{< relref "/docs/migration/v1-to-v2" >}}) instead.
-
-Helm installs the chart's CRDs on first install but **never upgrades them**.
-Apply the new release's CRDs first, then upgrade the chart. Without this the
-cluster keeps the old CRD schemas, and the API server silently drops fields the
-new release relies on:
+## Check That It's Running
 
 ```sh
-VERSION=v0.17.0   # the release you are upgrading to
-kubectl apply --server-side --force-conflicts \
-    -f https://github.com/purelb/purelb/releases/download/${VERSION}/install-crds-${VERSION}.yaml
-helm repo update
-helm upgrade --namespace=purelb-system purelb purelb/purelb --version ${VERSION}
+kubectl get pods -n purelb-system -o wide
 ```
 
-Apply `install-crds-${VERSION}.yaml` whatever the chart's values: the chart installs every PureLB CRD, including the k8gobgp and egress ones, so that is the file that updates them all.
+```plaintext
+NAME                         READY   STATUS    RESTARTS   AGE   IP              NODE
+allocator-79b8fdf567-9c4bt   1/1     Running   0          79s   10.244.2.20     node-3
+lbnodeagent-8xkcs            2/2     Running   0          79s   192.0.2.103     node-3
+lbnodeagent-cr5bs            2/2     Running   0          79s   192.0.2.101     node-1
+lbnodeagent-q7dmb            2/2     Running   0          79s   192.0.2.102     node-2
+purelb-cni-5tqh6             1/1     Running   0          79s   192.0.2.103     node-3
+purelb-cni-9m2cd             1/1     Running   0          79s   192.0.2.102     node-2
+purelb-cni-k45pw             1/1     Running   0          79s   192.0.2.101     node-1
+```
 
-Each PureLB CRD carries the release it belongs to (the annotation `purelb.io/crd-version`). The chart checks it: if any installed PureLB CRD is from another release, `helm install` or `helm upgrade` stops before changing anything and tells you to apply the CRDs first. `skipCRDVersionCheck=true` skips the check, for emergencies only. The allocator and the node agents also compare the stamp with their own release, at startup and every 10 minutes, and report a mismatch in `purelb_crd_stale` and a Warning event.
+There is one allocator, and one `lbnodeagent` pod per node: `2/2` with the k8gobgp sidecar, `1/1` without BGP. The `purelb-cni` pods are there only when egress is installed.
 
-Existing services retain their allocated addresses during the upgrade.
+With the [kubectl-purelb plugin]({{< relref "/docs/operations/kubectl-plugin" >}}) installed, `kubectl purelb status` checks everything at once:
 
-## Egress
+```plaintext
+PureLB Cluster Status
+=====================
+Components:  Allocator 1/1 Running | LBNodeAgents 3/3 Running | k8gobgp 3/3 Running
+Pools:       no pools exhausted
+Election:    3/3 nodes healthy | 2 subnets covered
+BGP:         not configured
+Services:    0 services, 0 IPs | 0 problem(s)
+Addr guard:  off
 
-`egress.enabled` (default `false`) installs [egress]({{< relref "/docs/configuration/egress-policies" >}})'s RBAC, the agent's egress hostPaths and the `purelb-cni` DaemonSet, idle until an LBNodeAgent enables it. To use egress, install with `--set egress.enabled=true`. Helm always installs the egress CRDs, since it can't template `crds/`; with `egress.enabled: false` the allocator and agents find no egress RBAC, log that egress isn't installed, and run without it. They decide at startup: changing the value restarts the allocator unless `priorityClassName` is set, in which case restart it yourself. Setting it to `false` is refused while any node has egress programmed: without egress's RBAC and `purelb-cni` the agents couldn't tear it down. Disable egress in every LBNodeAgent first and wait until no EgressNodeState reports `status.programmed`. A manifest install can't refuse it, so do the same before switching to `install-noegress`. On RKE2 and k3s, set the `purelb-cni` CNI paths in the chart's values.
+Overall: OK
+```
+
+PureLB has no address pool yet, so it can't give a Service an address. [Your first LoadBalancer Service]({{< relref "/docs/getting-started/first-service" >}}) creates one.
+
+## What Gets Installed
+
+Object | Name | Installed by
+-------|------|-------------
+Namespace | `purelb-system` | Manifests (Helm: `--create-namespace`)
+CRDs, PureLB | `servicegroups.purelb.io`, `lbnodeagents.purelb.io` | Every install
+CRDs, BGP | `configs.bgp.purelb.io`, `bgpnodestatuses.bgp.purelb.io` | With BGP, and always by Helm
+CRDs, egress | `egresses`, `clusteregresses`, `egressendpoints`, `egressaddresses`, `egressmembers`, `egressnodestates` (all `.purelb.io`) | With egress, and always by Helm
+Deployment | `allocator` | Every install
+DaemonSet | `lbnodeagent` (with the `k8gobgp` sidecar when BGP is installed) | Every install
+DaemonSet | `purelb-cni` | With egress
+LBNodeAgent | `default` | Every install
+FlowSchema | `purelb-lbnodeagent-leases`: gives the agents' Lease renewals the API server's leader-election priority ([Election]({{< relref "/docs/concepts/election#lease-traffic-priority" >}})) | Every install
+ValidatingAdmissionPolicy | `purelb-egress-node-label`: limits the allocator's Node writes to the `purelb.io/egress-capable` label | With egress
+RBAC | Service accounts, Roles and ClusterRoles for the allocator, the node agents, k8gobgp and egress | Every install, per part
+
+No ServiceGroup is created: you define the address pools. The [security model]({{< relref "/docs/concepts/architecture#security" >}}) describes what each component may do.
+
+## Install the kubectl Plugin
+
+`kubectl-purelb` shows pools, Services, elections, BGP sessions and egress at a glance, and the walkthroughs use it. Download it for your platform from the [release]({{< relref "/docs/operations/kubectl-plugin#installation" >}}).
+
+## Next
+
+- [Your First LoadBalancer Service]({{< relref "/docs/getting-started/first-service" >}})
+- [Your First Egress]({{< relref "/docs/getting-started/first-egress" >}})
+- [Upgrading]({{< relref "/docs/migration/upgrading" >}}) an existing install

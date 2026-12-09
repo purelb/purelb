@@ -1,6 +1,6 @@
 # Dual-stack HTTP echo server for manual LoadBalancer / service-affinity testing.
 #
-# Binds [::]:8080 as a dual-stack socket (answers both IPv4 and IPv6) and, for
+# Binds [::]:8080 (or $PORT) as a dual-stack socket (answers both IPv4 and IPv6) and, for
 # every request, returns the pod/node that served it and the exact provenance of
 # each address value (downward API vs TCP socket vs HTTP header). A per-pod
 # request counter makes it easy to watch traffic land on the announcing node as
@@ -205,5 +205,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
         super().server_bind()
 
-print("echo-server listening on [::]:8080 (dual-stack)", flush=True)
-Server(("::", 8080), H).serve_forever()
+# PORT lets it run on a host whose 8080 is taken, as the far end of an egress test.
+PORT = int(os.environ.get("PORT", "8080"))
+print("echo-server listening on [::]:{} (dual-stack)".format(PORT), flush=True)
+Server(("::", PORT), H).serve_forever()
