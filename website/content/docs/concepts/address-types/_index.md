@@ -5,7 +5,7 @@ weight: 20
 aliases: ["/docs/overview/address-types/"]
 ---
 
-PureLB supports three types of address pools, each configured in a [ServiceGroup]({{< relref "/docs/configuration/service-groups" >}}). Each ServiceGroup specifies exactly one type.
+PureLB supports three types of address pools, each configured in a [ServiceGroup]({{< relref "/docs/configuration/service-groups" >}}). Each ServiceGroup specifies exactly one type. The same pools serve LoadBalancer Services and, where the ServiceGroup allows it, [egress](#egress-addresses): an address is placed the same way whichever it is for.
 
 ## Local Addresses
 
@@ -48,6 +48,8 @@ By default, PureLB configures local addresses with a non-permanent lifetime (300
 If your environment requires different lifetime behavior, see [Address Lifetime]({{< relref "/docs/configuration/lbnodeagent#address-lifetime" >}}) in the LBNodeAgent configuration.
 
 ## Remote Addresses
+
+Also called *routed* addresses: they reach the cluster through your routers.
 
 **Use when:** The pool addresses are on a different subnet from your cluster nodes, and you have a BGP router upstream.
 
@@ -105,6 +107,6 @@ ServiceGroups can contain both `v4pools` and `v6pools`. IPv4 and IPv6 addresses 
 
 Multiple services can share a single IP address if they use different ports. Set the same `purelb.io/allow-shared-ip` annotation value on each service. ExternalTrafficPolicy is forced to `Cluster` for shared addresses.
 
-## Egress addresses
+## Egress Addresses
 
-Pods can also leave the cluster from a pool's address, using [egress]({{< relref "/docs/configuration/egress-policies" >}}). Local and routed pools place them as they do LoadBalancer addresses, and external pools allocate them from your IPAM.
+Pods can also leave the cluster from a pool's address, using [egress]({{< relref "/docs/concepts/egress" >}}). A local-pool egress address is held by one node, chosen by the same election as a LoadBalancer address; a remote-pool one is advertised by BGP from every node the ServiceGroup allows; an external pool allocates it from your IPAM. Pods on other nodes reach the address through a tunnel between the nodes. The ServiceGroup must allow egress (`spec.egress.allowed`).

@@ -55,7 +55,7 @@ When a node becomes unhealthy:
 
 When a node shuts down cleanly:
 
-1. The LBNodeAgent marks itself as unhealthy (its `Winner()` function returns empty for all addresses).
+1. The LBNodeAgent stops taking part in elections: from then on it wins no address.
 2. It withdraws all addresses from the node's interfaces.
 3. The Lease is deleted, so other nodes see the change immediately. Withdrawing first means no other node can hold an address while this one still does.
 4. Remaining nodes elect new winners.
@@ -110,6 +110,6 @@ IPv4 failover convergence is accelerated by GARP and IPv6 by unsolicited Neighbo
 
 Election health is exposed via [Prometheus metrics]({{< relref "/docs/reference/metrics#election-metrics-lbnodeagent-only" >}}). Key metrics: `purelb_election_lease_healthy`, `purelb_election_member_count`, and `purelb_election_winner_changes_total`.
 
-## Egress addresses
+## Egress Addresses
 
-A local-pool [egress]({{< relref "/docs/configuration/egress-policies" >}}) address is elected like a LoadBalancer address, among the nodes `announcerNodeSelector` allows. A routed one has no election: every live selected node advertises it.
+A local-pool [egress]({{< relref "/docs/concepts/egress" >}}) address is elected like a LoadBalancer address, among the nodes `announcerNodeSelector` allows. A routed one has no election: every live selected node advertises it.
