@@ -1,10 +1,10 @@
 ---
-title: "Migration"
-description: "Upgrade an existing PureLB install: which migration guide applies to the version you run."
+title: "Upgrade & Migration"
+description: "Upgrade PureLB, and the migration guide for the version you run now."
 weight: 80
 ---
 
-Pick the guide for the version you are upgrading **from**. If you are
+To move between releases of the same API version, follow [Upgrading]({{< ref "/docs/migration/upgrading" >}}). Some releases also need a migration guide: pick the one for the version you are upgrading **from**. If you are
 installing PureLB for the first time, you need neither: follow the normal
 install instructions.
 

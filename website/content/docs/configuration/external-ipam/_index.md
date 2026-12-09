@@ -1,7 +1,7 @@
 ---
 title: "External IPAM (Sidecar)"
 description: "Integrate an external IPAM system with PureLB using a sidecar process."
-weight: 40
+weight: 60
 ---
 
 PureLB can delegate address allocation to an external IPAM system through a
@@ -198,4 +198,4 @@ affects cluster-IPAM allocations.
 
 ## Egress
 
-[Egress]({{< relref "/docs/configuration/egress" >}}) allocates from external pools too. Your sidecar receives `service` as `egress:<Egress|ClusterEgress>:<namespace or empty>:<name>`, plus `:<identity>` for a PerPod address, with one Allocate per owner. It's never asked to release an address a policy shares with a Service.
+[Egress]({{< relref "/docs/configuration/egress-policies" >}}) allocates from external pools too. Your sidecar receives `service` as `egress:<Egress|ClusterEgress>:<namespace or empty>:<name>`, plus `:<identity>` for a PerPod address, with one Allocate per owner. It's never asked to release an address a policy shares with a Service.

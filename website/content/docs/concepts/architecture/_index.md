@@ -1,7 +1,8 @@
 ---
-title: "Architecture"
+title: "How PureLB Works"
 description: "PureLB components, data flow, and how they integrate with Kubernetes."
 weight: 10
+aliases: ["/docs/overview/architecture/"]
 ---
 
 PureLB consists of three components that work together with the Kubernetes API server:
@@ -34,13 +35,13 @@ graph LR
 
 1. A user creates a Service with `type: LoadBalancer`.
 2. The **Allocator** sees the new Service, selects a [ServiceGroup]({{< relref "/docs/configuration/service-groups" >}}) pool, and allocates an IP address. It writes the address to the Service's `.status.loadBalancer.ingress` and sets the `purelb.io/allocated-by` annotation.
-3. The **LBNodeAgents** see the updated Service. For [local addresses]({{< relref "/docs/overview/address-types#local-addresses" >}}), the [election system]({{< relref "/docs/overview/election" >}}) picks a single winner node; for [remote addresses]({{< relref "/docs/overview/address-types#remote-addresses" >}}), all nodes participate.
+3. The **LBNodeAgents** see the updated Service. For [local addresses]({{< relref "/docs/concepts/address-types#local-addresses" >}}), the [election system]({{< relref "/docs/concepts/election" >}}) picks a single winner node; for [remote addresses]({{< relref "/docs/concepts/address-types#remote-addresses" >}}), all nodes participate.
 4. The winning node(s) configure Linux networking using netlink: adding the IP to the physical interface (local) or dummy interface (remote), and optionally sending Gratuitous ARP.
 5. **kube-proxy** independently sees the Service and configures nftables rules to forward traffic arriving at the LoadBalancer address to the correct backend pods.
 
 ## Egress
 
-[Egress]({{< relref "/docs/configuration/egress" >}}) gives selected pods a stable source address from a PureLB pool. It runs on the same allocator and agents, plus purelb-cni, and is idle until an LBNodeAgent enables it.
+[Egress]({{< relref "/docs/configuration/egress-policies" >}}) gives selected pods a stable source address from a PureLB pool. It runs on the same allocator and agents, plus purelb-cni, and is idle until an LBNodeAgent enables it.
 
 {{< mermaid >}}
 graph LR
@@ -57,7 +58,7 @@ graph LR
 
 1. An administrator enables egress on an [LBNodeAgent]({{< relref "/docs/configuration/lbnodeagent" >}}) (`spec.egress.enabled`) and allows it on a [ServiceGroup]({{< relref "/docs/configuration/service-groups" >}}) (`spec.egress.allowed`). A user creates an `Egress` in their namespace, or an administrator a cluster-scoped `ClusterEgress`.
 2. The **Allocator** checks the policy against what its ServiceGroup allows, allocates its addresses like LoadBalancer addresses, and gives each node with selected pods its own *slices*: ranges of the address's source ports. It records these in `EgressEndpoints`, `EgressAddress` and each node's `EgressNodeState`, and reports the policy's conditions in its status.
-3. The **LBNodeAgents** place the address. On a local pool, one node holds it, chosen by the same [election]({{< relref "/docs/overview/election" >}}) as a LoadBalancer address. On a routed pool, every live node matching the group's `announcerNodeSelector` advertises it through BGP.
+3. The **LBNodeAgents** place the address. On a local pool, one node holds it, chosen by the same [election]({{< relref "/docs/concepts/election" >}}) as a LoadBalancer address. On a routed pool, every live node matching the group's `announcerNodeSelector` advertises it through BGP.
 4. On each node with selected pods, the agent programs a datapath stage, chosen per node by a probe: the **netfilter stage** (tags pods in eBPF, translates in nft) or the **eBPF stage** (translates in eBPF on the NIC). Selected traffic is translated to the address and the node's slice. It leaves directly when the node holds the address, and otherwise through a Geneve tunnel to a node that does. Replies come back by slice.
 5. When a selected pod starts, the **purelb-cni** plugin holds it until its slice and classifier are ready, up to 25 seconds. Until then the policy's `failurePolicy` decides: `FailClosed` drops the pod's traffic leaving the cluster, `FailOpen` lets it leave from the pod's own address.
 6. Each agent reports its node's acknowledgements, claims and capability in its `EgressNodeState` status.
@@ -83,7 +84,7 @@ DaemonSet | Kubernetes API token | Writes the CNI directories
 
 They share only files on the node. The agent writes `/var/lib/purelb/cni-desired.json` to ask for the plugin. The installer installs it, keeps it in the CNI's configuration list, adding it back when the CNI rewrites the list, and reports what it finds in `/run/purelb/cni-status.json`. If the CNI keeps undoing its change, the installer stops and reports it rather than fight. At each pod start the plugin asks the agent, over `/run/purelb/egress.sock`, whether to hold the pod.
 
-Cilium rewrites its own configuration, so on Cilium the plugin is added through Cilium's configuration instead ([Cilium]({{< relref "/docs/configuration/egress#cilium" >}})). For the window at boot before the plugin is chained, see [Pods and the CNI]({{< relref "/docs/configuration/egress#pods-and-the-cni" >}}).
+Cilium rewrites its own configuration, so on Cilium the plugin is added through Cilium's configuration instead ([Cilium]({{< relref "/docs/configuration/egress-policies#cilium" >}})). For the window at boot before the plugin is chained, see [Pods and the CNI]({{< relref "/docs/configuration/egress-policies#pods-and-the-cni" >}}).
 
 ## Custom Resource Definitions
 

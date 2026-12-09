@@ -305,4 +305,4 @@ Remove `addressGuard` from the LBNodeAgent. The guard detaches from every interf
 
 ## Egress
 
-Replies to an [egress]({{< relref "/docs/configuration/egress" >}}) address pass the guard by slice, counted under reason `egress_slice`. With egress enabled the guard's links are pinned too, so it keeps its place at the head of each chain across a restart, ahead of `pl_announce`. `kubectl purelb validate --live` checks that order.
+Replies to an [egress]({{< relref "/docs/configuration/egress-policies" >}}) address pass the guard by slice, counted under reason `egress_slice`. With egress enabled the guard's links are pinned too, so it keeps its place at the head of each chain across a restart, ahead of `pl_announce`. `kubectl purelb validate --live` checks that order.

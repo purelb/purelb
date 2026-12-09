@@ -19,9 +19,9 @@ networks with the CEL IP and CIDR functions, which earlier API servers reject.
 Upgrade Kubernetes first. **On Calico**, set IPv6 node-address autodetection to
 `canReach` or `cidrs` before upgrading: `interface` and `firstFound` can adopt
 PureLB's IPv6 addresses as a node's own (see [Calico node
-addresses]({{< relref "/docs/installation/prerequisites#calico-node-addresses" >}})).
+addresses]({{< relref "/docs/getting-started/prerequisites#calico-node-addresses" >}})).
 
-This release adds [egress]({{< relref "/docs/configuration/egress" >}}), idle until an LBNodeAgent enables it. Apply the CRDs before upgrading the agents. Enabling it needs its hostPaths and DaemonSet, which `install-<version>.yaml` and the chart's `egress.enabled` (off by default) add; use `install-noegress-<version>.yaml` to leave them out. A local pool's down-link subnets now leave the node's Lease, with hold-downs, so an address moves off a link that's down.
+This release adds [egress]({{< relref "/docs/configuration/egress-policies" >}}), idle until an LBNodeAgent enables it. Apply the CRDs before upgrading the agents. Enabling it needs its hostPaths and DaemonSet, which `install-<version>.yaml` and the chart's `egress.enabled` (off by default) add; use `install-noegress-<version>.yaml` to leave them out. A local pool's down-link subnets now leave the node's Lease, with hold-downs, so an address moves off a link that's down.
 
 **v0.17.0 changes the `v2` API in place.** There is no version bump and no
 conversion webhook: `v2` remains the served and stored version, and fields
@@ -262,14 +262,14 @@ kubectl get podmonitors,servicemonitors -A -o yaml | grep -nE 'gobgp-(metrics|he
 ### Upgrade order
 
 Apply the CRDs, then the workloads. On Helm, apply the CRDs by hand: Helm never
-upgrades them (see [Upgrading]({{< relref "/docs/installation/helm#upgrading" >}})).
+upgrades them (see [Upgrading]({{< relref "/docs/getting-started/install#upgrading" >}})).
 While the rollout is in progress, an old v0.2.4 pod cannot write an unhealthy
 node's BGPNodeStatus against the new CRD (`healthy` is now required); this
 clears as each pod is replaced.
 
 ## Egress, and changes that apply without it
 
-[Egress]({{< relref "/docs/configuration/egress" >}}) is beta in v0.17.0 and
+[Egress]({{< relref "/docs/configuration/egress-policies" >}}) is beta in v0.17.0 and
 does nothing until an LBNodeAgent sets `spec.egress.enabled`. What changes
 for an upgrade:
 
@@ -363,7 +363,7 @@ exits, and an older agent ignores the field.
 
 **If any LBNodeAgent enables egress, turn it off first** and wait until no
 node reports it programmed ([Turning it
-off]({{< relref "/docs/configuration/egress#turning-it-off" >}})). v0.16.x
+off]({{< relref "/docs/configuration/egress-policies#turning-it-off" >}})). v0.16.x
 can't remove egress's programs and CNI chain entry, and a manifest install
 can't refuse the downgrade.
 

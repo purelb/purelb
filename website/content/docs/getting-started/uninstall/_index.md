@@ -2,6 +2,7 @@
 title: "Uninstall"
 description: "Remove PureLB from a cluster, and the few things it leaves on each node."
 weight: 50
+aliases: ["/docs/installation/uninstall/"]
 ---
 
 LoadBalancer Services keep their addresses in their status after PureLB is removed, but no node announces them any more. Delete them, or move them to another load balancer, first.
@@ -10,7 +11,7 @@ LoadBalancer Services keep their addresses in their status after PureLB is remov
 
 Do these in order, whichever way PureLB was installed.
 
-1. **Egress.** If any LBNodeAgent enables [egress]({{< relref "/docs/configuration/egress" >}}), delete your Egress and ClusterEgress policies, then set `spec.egress.enabled: false` on every LBNodeAgent. Wait until no node reports egress programmed (the `PROGRAMMED` column is empty on every row):
+1. **Egress.** If any LBNodeAgent enables [egress]({{< relref "/docs/configuration/egress-policies" >}}), delete your Egress and ClusterEgress policies, then set `spec.egress.enabled: false` on every LBNodeAgent. Wait until no node reports egress programmed (the `PROGRAMMED` column is empty on every row):
 
    ```sh
    kubectl get egressnodestates -o custom-columns=NODE:.metadata.name,PROGRAMMED:.status.programmed

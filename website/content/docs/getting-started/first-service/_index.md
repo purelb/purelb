@@ -1,7 +1,8 @@
 ---
 title: "Your First LoadBalancer Service"
 description: "End-to-end walkthrough: create a ServiceGroup, deploy a workload, and expose it with a LoadBalancer."
-weight: 40
+weight: 30
+aliases: ["/docs/installation/first-service/"]
 ---
 
 After installing PureLB, follow these steps to create your first working LoadBalancer Service.
@@ -117,4 +118,4 @@ These commands show pool utilization, election state, and service announcements.
 
 ## What Happened
 
-PureLB's [data flow]({{< relref "/docs/overview/architecture#data-flow-loadbalancer-services" >}}) in action: the Allocator allocated addresses from the `default` ServiceGroup, the election system chose an announcing node, and that node added the addresses to its physical interface. kube-proxy independently configured nftables rules to forward traffic to the nginx pods.
+PureLB's [data flow]({{< relref "/docs/concepts/architecture#data-flow-loadbalancer-services" >}}) in action: the Allocator allocated addresses from the `default` ServiceGroup, the election system chose an announcing node, and that node added the addresses to its physical interface. kube-proxy independently configured nftables rules to forward traffic to the nginx pods.

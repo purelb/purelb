@@ -69,7 +69,7 @@ Field | Type | Required | Description
 
 ### ServiceGroupEgressSpec
 
-`spec.egress`. A policy that asks for something the group doesn't allow reports `Contained=False`. See [Egress]({{< relref "/docs/configuration/egress" >}}).
+`spec.egress`. A policy that asks for something the group doesn't allow reports `Contained=False`. See [Egress]({{< relref "/docs/configuration/egress-policies" >}}).
 
 Field | Type | Default | Description
 ------|------|---------|------------
@@ -180,7 +180,7 @@ Field | Type | Default (local) | Default (dummy) | Description
 
 ### LBNodeAgentEgressSpec
 
-`spec.egress`. See [Egress]({{< relref "/docs/configuration/egress" >}}).
+`spec.egress`. See [Egress]({{< relref "/docs/configuration/egress-policies" >}}).
 
 Field | Type | Default | Description
 ------|------|---------|------------
@@ -204,7 +204,7 @@ Field | Type | Description
 
 ## Egress
 
-A namespaced policy giving selected pods a stable source address. See [Egress]({{< relref "/docs/configuration/egress" >}}). `ClusterEgress` is the cluster-scoped form: it also selects namespaces, and ranks above every Egress.
+A namespaced policy giving selected pods a stable source address. See [Egress]({{< relref "/docs/configuration/egress-policies" >}}). `ClusterEgress` is the cluster-scoped form: it also selects namespaces, and ranks above every Egress.
 
 ### EgressSpec
 

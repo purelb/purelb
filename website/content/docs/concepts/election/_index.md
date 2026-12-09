@@ -1,10 +1,11 @@
 ---
-title: "Election System"
+title: "Election"
 description: "How PureLB uses Kubernetes Leases to elect which node announces each local address."
 weight: 30
+aliases: ["/docs/overview/election/"]
 ---
 
-When PureLB allocates a [local address]({{< relref "/docs/overview/address-types#local-addresses" >}}), only one node should announce it -- otherwise, multiple nodes would respond to ARP requests for the same IP, causing packet loss. PureLB's election system determines the winner.
+When PureLB allocates a [local address]({{< relref "/docs/concepts/address-types#local-addresses" >}}), only one node should announce it -- otherwise, multiple nodes would respond to ARP requests for the same IP, causing packet loss. PureLB's election system determines the winner.
 
 Remote addresses skip the election entirely: all nodes announce them, and the upstream router handles distribution via ECMP.
 
@@ -107,8 +108,8 @@ IPv4 failover convergence is accelerated by GARP and IPv6 by unsolicited Neighbo
 
 ## Monitoring
 
-Election health is exposed via [Prometheus metrics]({{< relref "/docs/reference/metrics#election-metrics" >}}). Key metrics: `purelb_election_lease_healthy`, `purelb_election_member_count`, and `purelb_election_winner_changes_total`.
+Election health is exposed via [Prometheus metrics]({{< relref "/docs/reference/metrics#election-metrics-lbnodeagent-only" >}}). Key metrics: `purelb_election_lease_healthy`, `purelb_election_member_count`, and `purelb_election_winner_changes_total`.
 
 ## Egress addresses
 
-A local-pool [egress]({{< relref "/docs/configuration/egress" >}}) address is elected like a LoadBalancer address, among the nodes `announcerNodeSelector` allows. A routed one has no election: every live selected node advertises it.
+A local-pool [egress]({{< relref "/docs/configuration/egress-policies" >}}) address is elected like a LoadBalancer address, among the nodes `announcerNodeSelector` allows. A routed one has no election: every live selected node advertises it.

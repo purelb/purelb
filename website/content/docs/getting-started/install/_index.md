@@ -1,7 +1,8 @@
 ---
-title: "Install with Helm"
-description: "Install PureLB using Helm for production deployments."
-weight: 30
+title: "Install"
+description: "Install PureLB with a manifest or with Helm, and check that it is running."
+weight: 20
+aliases: ["/docs/installation/helm/"]
 ---
 
 Helm provides full configuration control and is recommended for production deployments.
@@ -101,4 +102,4 @@ Existing services retain their allocated addresses during the upgrade.
 
 ## Egress
 
-`egress.enabled` (default `false`) installs [egress]({{< relref "/docs/configuration/egress" >}})'s RBAC, the agent's egress hostPaths and the `purelb-cni` DaemonSet, idle until an LBNodeAgent enables it. To use egress, install with `--set egress.enabled=true`. Helm always installs the egress CRDs, since it can't template `crds/`; with `egress.enabled: false` the allocator and agents find no egress RBAC, log that egress isn't installed, and run without it. They decide at startup: changing the value restarts the allocator unless `priorityClassName` is set, in which case restart it yourself. Setting it to `false` is refused while any node has egress programmed: without egress's RBAC and `purelb-cni` the agents couldn't tear it down. Disable egress in every LBNodeAgent first and wait until no EgressNodeState reports `status.programmed`. A manifest install can't refuse it, so do the same before switching to `install-noegress`. On RKE2 and k3s, set the `purelb-cni` CNI paths in the chart's values.
+`egress.enabled` (default `false`) installs [egress]({{< relref "/docs/configuration/egress-policies" >}})'s RBAC, the agent's egress hostPaths and the `purelb-cni` DaemonSet, idle until an LBNodeAgent enables it. To use egress, install with `--set egress.enabled=true`. Helm always installs the egress CRDs, since it can't template `crds/`; with `egress.enabled: false` the allocator and agents find no egress RBAC, log that egress isn't installed, and run without it. They decide at startup: changing the value restarts the allocator unless `priorityClassName` is set, in which case restart it yourself. Setting it to `false` is refused while any node has egress programmed: without egress's RBAC and `purelb-cni` the agents couldn't tear it down. Disable egress in every LBNodeAgent first and wait until no EgressNodeState reports `status.programmed`. A manifest install can't refuse it, so do the same before switching to `install-noegress`. On RKE2 and k3s, set the `purelb-cni` CNI paths in the chart's values.

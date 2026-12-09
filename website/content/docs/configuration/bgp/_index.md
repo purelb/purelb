@@ -1,10 +1,10 @@
 ---
 title: "BGP Routing with k8gobgp"
 description: "Configure k8gobgp for BGP route advertisement of remote addresses."
-weight: 30
+weight: 40
 ---
 
-PureLB ships [k8gobgp](https://github.com/purelb/k8gobgp) as a sidecar in the lbnodeagent DaemonSet. k8gobgp advertises [remote addresses]({{< relref "/docs/overview/address-types#remote-addresses" >}}) to upstream BGP routers, enabling routed access to LoadBalancer Services.
+PureLB ships [k8gobgp](https://github.com/purelb/k8gobgp) as a sidecar in the lbnodeagent DaemonSet. k8gobgp advertises [remote addresses]({{< relref "/docs/concepts/address-types#remote-addresses" >}}) to upstream BGP routers, enabling routed access to LoadBalancer Services.
 
 BGP is enabled by default. To disable it, install with the `-nobgp` manifest variant or set `gobgp.enabled=false` in Helm.
 
@@ -262,4 +262,4 @@ kubectl explain bgpconfig.spec.netlinkImport
 
 ## Egress
 
-Routed [egress]({{< relref "/docs/configuration/egress" >}}) addresses are advertised the same way: k8gobgp learns them from netlink on `kube-lb0`.
+Routed [egress]({{< relref "/docs/configuration/egress-policies" >}}) addresses are advertised the same way: k8gobgp learns them from netlink on `kube-lb0`.

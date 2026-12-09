@@ -1,5 +1,5 @@
 ---
-title: "ServiceGroup (Address Pools)"
+title: "ServiceGroups (Address Pools)"
 description: "Configure IP address pools for PureLB using ServiceGroup CRDs."
 weight: 10
 ---
@@ -12,34 +12,32 @@ PureLB uses the ServiceGroup named `default` when a Service has no `purelb.io/se
 
 ServiceGroups are namespaced objects, but **PureLB reads them only from its own install namespace** (normally `purelb-system`). A ServiceGroup created anywhere else is ignored entirely: its pool is not allocatable, and if it is a `remote` group, addresses already allocated from it are withdrawn from every node.
 
-{{< hint warning >}}
-**Changed in v0.17.0.** Earlier releases read ServiceGroups from every namespace. That never provided any isolation — a ServiceGroup in `tenant-a` contributed a pool to the same cluster-wide table as one in `purelb-system` — while it did allow two ServiceGroups in different namespaces to collide over a pool name, including the name `default`.
-
-Before upgrading, check for any that would be ignored:
-
-```console
-kubectl get servicegroups.purelb.io -A
-```
-
-To move one, apply it into the install namespace and delete the original. The two may safely coexist during the move, because the out-of-namespace copy is not read:
-
-```console
-kubectl get servicegroup <name> -n <other-ns> -o yaml \
-  | sed 's/namespace: <other-ns>/namespace: purelb-system/' \
-  | kubectl apply -f -
-kubectl delete servicegroup <name> -n <other-ns>
-```
-
-Addresses return on the next reconcile. PureLB logs and emits a Warning event naming any ServiceGroup it ignores, and reports them in `purelb_servicegroups_out_of_scope`.
-{{< /hint >}}
+> [!WARNING]
+> **Changed in v0.17.0.** Earlier releases read ServiceGroups from every namespace. That never provided any isolation — a ServiceGroup in `tenant-a` contributed a pool to the same cluster-wide table as one in `purelb-system` — while it did allow two ServiceGroups in different namespaces to collide over a pool name, including the name `default`.
+>
+> Before upgrading, check for any that would be ignored:
+>
+> ```console
+> kubectl get servicegroups.purelb.io -A
+> ```
+>
+> To move one, apply it into the install namespace and delete the original. The two may safely coexist during the move, because the out-of-namespace copy is not read:
+>
+> ```console
+> kubectl get servicegroup <name> -n <other-ns> -o yaml \
+>   | sed 's/namespace: <other-ns>/namespace: purelb-system/' \
+>   | kubectl apply -f -
+> kubectl delete servicegroup <name> -n <other-ns>
+> ```
+>
+> Addresses return on the next reconcile. PureLB logs and emits a Warning event naming any ServiceGroup it ignores, and reports them in `purelb_servicegroups_out_of_scope`.
 
 ## Restricting a ServiceGroup to Namespaces
 
-{{< hint danger >}}
-**The primary tenancy control is RBAC, not this feature.** Restrict `create` and `patch` on `servicegroups.purelb.io` to cluster administrators. Anyone who can write a ServiceGroup can bind their own namespace to whatever they like, or define a pool over anyone's addresses — at which point everything below is decorative. That one ClusterRole rule matters more than every field on this page.
-
-Kubernetes RBAC is verb × resource: it cannot see annotation *values*, so there is no way to express "may create Services but may not set `purelb.io/service-group: tenant-b-pool`". That is why the rest of this has to be enforced by the allocator.
-{{< /hint >}}
+> [!CAUTION]
+> **The primary tenancy control is RBAC, not this feature.** Restrict `create` and `patch` on `servicegroups.purelb.io` to cluster administrators. Anyone who can write a ServiceGroup can bind their own namespace to whatever they like, or define a pool over anyone's addresses — at which point everything below is decorative. That one ClusterRole rule matters more than every field on this page.
+>
+> Kubernetes RBAC is verb × resource: it cannot see annotation *values*, so there is no way to express "may create Services but may not set `purelb.io/service-group: tenant-b-pool`". That is why the rest of this has to be enforced by the allocator.
 
 `spec.namespaces` lists the Service namespaces a ServiceGroup serves. A Service in a listed namespace that carries no `purelb.io/service-group` annotation allocates from it. Omitting the field means every namespace, which is how every ServiceGroup behaved before v0.17.0.
 
@@ -85,9 +83,8 @@ If several serve a namespace and **none** is marked, an unannotated Service fall
 
 `spec.enforceNamespaces: true` turns the list from a default into a boundary. A Service outside the list cannot reach the ServiceGroup by annotation **or** by pinning one of its addresses with `purelb.io/addresses`; and a Service inside cannot allocate from any ServiceGroup that does not serve its namespace.
 
-{{< hint warning >}}
-**Enabling this enforces nothing that is already allocated.** Addresses already held are never revoked, so on the day you turn it on the boundary is not true of any existing Service. It governs new allocations only. Existing Services are re-checked when they are recreated — which may be weeks later, during an unrelated redeploy.
-{{< /hint >}}
+> [!WARNING]
+> **Enabling this enforces nothing that is already allocated.** Addresses already held are never revoked, so on the day you turn it on the boundary is not true of any existing Service. It governs new allocations only. Existing Services are re-checked when they are recreated — which may be weeks later, during an unrelated redeploy.
 
 Enforcement is a property of the **namespace**, not of one ServiceGroup. Setting `enforceNamespaces` on any one of a namespace's ServiceGroups fences that namespace completely, in both directions — otherwise fencing a tenant's L2 pool would leave its BGP pool reachable from everywhere. You do not need to set it on all of them.
 
@@ -279,9 +276,8 @@ default   Local      Cluster   ["192.168.1.100-192.168.1.200","fc00::/120"] 3   
 
 Status is published as soon as the ServiceGroup is configured, so a new pool reports its addresses and capacity before anything has allocated from it. It is refreshed on every allocation and release, and whenever the ServiceGroup's spec changes.
 
-{{< hint info >}}
-**A blank status means PureLB did not accept the ServiceGroup.** If `kubectl get servicegroups` shows empty columns for a group, its spec failed to parse — check the allocator logs (`kubectl logs -n purelb-system deployment/allocator`) for the reason.
-{{< /hint >}}
+> [!NOTE]
+> **A blank status means PureLB did not accept the ServiceGroup.** If `kubectl get servicegroups` shows empty columns for a group, its spec failed to parse — check the allocator logs (`kubectl logs -n purelb-system deployment/allocator`) for the reason.
 
 An IPv6-only pool reports `availableIPv4: 0`, and an IPv4-only pool reports `availableIPv6: 0`, because the pool has no capacity in that family. This is not the same as an exhausted pool — compare against `addresses` to tell them apart.
 
@@ -299,4 +295,4 @@ See the [CRD Reference]({{< relref "/docs/reference/crd-reference#servicegroup" 
 
 ## Egress
 
-`spec.egress` allows policies to use the group's pools for [egress]({{< relref "/docs/configuration/egress" >}}), and sets its slices, announcers and tenancy limits. See the [CRD reference]({{< relref "/docs/reference/crd-reference" >}}#servicegroupegressspec).
+`spec.egress` allows policies to use the group's pools for [egress]({{< relref "/docs/configuration/egress-policies" >}}), and sets its slices, announcers and tenancy limits. See the [CRD reference]({{< relref "/docs/reference/crd-reference" >}}#servicegroupegressspec).

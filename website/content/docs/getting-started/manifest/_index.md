@@ -1,7 +1,8 @@
 ---
 title: "Install with Manifests"
 description: "Install PureLB using kubectl apply."
-weight: 20
+weight: 25
+aliases: ["/docs/installation/manifest/"]
 ---
 
 The quickest way to install PureLB is with kubectl. Installation is a two-step process: apply the CRDs first, then the main manifest.
@@ -75,4 +76,4 @@ Existing services retain their allocated addresses during the upgrade.
 
 ## Egress
 
-`install-<version>.yaml` includes [egress]({{< relref "/docs/configuration/egress" >}}), idle until an LBNodeAgent enables it. Use `install-noegress-<version>.yaml` (and `install-crds-noegress-<version>.yaml`) for PureLB and k8gobgp without it. The `-nobgp` files leave out egress as well.
+`install-<version>.yaml` includes [egress]({{< relref "/docs/configuration/egress-policies" >}}), idle until an LBNodeAgent enables it. Use `install-noegress-<version>.yaml` (and `install-crds-noegress-<version>.yaml`) for PureLB and k8gobgp without it. The `-nobgp` files leave out egress as well.

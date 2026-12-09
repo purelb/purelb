@@ -16,7 +16,7 @@ default   5m
 
 ### Local Interface
 
-The `localInterface` field determines which network interfaces PureLB uses to announce [local addresses]({{< relref "/docs/overview/address-types#local-addresses" >}}). It governs **both** sides of announcement: which interface the address is added to, **and** which subnets the node advertises in the [election]({{< relref "/docs/overview/election" >}}) — a node only becomes a candidate for an address whose subnet its selected interfaces carry.
+The `localInterface` field determines which network interfaces PureLB uses to announce [local addresses]({{< relref "/docs/concepts/address-types#local-addresses" >}}). It governs **both** sides of announcement: which interface the address is added to, **and** which subnets the node advertises in the [election]({{< relref "/docs/concepts/election" >}}) — a node only becomes a candidate for an address whose subnet its selected interfaces carry.
 
 ```yaml
 apiVersion: purelb.io/v2
@@ -44,7 +44,7 @@ Regex pattern | Match interface names (e.g., `^eth[12]$`)
 
 ### Dummy Interface
 
-The `dummyInterface` field names the interface for [remote addresses]({{< relref "/docs/overview/address-types#remote-addresses" >}}). PureLB creates it automatically if it doesn't exist.
+The `dummyInterface` field names the interface for [remote addresses]({{< relref "/docs/concepts/address-types#remote-addresses" >}}). PureLB creates it automatically if it doesn't exist.
 
 ```yaml
 spec:
@@ -56,7 +56,7 @@ Default: `kube-lb0`. Change this only if you have a naming conflict.
 
 ### Additional Interfaces
 
-The `interfaces` field adds extra interfaces by exact name, on top of whatever `localInterface` selects. Each listed interface participates in **both** subnet detection for the [election]({{< relref "/docs/overview/election" >}}) and address announcement: when the primary selection (default route or regex) doesn't resolve an address, the listed interfaces are tried **in the order written** and the first one whose subnet contains the address wins. Interfaces that don't exist on a given node are skipped silently, so one cluster-wide resource works across heterogeneous nodes.
+The `interfaces` field adds extra interfaces by exact name, on top of whatever `localInterface` selects. Each listed interface participates in **both** subnet detection for the [election]({{< relref "/docs/concepts/election" >}}) and address announcement: when the primary selection (default route or regex) doesn't resolve an address, the listed interfaces are tried **in the order written** and the first one whose subnet contains the address wins. Interfaces that don't exist on a given node are skipped silently, so one cluster-wide resource works across heterogeneous nodes.
 
 ```yaml
 spec:
@@ -271,7 +271,7 @@ PureLB's default of `validLifetime: 300` for local interfaces prevents these iss
 
 ## Election Tuning
 
-Election timing is controlled via Helm's `leaseConfig`. See [Election Configuration]({{< relref "/docs/overview/election#configuration" >}}) for the variables and defaults.
+Election timing is controlled via Helm's `leaseConfig`. See [Election Configuration]({{< relref "/docs/concepts/election#configuration" >}}) for the variables and defaults.
 
 ## Complete Example
 
@@ -312,4 +312,4 @@ See the [CRD Reference]({{< relref "/docs/reference/crd-reference#lbnodeagent" >
 
 ## Egress
 
-`spec.egress` enables [egress]({{< relref "/docs/configuration/egress" >}}) on the nodes this LBNodeAgent selects. See the [CRD reference]({{< relref "/docs/reference/crd-reference" >}}#lbnodeagentegressspec).
+`spec.egress` enables [egress]({{< relref "/docs/configuration/egress-policies" >}}) on the nodes this LBNodeAgent selects. See the [CRD reference]({{< relref "/docs/reference/crd-reference" >}}#lbnodeagentegressspec).

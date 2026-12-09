@@ -118,7 +118,7 @@ Check `kubectl get egress -A -o yaml` for `capacity`. Use a smaller `sliceSize`,
 
 Severity: critical. The egress CNI plugin isn't in a node's CNI chain, so new pods there start without egress's check.
 
-`kubectl purelb egress dump` gives the cause. `ChainMissing`: is `purelb-cni` running there? `CNIChainMissing`: the CNI owns its config (Cilium: add the plugin through `cni.configMap`, see [Egress]({{< relref "/docs/configuration/egress" >}})), or its primary file is a single-plugin `.conf`.
+`kubectl purelb egress dump` gives the cause. `ChainMissing`: is `purelb-cni` running there? `CNIChainMissing`: the CNI owns its config (Cilium: add the plugin through `cni.configMap`, see [Egress]({{< relref "/docs/configuration/egress-policies" >}})), or its primary file is a single-plugin `.conf`.
 
 ### PurelbEgressCNIAddFailing
 

@@ -1,7 +1,8 @@
 ---
-title: "Egress"
+title: "Egress Policies"
 description: "Configure egress: give selected pods a stable source address from a PureLB pool."
-weight: 55
+weight: 30
+aliases: ["/docs/configuration/egress/"]
 ---
 
 Egress gives selected pods a stable source address from a PureLB pool, so an external firewall, partner or API can allow one fixed address instead of every node's. It works on local and routed pools, and pools from an external IPAM, over IPv4 and IPv6.
@@ -434,7 +435,7 @@ Cilium owns its CNI configuration and rewrites it, so `purelb-cni` can't add the
 
 - On the eBPF dataplane, the selected pods' pools on a node must share `natOutgoing`. A node that can't translate reports `NATOutgoingRequired`.
 - On the eBPF dataplane Calico's own rules use two of the four mark bytes egress can take, and the `portmap` plugin's hostPort rules a third, so only the default `0x000000ff` may be free. If another rule then uses it, the node keeps it and reports `MarkConflict` (its log says no other byte is free).
-- Calico's IPv6 node-address autodetection must not pick PureLB's addresses: see [Calico node addresses](../../installation/prerequisites/#calico-node-addresses).
+- Calico's IPv6 node-address autodetection must not pick PureLB's addresses: see [Calico node addresses](../../getting-started/prerequisites/#calico-node-addresses).
 - Calico's BGP and k8gobgp both want port 179. Either turn off Calico's BGP and use VXLAN, or don't use PureLB's BGP there (local pools only).
 
 ### What the eBPF stage doesn't do

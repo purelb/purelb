@@ -1,11 +1,12 @@
 ---
 title: "Reference"
-description: "Complete reference for PureLB CRDs, annotations, metrics, Helm values, and CLI."
+description: "Complete reference for PureLB's CRDs, annotations, metrics, Helm values, kubectl plugin and egress limits."
 weight: 50
 ---
 
-* [CRD Reference](crd-reference) -- Complete field reference for ServiceGroup, LBNodeAgent, BGPConfiguration, and BGPNodeStatus.
+* [CRD Reference](crd-reference) -- Every field of ServiceGroup, LBNodeAgent, Egress, ClusterEgress, BGPConfiguration and BGPNodeStatus.
 * [Annotations](annotations) -- All user-settable and PureLB-set annotations.
 * [Metrics](metrics) -- All Prometheus metrics with types, labels, and descriptions.
-* [Helm Values](helm-values) -- Complete Helm chart configuration reference.
-* [kubectl Plugin Reference](kubectl-plugin-reference) -- All subcommands with flags and output fields.
+* [Helm Values](helm-values) -- Every Helm chart value.
+* [kubectl Plugin Reference](kubectl-plugin-reference) -- Every subcommand, with its flags and output.
+* [Egress Guarantees and Limits](egress-limits) -- What egress guarantees, and its known limits.

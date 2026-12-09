@@ -1,7 +1,8 @@
 ---
-title: "Address Types"
+title: "Address Pools"
 description: "Local addresses, remote addresses, and external IPAM -- how PureLB handles different address types."
 weight: 20
+aliases: ["/docs/overview/address-types/"]
 ---
 
 PureLB supports three types of address pools, each configured in a [ServiceGroup]({{< relref "/docs/configuration/service-groups" >}}). Each ServiceGroup specifies exactly one type.
@@ -12,7 +13,7 @@ PureLB supports three types of address pools, each configured in a [ServiceGroup
 
 Local addresses are added to a single node's physical interface (e.g., `eth0`). The Linux networking stack responds to ARP (IPv4) and NDP (IPv6) requests for that address, making it reachable on the local network without any routing.
 
-PureLB uses a [Lease-based election]({{< relref "/docs/overview/election" >}}) to choose which node announces each local address. Only one node holds a given address at a time. If that node fails, a new winner is elected and the address moves.
+PureLB uses a [Lease-based election]({{< relref "/docs/concepts/election" >}}) to choose which node announces each local address. Only one node holds a given address at a time. If that node fails, a new winner is elected and the address moves.
 
 {{< mermaid >}}
 graph TD
@@ -36,7 +37,7 @@ See [ServiceGroup local pools]({{< relref "/docs/configuration/service-groups#lo
 
 ### Multi-Subnet Local Addresses
 
-Clusters often span multiple subnets. With `multiPool: true`, a single service gets a local address on **every subnet** that has active nodes -- making it reachable from all network segments without BGP or any routing. Each address is announced by a node on its respective subnet via the normal [election]({{< relref "/docs/overview/election" >}}).
+Clusters often span multiple subnets. With `multiPool: true`, a single service gets a local address on **every subnet** that has active nodes -- making it reachable from all network segments without BGP or any routing. Each address is announced by a node on its respective subnet via the normal [election]({{< relref "/docs/concepts/election" >}}).
 
 Use `balancePools: true` instead if you want a single address but want PureLB to distribute allocations evenly across ranges. See [Multi-Pool Allocation]({{< relref "/docs/configuration/service-groups#multi-pool-allocation" >}}) for configuration.
 
@@ -106,4 +107,4 @@ Multiple services can share a single IP address if they use different ports. Set
 
 ## Egress addresses
 
-Pods can also leave the cluster from a pool's address, using [egress]({{< relref "/docs/configuration/egress" >}}). Local and routed pools place them as they do LoadBalancer addresses, and external pools allocate them from your IPAM.
+Pods can also leave the cluster from a pool's address, using [egress]({{< relref "/docs/configuration/egress-policies" >}}). Local and routed pools place them as they do LoadBalancer addresses, and external pools allocate them from your IPAM.
