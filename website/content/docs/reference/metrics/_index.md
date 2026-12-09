@@ -1,5 +1,5 @@
 ---
-title: "Metrics Reference"
+title: "Metrics"
 description: "Complete reference for all PureLB Prometheus metrics."
 weight: 30
 ---

@@ -11,7 +11,7 @@ type: docs
 
 {{% columns %}}
 - ### Traffic in: LoadBalancer Services
-  Create a Service with `type: LoadBalancer` and PureLB allocates it an address from a pool, adds it to a node, and announces it. On the nodes' own subnet a single elected node answers for it; on a routed pool every node advertises it to your routers by BGP, which spread the traffic across them.
+  Create a Service with `type: LoadBalancer` and PureLB allocates it an address from a pool, adds it to a node, and announces it. On the nodes' own subnet a single elected node answers for it; on a remote (routed) pool every node advertises it to your routers by BGP, which spread the traffic across them.
 
   [Your first LoadBalancer Service →]({{< relref "/docs/getting-started/first-service" >}})
 
@@ -47,7 +47,7 @@ type: docs
 **Operations**
 
 * [kubectl-purelb]({{< relref "/docs/operations/kubectl-plugin" >}}): pools, services, election, BGP, egress tracing, and a support bundle for bug reports.
-* [Prometheus metrics and alerts]({{< relref "/docs/operations/monitoring" >}}) for pools, elections, BGP, the address guard and egress.
+* [Prometheus metrics and alerts]({{< relref "/docs/operations/monitoring" >}}) for pools, elections, BGP, the address guard and egress, and [Grafana dashboards]({{< relref "/docs/operations/monitoring#grafana-dashboards" >}}) for [load balancing]({{< relref "/docs/operations/monitoring#load-balancing-dashboard" >}}) and [egress]({{< relref "/docs/operations/monitoring#egress-dashboards" >}}).
 * [CRD-based configuration]({{< relref "/docs/reference/crd-reference" >}}), validated by the API server.
 
 ## Get Started

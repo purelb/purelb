@@ -94,7 +94,7 @@ Without Helm, apply `monitoring/prometheusrules-egress.yaml` from the repository
 
 Severity: critical. A policy's address has no node with a live Lease announcing it, so traffic through it doesn't reach the network.
 
-`kubectl get egress -A` shows `Announced=False NoAnnouncer`. Check that `announcerNodeSelector` selects egress-capable nodes with live Leases (`kubectl purelb election`), and for a routed pool that those nodes peer. `kubectl purelb egress dump` shows each node's conditions.
+`kubectl get egress -A` shows `Announced=False NoAnnouncer`. Check that `announcerNodeSelector` selects egress-capable nodes with live Leases (`kubectl purelb election`), and for a remote pool that those nodes peer. `kubectl purelb egress dump` shows each node's conditions.
 
 ### PurelbEgressSplitBrain
 
@@ -225,9 +225,18 @@ rate(purelb_lbnodeagent_garp_errors_total[5m])
 rate(purelb_lbnodeagent_address_additions_total[5m]) + rate(purelb_lbnodeagent_address_withdrawals_total[5m])
 ```
 
-## Grafana Dashboard
+## Grafana Dashboards
 
-A pre-built Grafana dashboard is available at `monitoring/dashboard.json` in the PureLB repository. It shows pool utilization tables and node agent health.
+### Load balancing dashboard
+
+A pre-built Grafana dashboard is available at `monitoring/dashboard.json` in the PureLB repository. It shows pool utilization tables and node agent health. Import it into Grafana with your Prometheus data source.
+
+### Egress dashboards
+
+<!-- TODO(v0.17.0): egress Grafana dashboards -->
+
+> [!NOTE]
+> Grafana dashboards for egress are being added for the v0.17.0 release. Until then, use the [egress alerts](#egress-alerts) and the [egress metrics]({{< relref "/docs/reference/metrics#egress-metrics-lbnodeagent" >}}).
 
 ## Terminal Monitoring
 

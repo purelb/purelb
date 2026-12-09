@@ -1,5 +1,5 @@
 ---
-title: "CRD Reference"
+title: "CRDs"
 description: "Complete field reference for all PureLB Custom Resource Definitions."
 weight: 10
 ---
@@ -77,7 +77,7 @@ Field | Type | Default | Description
 `allowSharedServiceAddress` | bool | `false` | Permit a policy's `serviceRef`, which gives pods a LoadBalancer Service's address
 `affinityModes` | []string | `[Hash, PerPod, Inherit]` | The `affinity.mode` values a policy may use
 `helpers` | []string | | The conntrack helpers a policy may request: `SIP`, `FTP`, `H323`. Absent, none
-`announcerNodeSelector` | LabelSelector | | The nodes that announce (local pools) or advertise (routed pools) egress addresses. Absent, every egress-capable node
+`announcerNodeSelector` | LabelSelector | | The nodes that announce (local pools) or advertise (remote pools) egress addresses. Absent, every egress-capable node
 `preferPodNodes` | bool | `false` | Local pools prefer nodes holding an Active slice
 `sliceSize` | int | `4096` | Ports per slice when a policy sets no `ports.sliceSize`: 64 to 16,384, a power of two
 `reserveSlices` | int | `4` | Unassigned slices each address keeps ready for new nodes, as free slices allow. 0 to 64
@@ -239,7 +239,7 @@ A policy's `status` has its selected and excluded pods, each address with its an
 ## BGPConfiguration
 
 **API Version:** `bgp.purelb.io/v1`
-**Short Name:** `bgpconfig`
+**Short Name:** `bgpconfig` (on a Calico cluster it resolves to Calico's BGPConfiguration; use `configs.bgp.purelb.io`)
 **Scope:** Namespaced
 
 ### Global

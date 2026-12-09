@@ -150,8 +150,8 @@ v0.2.9's CRD validates more strictly, and some fields that v0.2.4 accepted and
 **ignored** now take effect. Run this before applying the new CRDs:
 
 ```bash
-kubectl get bgpconfig -A --sort-by=.metadata.creationTimestamp
-kubectl get bgpconfig -A -o json | jq -r -f bgp-preflight.jq
+kubectl get configs.bgp.purelb.io -A --sort-by=.metadata.creationTimestamp
+kubectl get configs.bgp.purelb.io -A -o json | jq -r -f bgp-preflight.jq
 ```
 
 with `bgp-preflight.jq`:
@@ -363,7 +363,7 @@ exits, and an older agent ignores the field.
 
 **If any LBNodeAgent enables egress, turn it off first** and wait until no
 node reports it programmed ([Turning it
-off]({{< relref "/docs/configuration/egress-policies#turning-it-off" >}})). v0.16.x
+off]({{< relref "/docs/configuration/lbnodeagent#turning-it-off" >}})). v0.16.x
 can't remove egress's programs and CNI chain entry, and a manifest install
 can't refuse the downgrade.
 

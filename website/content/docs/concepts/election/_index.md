@@ -112,4 +112,4 @@ Election health is exposed via [Prometheus metrics]({{< relref "/docs/reference/
 
 ## Egress Addresses
 
-A local-pool [egress]({{< relref "/docs/concepts/egress" >}}) address is elected like a LoadBalancer address, among the nodes `announcerNodeSelector` allows. A routed one has no election: every live selected node advertises it.
+A local-pool [egress]({{< relref "/docs/concepts/egress" >}}) address is elected like a LoadBalancer address, among the nodes `announcerNodeSelector` allows. A remote one has no election: every live selected node advertises it.

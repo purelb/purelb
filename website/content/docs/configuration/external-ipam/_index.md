@@ -1,5 +1,5 @@
 ---
-title: "External IPAM (Sidecar)"
+title: "External IPAM"
 description: "Integrate an external IPAM system with PureLB using a sidecar process."
 weight: 60
 ---

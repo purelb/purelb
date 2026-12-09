@@ -206,4 +206,4 @@ kubectl purelb inspect default/my-app
 
 ## Complete Annotation Reference
 
-See the [Annotations Reference]({{< relref "/docs/reference/annotations" >}}) for the full list.
+See [Annotations and Labels]({{< relref "/docs/reference/annotations" >}}) for the full list.

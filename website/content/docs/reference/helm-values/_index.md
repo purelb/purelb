@@ -1,5 +1,5 @@
 ---
-title: "Helm Values Reference"
+title: "Helm Values"
 description: "Complete reference for all PureLB Helm chart configuration values."
 weight: 40
 ---
@@ -63,6 +63,28 @@ Value | Type | Default | Description
 `allocator.securityContext` | object | (see below) | Pod security context
 
 Default allocator security context: `runAsNonRoot: true`, `runAsUser: 65534`, `readOnlyRootFilesystem: true`, `capabilities: drop all`.
+
+## Egress
+
+[Egress]({{< relref "/docs/concepts/egress" >}}) is off by default in the chart. The egress CRDs are always installed, because Helm can't template `crds/`.
+
+Value | Type | Default | Description
+------|------|---------|------------
+`egress.enabled` | bool | `false` | Install egress's RBAC, host paths and the purelb-cni DaemonSet. Egress then stays idle until an LBNodeAgent sets [`spec.egress.enabled`]({{< relref "/docs/configuration/lbnodeagent#egress" >}})
+`egress.cni.confDir` | string | `"/etc/cni/net.d"` | The node's CNI configuration directory, as the container runtime reads it. k3s with its own flannel: `/var/lib/rancher/k3s/agent/etc/cni/net.d`. RKE2 uses the default
+`egress.cni.binDir` | string | `"/opt/cni/bin"` | The node's CNI plugin directory. k3s with its own flannel: `/var/lib/rancher/k3s/data/cni`. RKE2 uses the default
+`egress.cni.resources` | object | requests `cpu: 5m`, `memory: 40Mi`; limits `memory: 64Mi` | purelb-cni container resources
+`egress.uninstallHook.timeout` | string | `"4m"` | How long the pre-delete hook waits for each node to tear egress down. A node that doesn't fails the uninstall, naming it. Keep it under `helm uninstall --timeout` (5m by default)
+
+## Safety Checks
+
+The chart refuses some installs and upgrades that would leave the cluster broken. Each check can be skipped, for emergencies only.
+
+Value | Type | Default | Description
+------|------|---------|------------
+`skipCRDVersionCheck` | bool | `false` | Skip the check that the cluster's PureLB CRDs are from this release. Helm never upgrades `crds/`: apply `install-crds-<version>.yaml` first (see [Upgrading]({{< relref "/docs/migration/upgrading" >}}))
+`skipEgressDowngradeCheck` | bool | `false` | Skip refusing a downgrade to a release older than the one that programmed egress on a node. Disable egress first instead
+`skipEgressOffCheck` | bool | `false` | Skip refusing `egress.enabled: false` while a node has egress programmed. Without egress's RBAC and purelb-cni, the agents can't tear it down. Disable egress in every LBNodeAgent first instead
 
 ## k8gobgp Sidecar
 

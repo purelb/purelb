@@ -1,5 +1,5 @@
 ---
-title: "BGP Routing with k8gobgp"
+title: "BGP Routing"
 description: "Configure k8gobgp for BGP route advertisement of remote addresses."
 weight: 40
 ---
@@ -255,11 +255,18 @@ This page covers the most common configuration fields. The BGPConfiguration CRD 
 For the complete CRD field definitions, see the [k8gobgp repository](https://github.com/purelb/k8gobgp) and the CRD schema installed in your cluster:
 
 ```sh
-kubectl explain bgpconfig.spec
-kubectl explain bgpconfig.spec.neighbors
-kubectl explain bgpconfig.spec.netlinkImport
+kubectl explain configs.bgp.purelb.io.spec
+kubectl explain configs.bgp.purelb.io.spec.neighbors
+kubectl explain configs.bgp.purelb.io.spec.netlinkImport
 ```
+
+> [!NOTE]
+> Use the full name `configs.bgp.purelb.io`. On a cluster running Calico, the short name `bgpconfig` resolves to Calico's own BGPConfiguration instead.
 
 ## Egress
 
-Routed [egress]({{< relref "/docs/configuration/egress-policies" >}}) addresses are advertised the same way: k8gobgp learns them from netlink on `kube-lb0`.
+[Egress]({{< relref "/docs/concepts/egress" >}}) addresses from a remote pool are advertised the same way as LoadBalancer addresses: the node agent places them on `kube-lb0`, and k8gobgp learns them from netlink. Nothing in the BGPConfiguration is specific to egress.
+
+- Every live node that the ServiceGroup's `spec.egress.announcerNodeSelector` selects advertises the address and serves its replies, so set it to the nodes that peer ([Where the Address Is Placed]({{< relref "/docs/configuration/service-groups#where-the-address-is-placed" >}})).
+- Turn on BFD on the neighbors (`spec.neighbors[].bfd.enabled`) for faster failover. Without it, a failed node's route is withdrawn when the BGP hold timer expires.
+- Your routers must accept the host routes (or the pool's aggregate) from every advertising node and spread traffic across them, as they do for LoadBalancer addresses.

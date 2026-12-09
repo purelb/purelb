@@ -108,3 +108,4 @@ The allocator reports each policy's state in its conditions (`Allocated`, `Conta
 - [Your First Egress]({{< relref "/docs/getting-started/first-egress" >}}) shows all of this on a cluster.
 - [Egress Policies]({{< relref "/docs/configuration/egress-policies" >}}) covers every policy field.
 - [Egress Guarantees and Limits]({{< relref "/docs/reference/egress-limits" >}}) lists what egress promises, and its known limits.
+- [Monitoring]({{< relref "/docs/operations/monitoring#egress-alerts" >}}) lists the egress alerts and their runbooks, and the [egress dashboards]({{< relref "/docs/operations/monitoring#egress-dashboards" >}}).

@@ -1,5 +1,5 @@
 ---
-title: "kubectl Plugin Reference"
+title: "kubectl Plugin Commands"
 description: "Complete reference for all kubectl-purelb subcommands and flags."
 weight: 50
 ---
