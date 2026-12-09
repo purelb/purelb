@@ -8,6 +8,10 @@ from the **Service's own address**, the same address clients use to reach it.
 No image to build: it runs [`server.py`](server.py) on a stock
 `python:3.12-alpine` image, mounted from a ConfigMap.
 
+For egress without a LoadBalancer, from addresses allocated to the pods
+themselves (`podSelector`, Hash and PerPod), see
+[egress-pod](../egress-pod/README.md). It runs this same `server.py`.
+
 Path | What it does
 -----|-------------
 `/` | Which pod and node served the request, the inbound peer and the Host header
