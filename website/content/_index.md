@@ -26,6 +26,15 @@ Ships with [k8gobgp]({{< relref "/docs/configuration/bgp" >}}) as a sidecar, pro
 * **Dual-Stack IPv4 and IPv6.**
 Full support for IPv4, IPv6, and [dual-stack]({{< relref "/docs/configuration/service-groups#dual-stack" >}}) deployments.
 
+* **Address Guard.**
+The [address guard]({{< relref "/docs/configuration/address-guard" >}}) filters traffic to LoadBalancer addresses down to their Service ports, so host services such as sshd or the kubelet aren't reachable on them.
+
+* **Egress (beta).**
+[Egress]({{< relref "/docs/configuration/egress" >}}) gives selected pods a stable source address from a PureLB pool, on local, routed and external pools, IPv4 and IPv6, so an external firewall or partner can allow one fixed address.
+
+* **Namespace-Scoped ServiceGroups.**
+A ServiceGroup can [serve chosen namespaces]({{< relref "/docs/configuration/service-groups#restricting-a-servicegroup-to-namespaces" >}}), as a default or as an enforced boundary, so each tenant draws from its own pools.
+
 * **CRD-Based Configuration.**
 Configured using [Custom Resource Definitions]({{< relref "/docs/configuration" >}}) with schema validation.
 

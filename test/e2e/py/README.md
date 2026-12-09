@@ -283,7 +283,7 @@ something does **not** happen, which is where the value is.
 | `test_idle_servicegroup_publishes_status` | A pool reports its capacity before anything is allocated from it |
 | `test_etp_local_is_overridden_for_a_local_pool` | `ExternalTrafficPolicy: Local` is forced to `Cluster` on local pools |
 | `test_allow_local_annotation_preserves_etp_local` | The opt-out is honoured, so the override is a policy and not a bug |
-| `test_re_evaluate_annotation_is_consumed` | The one-shot trigger is cleared, and the address survives it |
+| `test_re_evaluate_annotation_is_consumed` | The one-shot trigger is cleared, and the address survives it, both families; then `kubectl purelb services reevaluate` does the same and reports each address kept |
 | `test_graceful_shutdown_releases_the_lease` `[multi-node]` | An agent stopped cleanly gives its lease up rather than expiring |
 | `test_traffic_reaches_pods_on_nodes_other_than_the_announcer` `[multi-node]` | The VIP load-balances beyond the node holding it |
 | `test_ipv6_vip_serves_traffic` `[ipv6]` | The IPv6 data path, end to end |
@@ -365,7 +365,7 @@ transition is a chance to strand an address. The rest is rejection.
 | `test_re_evaluate_on_a_remote_service` | The trigger is consumed and the address survives |
 | `test_deleting_a_remote_service_withdraws_it_from_every_node` | Withdrawal has to reach every node, not just one |
 | `test_a_remote_address_survives_losing_one_node` `[multi-node]` | Every node announces, so losing one changes nothing for the rest |
-| `test_a_restarted_agent_re_announces` | An agent that restarts must put the address back |
+| `test_a_restarted_agent_re_announces` | An agent restarted with `kubectl purelb agent restart --node` (new pod Ready, holding the Lease) puts the address back, both families |
 | `test_remote_multi_pool_allocates_from_every_range` `[multi-subnet]` | `multiPool` works for remote groups too, and is not subnet-gated |
 | `test_aggregation_sets_the_configured_prefix_on_every_node` ×4 — `v4-host-route`, `v4-default-subnet`, `v6-host-route`, `v6-default-subnet` | The mask is what was asked for, identically on every node |
 | `test_ipv6_only_remote_allocation` `[ipv6]` | IPv6 on its own, not only as half of a dual-stack Service |
@@ -389,7 +389,7 @@ surfacing as sixteen mysterious route failures. Every test needs
 | Test | Asserts |
 |---|---|
 | `test_the_router_is_peered_with_every_node` `[bgp]` | Established sessions with all of them; gobgpd's `bgp_peer_state` agrees with the router |
-| `test_the_router_learns_a_host_route_via_every_node` `[bgp]` ×2 — `IPv4`, `IPv6` | A VIP becomes a /32 (or /128) in the RIB, ECMP over all nodes; every node's gobgpd advertises more routes |
+| `test_the_router_learns_a_host_route_via_every_node` `[bgp]` ×2 — `IPv4`, `IPv6` | A VIP becomes a /32 (or /128) in the RIB, ECMP over all nodes; every node's gobgpd advertises more routes; after `kubectl purelb bgp reset --node` the sessions and the node's next-hop come back |
 | `test_the_advertised_prefix_length_matches_the_aggregation` ×2 — `host-route`, `subnet-aggregate` | Aggregation decides what the router learns, which is the point of it |
 | `test_deleting_the_service_withdraws_the_route` `[bgp]` ×2 — `IPv4`, `IPv6` | The route goes when the Service does; `bgp_rib_paths` rises with it and gobgpd's advertised count falls back |
 | `test_losing_a_node_drops_only_its_next_hop` `[multi-node]` ×2 — `IPv4`, `IPv6` | One node down means one next-hop fewer, not a withdrawn route |
@@ -437,7 +437,7 @@ Skips unless `make plugin` has been run.
 
 | Test | Asserts |
 |---|---|
-| `test_a_healthy_cluster_validates_clean` | Zero failures on a working config, and exit 0 |
+| `test_a_healthy_cluster_validates_clean` | Zero failures on a working config, and exit 0; `kubectl purelb collect` writes a bundle with nothing failed, every PureLB resource and agent log, and no inline BGP password |
 | `test_a_servicegroup_outside_the_install_namespace_is_reported` | PureLB ignores it entirely, which is invisible without this check |
 | `test_an_ambiguous_namespace_binding_is_reported` | Two groups serve a namespace and neither is its default |
 | `test_overlapping_pool_ranges_are_reported` | Two groups claiming the same addresses — names which pair collide |

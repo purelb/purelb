@@ -1,0 +1,57 @@
+# egress-pod-perpod: a StatefulSet of two pods, each leaving from its own
+# PerPod egress addresses, one per family per ordinal. Applied after
+# deploy.yaml (it uses the same namespace and ConfigMap):
+#
+#   kubectl apply -f perpod.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: egress-pod-perpod
+  namespace: egress-pod-test
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: egress-pod-perpod }
+  template:
+    metadata:
+      labels: { app: egress-pod-perpod }
+    spec:
+      terminationGracePeriodSeconds: 3
+      containers:
+      - name: egress-pod
+        image: python:3.12-alpine
+        command: ["python3", "/app/server.py"]
+        ports:
+        - { containerPort: 8080 }
+        env:
+        - name: POD_NAME
+          valueFrom: { fieldRef: { fieldPath: metadata.name } }
+        - name: NODE_NAME
+          valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+        - name: POD_IPS
+          valueFrom: { fieldRef: { fieldPath: status.podIPs } }
+        volumeMounts:
+        - { name: app, mountPath: /app }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 3
+      volumes:
+      - name: app
+        configMap: { name: egress-pod }
+---
+apiVersion: purelb.io/v2
+kind: Egress
+metadata:
+  name: egress-pod-perpod
+  namespace: egress-pod-test
+spec:
+  serviceGroup: default
+  podSelector:
+    matchLabels: { app: egress-pod-perpod }
+  affinity:
+    mode: PerPod
+    identity: StatefulSetOrdinal
+  ipFamilyPolicy: RequireDualStack
+  destinations:
+    include:
+    - cidrs: ["0.0.0.0/0", "::/0"]

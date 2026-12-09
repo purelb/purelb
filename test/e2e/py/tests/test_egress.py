@@ -773,7 +773,7 @@ def router_bfd_up(router: Router) -> Dict[str, bool]:
 
 @pytest.fixture(scope="module")
 def env(request: pytest.FixtureRequest, cluster: Cluster, topo: topology.Topology, node_ips: Dict[str, str],
-        router: Router, lbnodeagent: str):
+        router: Router, lbnodeagent: str, kube_context: str):
     sub = next((s for s in topo.subnets if len(s.nodes) >= 2 and s.v6), None)
     if sub is None:
         pytest.skip("needs a subnet with two nodes and IPv6")
@@ -861,6 +861,31 @@ def env(request: pytest.FixtureRequest, cluster: Cluster, topo: topology.Topolog
     # takes up to 5 minutes (design 5.6), and the pod's are Draining here.
     wait_until(lambda: not cluster.custom.list_namespaced_custom_object(GROUP, VERSION, NS, "egresses")["items"],
                timeout=420, interval=5, description="the Egresses gone (finalizers, after the drains)")
+    # The two policies' addresses are quarantined now (the groups keep the
+    # default releaseQuarantine, 1h): kubectl purelb egress
+    # release-quarantine frees them at once, and the allocator says so.
+    # A failure here is raised after the rest of the teardown has run.
+    quarantine_error: Optional[BaseException] = None
+    try:
+        addrs = [e.v4, e.v6, e.r4, e.r6]
+
+        def quarantined() -> Set[str]:
+            return {ep["spec"]["address"] for ep in cluster.custom.list_namespaced_custom_object(
+                GROUP, VERSION, cluster.purelb_namespace, "egressendpoints")["items"]
+                if ep["spec"].get("state") == "Quarantined"}
+        wait_until(lambda: set(addrs) <= quarantined(), timeout=60, interval=2,
+                   description=f"{addrs} quarantined once their policies are gone")
+        since = utcnow()
+        out = guard.plugin_run(kube_context, "egress", "release-quarantine", *addrs, timeout=120)
+        for a in addrs:
+            assert f"  {a}: released at " in out, f"{a}:\n{out}"
+        assert not set(addrs) & quarantined(), f"still quarantined: {set(addrs) & quarantined()}"
+        logs = "".join(cluster.component_logs("allocator", since).values())
+        for a in addrs:
+            assert re.search(rf'"address":"{re.escape(a)}".*"msg":"quarantine ended; address released"', logs), \
+                f"the allocator didn't log {a}'s release"
+    except Exception as exc:  # noqa: BLE001 - raised below, after the teardown
+        quarantine_error = exc
     cluster.core.delete_namespace(NS)
     cluster.delete_cr("servicegroup", LOCAL_SG)
     cluster.delete_cr("servicegroup", ROUTED_SG)
@@ -872,6 +897,8 @@ def env(request: pytest.FixtureRequest, cluster: Cluster, topo: topology.Topolog
     with egress.suspended():
         cluster.apply_cr({"apiVersion": "purelb.io/v2", "kind": "LBNodeAgent",
                           "metadata": {"name": "default", "namespace": cluster.purelb_namespace}, "spec": spec})
+    if quarantine_error is not None:
+        raise quarantine_error
 
 
 def conditions_summary(cluster: Cluster) -> str:
@@ -1168,7 +1195,59 @@ def test_pod_traffic_leaves_from_its_slice(cluster: Cluster, router: Router, env
         assert dump["datapath"]["pinned"], dump
         assert {a for _, a, _ in cases} <= {a["address"] for a in dump["datapath"]["addresses"]}, dump
         assert dump["datapath"]["stage"] == ("EBPF" if ebpf else "Netfilter"), dump
+
+        # kubectl purelb's views say the same: each address a row with
+        # announcers and its policy's Ready (local is partly outranked by
+        # routed, so not Ready), each policy selecting the pod on its node and
+        # with a slice there, the node programmed on its stage, and the
+        # pod's view naming both policies.
+        rows = guard.plugin_json(kube_context, "egress", "list")
+        for _, addr, pol in cases:
+            row = next((r for r in rows if r["policy"] == f"egress/{NS}/{pol}" and r.get("address") == addr), None)
+            assert row and row["ready"] == policy_condition(cluster, pol, "Ready")[0] and row.get("announcers"), \
+                f"egress list: {pol} {addr}: {rows}"
+        for pol in ("local", "routed"):
+            ins = guard.plugin_json(kube_context, "egress", "inspect", f"{NS}/{pol}")
+            assert {"node": node, "pod": f"{NS}/{pod.metadata.name}"} in ins.get("pods", []), ins
+            assert {a for _, a, p in cases if p == pol} <= {s["address"] for s in ins.get("slices", []) if s["node"] == node}, ins
+        nrow = next(r for r in guard.plugin_json(kube_context, "egress", "nodes") if r["node"] == node)
+        assert (nrow["stage"], nrow["datapathReady"], nrow["lease"]) == ("EBPF" if ebpf else "Netfilter", "True", "live") \
+            and nrow.get("programmed"), nrow
+        view = guard.plugin_json(kube_context, "egress", "trace", f"{NS}/{pod.metadata.name}")
+        assert {f"egress/{NS}/local", f"egress/{NS}/routed"} <= {p["policy"] for p in view.get("policies", [])}, view
+
+        # Opted out (kubectl purelb egress opt-out), the pod leaves both
+        # policies: their members drop it, inspect says why, and its flows
+        # still get out but not from their addresses. Opted in, its flows
+        # leave from them again.
+        def syns_to_each_dst(seconds: int = 40) -> List[Tuple[str, int, str]]:
+            dsts = " or ".join(f"dst host {d}" for d, _, _ in cases)
+            with router.capture("any", f"tcp dst port 22 and ({dsts})", seconds=seconds) as c:
+                for d, _, _ in cases:
+                    o = pod_exec(cluster, pod.metadata.name, CONNECT.format(d))
+                    assert "Traceback" not in o, f"connecting to {d}: {o}"
+                time.sleep(2)
+            return router_syns(c.lines)
+
+        out = guard.plugin_run(kube_context, "egress", "opt-out", f"{NS}/{pod.metadata.name}", timeout=120)
+        assert "annotation set, policies' members updated" in out, out
+        for pol in ("local", "routed"):
+            ins = guard.plugin_json(kube_context, "egress", "inspect", f"{NS}/{pol}")
+            assert {"namespace": NS, "pod": pod.metadata.name, "reason": "OptedOut"} in ins.get("excludedPods", []), ins
+        egress_addrs = {a for _, a, _ in cases}
+        syns = syns_to_each_dst()
+        for dst, _, _ in cases:
+            assert any(d == dst for _, _, d in syns), f"opted out: no SYN to {dst} at the router: {syns}"
+        assert not [s for s in syns if s[0] in egress_addrs], f"opted out, yet SYNs from egress addresses: {syns}"
+
+        out = guard.plugin_run(kube_context, "egress", "opt-in", f"{NS}/{pod.metadata.name}", timeout=120)
+        assert "annotation removed, policies' members updated" in out, out
+        syns = wait_until(lambda: (lambda s: s if all((addr, dst) in {(x, d) for x, _, d in s} for dst, addr, _ in cases)
+                                   else None)(syns_to_each_dst()),
+                          timeout=180, interval=5, description="the pod's flows leaving from every egress address again")
     finally:
+        if (cluster.core.read_namespaced_pod(pod.metadata.name, NS).metadata.annotations or {}).get("purelb.io/egress"):
+            cluster.core.patch_namespaced_pod(pod.metadata.name, NS, {"metadata": {"annotations": {"purelb.io/egress": None}}})
         since = utcnow()
         apply_agent(cluster, True)
     wait_until(lambda: '"flow log off"' in agent_log(cluster, node, since), timeout=60, description="flow log off")
@@ -4272,7 +4351,9 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     pins and addresses, says so in its log, and reports egress off with no
     acks or conditions; the routed paths leave the router; the pod's open
     flow is reset and the holder's pool interface has src_valid_mark off
-    again. Egress on again rebuilds all of it."""
+    again. Egress on again (kubectl purelb egress enable) rebuilds all of
+    it, a node with no selected pod reporting its stage Unprobed; three more rounds of kubectl purelb egress disable / enable each
+    return only once every node has torn down / is programmed again."""
     cni_restarted = cni_restarts(cluster, node_ips)
     pod = client_pod(cluster)
     n = pod.spec.node_name
@@ -4350,7 +4431,22 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
                description="the policy reporting NoAnnouncer")
 
     on = utcnow()
-    apply_agent(cluster, True)
+    # On again with kubectl purelb egress enable: it checks each node first,
+    # and returns once every node is programmed and DatapathReady.
+    out = guard.plugin_run(kube_context, "egress", "enable", "--lbnodeagent", "default")
+    for node in node_ips:
+        assert re.search(rf"^  {re.escape(node)}: egress programmed and DatapathReady at ", out, re.M), f"{node}:\n{out}"
+    # Off cleared every node's stage and its pins: a node with no selected
+    # pod has nothing to probe, so it reports Unprobed, in its status and in
+    # kubectl purelb egress nodes.
+    # (The pods, not EgressMembers: members are rebuilt a moment after on.)
+    member_nodes = {p.spec.node_name for p in cluster.core.list_namespaced_pod(NS, label_selector="app=egress-e2e").items}
+    unprobed = sorted(set(node_ips) - member_nodes)
+    assert unprobed, f"every node has a selected pod: {member_nodes}"
+    rows = {r["node"]: r for r in guard.plugin_json(kube_context, "egress", "nodes")}
+    for node in unprobed:
+        assert rows[node]["stage"] == "Unprobed", f"{node}: {rows[node]}"
+        assert ((node_states(cluster)[node].get("status") or {}).get("capability") or {}).get("podNodeStage") == "Unprobed", node
     wait_until(lambda: all_capable(cluster, node_ips), timeout=180, description="egress back on every node")
     for n, ip in node_ips.items():
         assert TUNNEL in ssh(ip, f"ip -br link show {TUNNEL}", check=False), n
@@ -4424,13 +4520,22 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
 
     # Every enable copies the plugin binary, which is bigger than the
     # installer's memory limit.
+    # Off and on with kubectl purelb egress disable / enable, each
+    # returning once every node has removed egress / is programmed again.
     for _ in range(3):
-        apply_agent(cluster, False)
+        since = utcnow()
+        out = guard.plugin_run(kube_context, "egress", "disable", "--lbnodeagent", "default")
+        for node in node_ips:
+            assert re.search(rf"^  {re.escape(node)}: egress removed at ", out, re.M), f"{node}:\n{out}"
+            assert not ((node_states(cluster).get(node) or {}).get("status") or {}).get("programmed"), f"{node}: still programmed"
+            assert "egress datapath removed" in agent_log(cluster, node, since), f"{node}: no teardown logged"
         wait_until(lambda: not any(egress.capable_nodes(cluster).values()), timeout=180, description="egress off on every node")
         since = utcnow()
         owned = {node for node, ip in node_ips.items()
                  if (node_json(ip, "/run/purelb/cni-status.json") or {}).get("reason") == "CNIOwned"}
-        apply_agent(cluster, True)
+        out = guard.plugin_run(kube_context, "egress", "enable", "--lbnodeagent", "default")
+        for node in node_ips:
+            assert re.search(rf"^  {re.escape(node)}: egress programmed and DatapathReady at ", out, re.M), f"{node}:\n{out}"
         wait_until(lambda: all_capable(cluster, node_ips), timeout=180, description="egress back on every node")
         for node, ip in node_ips.items():
             wait_until(lambda ip=ip: PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), timeout=120,

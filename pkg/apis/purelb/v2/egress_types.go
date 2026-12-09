@@ -880,7 +880,10 @@ type EgressCapability struct {
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Kernel string `json:"kernel,omitempty"`
-	// +kubebuilder:validation:Enum=Netfilter;EBPF
+	// PodNodeStage is the stage the node's pod traffic takes: Netfilter or
+	// EBPF, as its stage probe found, or Unprobed until a selected pod has
+	// started on the node.
+	// +kubebuilder:validation:Enum=Netfilter;EBPF;Unprobed
 	// +optional
 	PodNodeStage string `json:"podNodeStage,omitempty"`
 	// +kubebuilder:validation:Enum=L3;L2

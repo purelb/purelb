@@ -41,6 +41,16 @@ func (g *gatingFixture) events() []recorded {
 	return g.r.recorder.(*recorder).take()
 }
 
+func countEvents(evs []recorded, reason string) int {
+	n := 0
+	for _, e := range evs {
+		if e.reason == reason {
+			n++
+		}
+	}
+	return n
+}
+
 func hasEvent(evs []recorded, reason, contains string) bool {
 	for _, e := range evs {
 		if e.reason == reason && strings.Contains(e.message, contains) {
@@ -168,6 +178,98 @@ func TestNoAnnouncer(t *testing.T) {
 		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}}})
 	g.reconcile(t, "egress/voice/sip")
 	assert.Equal(t, metav1.ConditionTrue, condition(t, g.egress(t, "voice", "sip"), condAnnounced).Status)
+}
+
+// A slice's transition is recorded once, when the write that makes it
+// succeeds: not by every reconcile that plans it again while a refused
+// write backs off.
+func TestSliceEventOncePerWrite(t *testing.T) {
+	defer func(d time.Duration) { writeBackoffFirst = d }(writeBackoffFirst)
+	writeBackoffFirst = 2 * time.Second // the reconciles below all fall in the backoff
+	sel := map[string]string{"app": "a"}
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil),
+		node("n1", true), pod("voice", "a-1", "n1", sel), egressObj("voice", "sip", nil))
+	g.reconcile(t, "egress/voice/sip")
+	g.events()
+	var refusing atomic.Bool
+	refusing.Store(true)
+	var refused atomic.Int32
+	g.purelb.PrependReactor("update", "egressendpoints", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !refusing.Load() {
+			return false, nil, nil
+		}
+		refused.Add(1)
+		return true, nil, errors.New("injected")
+	})
+	for range 3 {
+		g.reconcile(t, "egress/voice/sip")
+	}
+	require.Equal(t, int32(1), refused.Load(), "one write refused, the others held by its backoff")
+	assert.Zero(t, countEvents(g.events(), "SliceActivated"), "nothing written, nothing recorded")
+
+	refusing.Store(false)
+	time.Sleep(writeBackoffFirst)
+	g.reconcile(t, "egress/voice/sip")
+	require.Equal(t, map[string]string{"n1": sliceActive}, states(g.ep(t)))
+	assert.Equal(t, 1, countEvents(g.events(), "SliceActivated"))
+}
+
+// A policy deleted and created again gets its released address back under
+// the same EgressEndpoints name: the new object's announcers are written
+// and their joins reported, whatever was written to the old one.
+func TestRecreatedEndpointsAnnouncers(t *testing.T) {
+	sel := map[string]string{"app": "a"}
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil),
+		node("n1", true), liveLease("n1", t0), pod("voice", "a-1", "n1", sel), egressObj("voice", "sip", nil))
+	g.reconcile(t, "egress/voice/sip")
+	g.reconcile(t, "egress/voice/sip")
+	ep := g.ep(t)
+	ann := []purelbv2.EgressAnnouncing{{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}}
+	g.status(t, "n1", purelbv2.EgressNodeStateStatus{Announcing: ann})
+	g.reconcile(t, "egress/voice/sip")
+	require.Equal(t, []string{"n1"}, g.ep(t).Status.ObservedAnnouncers)
+
+	// Deleted: n1 announces while its slice drains, then the address is a
+	// tombstone, which n1 no longer announces, and is released.
+	e := g.egress(t, "voice", "sip")
+	e.DeletionTimestamp = &metav1.Time{Time: t0}
+	g.updateEgress(t, e)
+	g.reconcile(t, "egress/voice/sip")
+	ep = g.ep(t)
+	g.status(t, "n1", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}},
+		Drained: []purelbv2.EgressDrained{{Endpoints: ep.Name, Index: ep.Spec.Slices[0].Index}}})
+	g.reconcile(t, "egress/voice/sip")
+	ep = g.ep(t)
+	require.Empty(t, ep.Spec.Slices)
+	g.status(t, "n1", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}}})
+	g.reconcile(t, "egress/voice/sip")
+	require.Equal(t, stateQuarantined, g.ep(t).Spec.State)
+	require.Equal(t, []string{"n1"}, g.ep(t).Status.ObservedAnnouncers)
+	g.status(t, "n1", purelbv2.EgressNodeStateStatus{})
+	g.reconcile(t, "egress/voice/sip")
+	require.Empty(t, g.egress(t, "voice", "sip").Finalizers)
+	g.clock = t0.Add(time.Hour)
+	g.renew(t, "n1")
+	require.NoError(t, g.r.Sync(tombstonePrefix+ep.Name))
+	g.settle(t)
+	require.Empty(t, g.endpoints(t))
+
+	require.NoError(t, g.purelb.PurelbV2().Egresses("voice").Delete(context.Background(), "sip", metav1.DeleteOptions{}))
+	_, err := g.purelb.PurelbV2().Egresses("voice").Create(context.Background(), egressObj("voice", "sip", nil), metav1.CreateOptions{})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	g.events()
+	g.reconcile(t, "egress/voice/sip")
+	g.reconcile(t, "egress/voice/sip")
+	again := g.ep(t)
+	require.Equal(t, ep.Name, again.Name, "the same address, so the same name")
+	g.status(t, "n1", purelbv2.EgressNodeStateStatus{Announcing: []purelbv2.EgressAnnouncing{
+		{Endpoints: again.Name, Address: again.Spec.Address, Generation: again.Generation}}})
+	g.reconcile(t, "egress/voice/sip")
+	assert.Equal(t, []string{"n1"}, g.ep(t).Status.ObservedAnnouncers)
+	assert.True(t, hasEvent(g.events(), "AnnouncerJoined", "announced by n1"))
 }
 
 // What the nodes report reaches the policy (§4.8): a holder's address

@@ -9,6 +9,12 @@
 Linux networking, integrates goBGP for routing, and works with the operating
 systems netlink library to add and remove address from interfaces to announce service addresses.
 
+It can also:
+
+* filter traffic to LoadBalancer addresses down to their Service ports, with the [address guard](https://purelb.io/docs/configuration/address-guard/);
+* give selected pods a stable source address from a PureLB pool, with [egress](https://purelb.io/docs/configuration/egress/) (beta);
+* [restrict ServiceGroups to namespaces](https://purelb.io/docs/configuration/service-groups/#restricting-a-servicegroup-to-namespaces), as a default or as an enforced boundary.
+
 ## Documentation
 
 https://purelb.io
@@ -27,11 +33,20 @@ kubectl apply -f https://github.com/purelb/purelb/releases/download/v0.16.6/inst
 kubectl apply -f https://github.com/purelb/purelb/releases/download/v0.16.6/install-v0.16.6.yaml
 ```
 
-Without BGP support:
+The main manifest also includes [egress](https://purelb.io/docs/configuration/egress/), idle until an `LBNodeAgent` enables it.
+
+Without BGP support (this also leaves out egress):
 
 ```sh
 kubectl apply -f https://github.com/purelb/purelb/releases/download/v0.16.6/install-crds-nobgp-v0.16.6.yaml
 kubectl apply -f https://github.com/purelb/purelb/releases/download/v0.16.6/install-nobgp-v0.16.6.yaml
+```
+
+Without egress (BGP kept):
+
+```sh
+kubectl apply -f https://github.com/purelb/purelb/releases/download/v0.16.6/install-crds-noegress-v0.16.6.yaml
+kubectl apply -f https://github.com/purelb/purelb/releases/download/v0.16.6/install-noegress-v0.16.6.yaml
 ```
 
 The CRDs must be applied first because the install manifest includes a default

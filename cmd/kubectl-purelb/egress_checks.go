@@ -90,9 +90,7 @@ func readEgressSummary(ctx context.Context, c *clients) *egressSummary {
 	}
 	for i := range states {
 		st := &states[i].Status
-		if st.Capability != nil && st.Capability.PodNodeStage != "" {
-			s.Stages[st.Capability.PodNodeStage]++
-		}
+		s.Stages[podStage(&states[i])]++
 		s.Faults += len(st.AddressFaults)
 		for _, c := range st.Conditions {
 			if c.Status == metav1.ConditionFalse {
@@ -146,6 +144,26 @@ func serviceEgress(ctx context.Context, c *clients, namespace, name string) []st
 	return out
 }
 
+// serviceEgressByIP maps "namespace/service/address" to the Egress whose pods
+// leave through that Service address, read from the EgressEndpoints' policy
+// labels. Nil where egress isn't installed or isn't readable.
+func serviceEgressByIP(ctx context.Context, c *clients) map[string]string {
+	eps, err := listTyped[purelbv2.EgressEndpoints](ctx, c, gvrEgressEndpoints, purelbNamespace)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for i := range eps {
+		ep := &eps[i]
+		// A quarantined address's policy is gone.
+		if ep.Spec.SharedWith == nil || ep.Spec.State == "Quarantined" || ep.Labels[egress.LabelKind] != egress.KindEgress {
+			continue
+		}
+		out[ep.Labels[egress.LabelNamespace]+"/"+ep.Spec.SharedWith.Name+"/"+ep.Spec.Address] = ep.Labels[egress.LabelName]
+	}
+	return out
+}
+
 // egressChecks are validate's: what the API shows, and with live each node's
 // own view through lbnodeagent diag.
 func egressChecks(ctx context.Context, c *clients, agents []*purelbv2.LBNodeAgent, live bool) []checkResult {
@@ -157,11 +175,15 @@ func egressChecks(ctx context.Context, c *clients, agents []*purelbv2.LBNodeAgen
 		checks = append(checks, checkResult{level, fmt.Sprintf(format, args...)})
 	}
 	checks = append(checks, egressPolicyChecks(ctx, c)...)
+	// probed: the nodes whose agent loaded the datapath, which proves the
+	// kernel config a node check can only infer.
+	probed := map[string]bool{}
 	states, err := listTyped[purelbv2.EgressNodeState](ctx, c, gvrEgressNodeStates, "")
 	if err != nil {
 		add("WARN", "Egress: can't read EgressNodeStates: %v", reason(err))
 	} else {
 		for i := range states {
+			probed[states[i].Name] = apimeta.IsStatusConditionTrue(states[i].Status.Conditions, "DatapathCompatible")
 			for _, cond := range states[i].Status.Conditions {
 				if cond.Status == metav1.ConditionFalse {
 					add(nodeConditionLevel(cond), "Egress on %s: %s=False %s: %s", states[i].Name, cond.Type, cond.Reason, cond.Message)
@@ -192,7 +214,7 @@ func egressChecks(ctx context.Context, c *clients, agents []*purelbv2.LBNodeAgen
 		add("PASS", "Egress: node checks skipped: --live runs them through kubectl exec")
 		return checks
 	}
-	return append(checks, egressLiveChecks(ctx, c)...)
+	return append(checks, egressLiveChecks(ctx, c, probed)...)
 }
 
 // nodeConditionLevel is how bad a node's False condition is: a host setting it
@@ -284,7 +306,7 @@ func calicoChecks(ctx context.Context, c *clients) []checkResult {
 }
 
 // egressLiveChecks read each node's own view.
-func egressLiveChecks(ctx context.Context, c *clients) []checkResult {
+func egressLiveChecks(ctx context.Context, c *clients, probed map[string]bool) []checkResult {
 	pods, err := listAndCategorizePureLBPods(ctx, c)
 	if err != nil {
 		return []checkResult{{"WARN", "Egress: listing the agents: " + reason(err)}}
@@ -296,20 +318,25 @@ func egressLiveChecks(ctx context.Context, c *clients) []checkResult {
 			checks = append(checks, checkResult{"WARN", fmt.Sprintf("Egress on %s: can't read the node: %v", p.Spec.NodeName, err)})
 			continue
 		}
-		checks = append(checks, nodeChecks(p.Spec.NodeName, rep.Checks)...)
+		checks = append(checks, nodeChecks(p.Spec.NodeName, rep.Checks, probed[p.Spec.NodeName])...)
 	}
 	return checks
 }
 
-// nodeChecks turn one node's report into check results.
-func nodeChecks(node string, n diagreport.NodeChecks) []checkResult {
+// nodeChecks turn one node's report into check results. probed is whether
+// the node's EgressNodeState has DatapathCompatible=True.
+func nodeChecks(node string, n diagreport.NodeChecks, probed bool) []checkResult {
 	var checks []checkResult
 	add := func(level, format string, args ...any) {
 		checks = append(checks, checkResult{level, "Egress on " + node + ": " + fmt.Sprintf(format, args...)})
 	}
 	switch {
+	case !n.KernelConfigKnown && probed:
+		add("PASS", "kernel %s passed the agent's datapath probe", n.Kernel)
 	case !n.KernelConfigKnown:
-		add("WARN", "kernel %s has no /proc/config.gz: its config can't be checked here", n.Kernel)
+		// No /proc/config.gz (most distributions) and no probe result:
+		// nothing to report. A DatapathCompatible=False is reported from
+		// the EgressNodeStates by egressChecks.
 	case len(n.KernelConfigMissing) > 0:
 		add("FAIL", "kernel %s lacks %s", n.Kernel, strings.Join(n.KernelConfigMissing, ", "))
 	default:

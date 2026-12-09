@@ -63,9 +63,12 @@ const diagBinary = "/ko-app/lbnodeagent"
 func newEgressCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "egress",
-		Short: "Trace, dump and repair egress",
+		Short: "Inspect, trace, dump, change and repair egress",
 	}
-	cmd.AddCommand(newEgressTraceCmd(flags), newEgressDumpCmd(flags), newEgressCleanupCmd(flags), newEgressReleaseCmd(flags))
+	cmd.AddCommand(newEgressListCmd(flags), newEgressInspectCmd(flags), newEgressNodesCmd(flags),
+		newEgressTraceCmd(flags), newEgressDumpCmd(flags), newEgressCleanupCmd(flags), newEgressReleaseCmd(flags),
+		newEgressOptCmd(flags, true), newEgressOptCmd(flags, false), newEgressEnableCmd(flags, true),
+		newEgressEnableCmd(flags, false), newEgressReleaseQuarantineCmd(flags))
 	return cmd
 }
 
@@ -206,6 +209,9 @@ type policyOf struct {
 	priority int32
 	created  time.Time
 	uid      string
+	status   purelbv2.EgressStatus
+	service  string // an Egress's serviceRef
+	optOut   string // Allowed or Denied; empty takes the kind's default
 }
 
 // allPolicies lists Egresses and ClusterEgresses.
@@ -223,13 +229,16 @@ func allPolicies(ctx context.Context, c *clients) ([]policyOf, error) {
 		e := &es[i]
 		out = append(out, policyOf{ref: egress.PolicyRef{Kind: egress.KindEgress, Namespace: e.Namespace, Name: e.Name},
 			spec: e.Spec.EgressPolicy, group: e.Spec.ServiceGroup, priority: e.Spec.Priority,
-			created: e.CreationTimestamp.Time, uid: string(e.UID)})
+			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status, optOut: e.Spec.OptOut})
+		if e.Spec.ServiceRef != nil {
+			out[len(out)-1].service = e.Spec.ServiceRef.Name
+		}
 	}
 	for i := range cs {
 		e := &cs[i]
 		out = append(out, policyOf{ref: egress.PolicyRef{Kind: egress.KindClusterEgress, Name: e.Name},
 			spec: e.Spec.EgressPolicy, group: e.Spec.ServiceGroup, priority: e.Spec.Priority,
-			created: e.CreationTimestamp.Time, uid: string(e.UID)})
+			created: e.CreationTimestamp.Time, uid: string(e.UID), status: e.Status, optOut: e.Spec.OptOut})
 	}
 	return out, nil
 }
@@ -259,17 +268,22 @@ func newEgressTraceCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	var output, dst string
 	var live bool
 	cmd := &cobra.Command{
-		Use:   "trace <namespace/pod> --dst <address[:port][/protocol]>",
-		Short: "Show what egress does with a pod's flow",
-		Long: `Show which policy gives a pod's flow its address, the address and ports it
-leaves by, the nodes holding that address and whether the flow goes direct or
-through the tunnel. Destinations inside the cluster's own networks never use
-egress, whatever a policy says.
+		Use:   "trace <namespace/pod> [--dst <address[:port][/protocol]>]",
+		Short: "Show what egress does with a pod, or with one of its flows",
+		Long: `With --dst, show which policy gives a pod's flow its address, the address and
+ports it leaves by, the nodes holding that address and whether the flow goes
+direct or through the tunnel. Destinations inside the cluster's own networks
+never use egress, whatever a policy says.
+
+Without --dst, show the pod's view: every policy that selects it, highest rank
+first, with its destinations and the pod's node's slice of each address, and
+every policy that excludes it, with the reason.
 
 It is computed from API objects. With --live it also reads the pod's node's and
 the holders' datapaths, through kubectl exec, which needs create on pods/exec in
 the PureLB namespace (see rbac-sample.yaml).`,
-		Example: `  kubectl purelb egress trace voice/sip-0 --dst 203.0.113.50:443/tcp
+		Example: `  kubectl purelb egress trace voice/sip-0
+  kubectl purelb egress trace voice/sip-0 --dst 203.0.113.50:443/tcp
   kubectl purelb egress trace voice/sip-0 --dst [2001:db8::50]:53/udp --live -o json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -281,11 +295,25 @@ the PureLB namespace (see rbac-sample.yaml).`,
 			if !ok {
 				return fmt.Errorf("want <namespace/pod>, got %q", args[0])
 			}
-			d, err := parseDst(dst)
+			c, err := newClients(flags)
 			if err != nil {
 				return err
 			}
-			c, err := newClients(flags)
+			if dst == "" {
+				if live {
+					return fmt.Errorf("--live needs --dst")
+				}
+				v, err := runPodView(cmd.Context(), c, ns, name)
+				if err != nil {
+					return err
+				}
+				if format != outputTable {
+					return printStructured(format, v)
+				}
+				renderPodView(os.Stdout, v)
+				return nil
+			}
+			d, err := parseDst(dst)
 			if err != nil {
 				return err
 			}
@@ -301,9 +329,8 @@ the PureLB namespace (see rbac-sample.yaml).`,
 		},
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table, json, yaml")
-	cmd.Flags().StringVar(&dst, "dst", "", "Destination: address[:port][/protocol]")
-	cmd.Flags().BoolVar(&live, "live", false, "Also read the nodes' datapaths through kubectl exec")
-	_ = cmd.MarkFlagRequired("dst")
+	cmd.Flags().StringVar(&dst, "dst", "", "Destination: address[:port][/protocol]; without it, the pod's view")
+	cmd.Flags().BoolVar(&live, "live", false, "Also read the nodes' datapaths through kubectl exec (needs --dst)")
 	return cmd
 }
 
@@ -381,9 +408,7 @@ func traceAddress(ctx context.Context, c *clients, r *traceResult, p *policyOf, 
 		r.Notes = append(r.Notes, "no EgressNodeState for "+node+": egress isn't enabled there")
 		return nil
 	}
-	if state.Status.Capability != nil {
-		r.Stage = state.Status.Capability.PodNodeStage
-	}
+	r.Stage = podStage(state)
 	eps, err := listTyped[purelbv2.EgressEndpoints](ctx, c, gvrEgressEndpoints, purelbNamespace)
 	if err != nil {
 		return err
@@ -398,12 +423,7 @@ func traceAddress(ctx context.Context, c *clients, r *traceResult, p *policyOf, 
 			if s.Endpoints != ep.Name {
 				continue
 			}
-			r.Address, r.SliceState = ep.Spec.Address, s.State
-			if s.Identity != "" || s.SliceSize == 0 {
-				r.Ports = "1-65535"
-			} else {
-				r.Ports = fmt.Sprintf("%d-%d", s.Index*s.SliceSize, (s.Index+1)*s.SliceSize-1)
-			}
+			r.Address, r.SliceState, r.Ports = ep.Spec.Address, s.State, slicePorts(s)
 		}
 		if r.Address == "" {
 			continue
@@ -449,12 +469,21 @@ func traceLiveNodes(ctx context.Context, c *clients, r *traceResult) {
 			nodes = append(nodes, h)
 		}
 	}
+	states, err := listTyped[purelbv2.EgressNodeState](ctx, c, gvrEgressNodeStates, "")
+	if err != nil {
+		r.Notes = append(r.Notes, "live: "+err.Error())
+	}
 	for _, n := range nodes {
 		role := "holder"
 		if n == r.Node {
 			role = "pod node"
 		}
-		l := traceLive{Node: n, Role: role}
+		l := traceLive{Node: n, Role: role, Stage: "Unprobed"}
+		for i := range states {
+			if states[i].Name == n {
+				l.Stage = podStage(&states[i])
+			}
+		}
 		for i := range pods.lbnodeagent {
 			if p := &pods.lbnodeagent[i]; p.Spec.NodeName == n {
 				if rep, err := runDiag(ctx, c, p); err != nil {
@@ -472,7 +501,6 @@ func traceLiveNodes(ctx context.Context, c *clients, r *traceResult) {
 // fillLive picks the flow's address out of a node's report, naming the owner
 // of the slice its ports are in by node when the report's nodes include it.
 func fillLive(l *traceLive, rep *diagreport.Report, addr, ports string) {
-	l.Stage = rep.Stage
 	for i := range rep.Addresses {
 		a := &rep.Addresses[i]
 		if a.Address != addr {
@@ -541,7 +569,9 @@ func renderTrace(r *traceResult) {
 
 // egressDump is one node's dump: its datapath and what it reports in the API.
 type egressDump struct {
-	Node       string                        `json:"node"`
+	Node string `json:"node"`
+	// Stage is the node's pod stage as its agent reports it (podStage).
+	Stage      string                        `json:"stage"`
 	Conditions []metav1.Condition            `json:"conditions,omitempty"`
 	Faults     []purelbv2.EgressAddressFault `json:"addressFaults,omitempty"`
 	Datapath   *diagreport.Report            `json:"datapath,omitempty"`
@@ -600,10 +630,11 @@ func runDump(ctx context.Context, c *clients, node string) ([]egressDump, error)
 		if node != "" && p.Spec.NodeName != node {
 			continue
 		}
-		d := egressDump{Node: p.Spec.NodeName}
+		d := egressDump{Node: p.Spec.NodeName, Stage: "Unprobed"}
 		for i := range states {
 			if states[i].Name == d.Node {
 				d.Conditions, d.Faults = states[i].Status.Conditions, states[i].Status.AddressFaults
+				d.Stage = podStage(&states[i])
 			}
 		}
 		if rep, err := runDiag(ctx, c, &p); err != nil {
@@ -639,7 +670,7 @@ func renderDump(dumps []egressDump) {
 			fmt.Println("  no egress datapath")
 			continue
 		}
-		fmt.Printf("  stage %s, %d NAT flows, %d pod devices\n", rep.Stage, rep.NATFlows, len(rep.PodDevices))
+		fmt.Printf("  stage %s, %d NAT flows, %d pod devices\n", d.Stage, rep.NATFlows, len(rep.PodDevices))
 		names := map[uint64]string{}
 		for _, ds := range dumps {
 			names[diagreport.NodeID(ds.Node)] = ds.Node
@@ -973,4 +1004,14 @@ func endpointsOf(ep *purelbv2.EgressEndpoints, policies []policyOf, target strin
 		}
 	}
 	return false
+}
+
+// podStage is a node's pod stage as its agent reports it: Netfilter, EBPF
+// or Unprobed. An agent from before Unprobed leaves the field out until its
+// stage probe reports, which means the same.
+func podStage(st *purelbv2.EgressNodeState) string {
+	if st != nil && st.Status.Capability != nil && st.Status.Capability.PodNodeStage != "" {
+		return st.Status.Capability.PodNodeStage
+	}
+	return "Unprobed"
 }

@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tarfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -86,12 +87,16 @@ def messages(report: dict, status: Optional[str] = None) -> List[str]:
 
 
 def test_a_healthy_cluster_validates_clean(
-    plugin: Path, kube_context: str, cluster: Cluster, default_servicegroup: str
+    plugin: Path, kube_context: str, cluster: Cluster, default_servicegroup: str, tmp_path: Path
 ):
     """Zero failures on a working config, and exit 0.
 
     The control for everything below. Without it, a validator that
     reported FAIL unconditionally would pass every other test here.
+
+    Then `kubectl purelb collect` on the same cluster: a bundle with
+    nothing failed, every resource of both API groups, every agent and
+    allocator container's log, and no inline BGP password anywhere in it.
     """
     code, report = validate(plugin, kube_context)
     assert report["fail"] == 0, (
@@ -100,6 +105,44 @@ def test_a_healthy_cluster_validates_clean(
     )
     assert report["pass"] > 0, f"nothing was actually checked: {report}"
     assert code == 0, f"exit {code} with no failures"
+
+    bundle = tmp_path / "bundle.tgz"
+    proc = subprocess.run(  # noqa: S603
+        [str(plugin), "collect", "-o", str(bundle), "--context", kube_context],
+        capture_output=True, text=True, timeout=900,
+    )
+    assert proc.returncode == 0 and ", 0 failed" in proc.stdout, f"collect:\n{proc.stdout}\n{proc.stderr[-2000:]}"
+    files: Dict[str, bytes] = {}
+    with tarfile.open(bundle) as tar:
+        for m in tar.getmembers():
+            files[m.name.split("/", 1)[1]] = tar.extractfile(m).read()
+    files_kinds: List[str] = []
+    for group in ("purelb.io", "bgp.purelb.io"):
+        kinds = subprocess.run(["kubectl", "--context", kube_context, "api-resources",  # noqa: S603, S607
+                                f"--api-group={group}", "-o", "name"], capture_output=True, text=True, check=True).stdout.split()
+        files_kinds += kinds
+        for k in kinds:
+            assert f"resources/{k}.yaml" in files, f"{k} missing from the bundle"
+    for pod in [p for comp in ("lbnodeagent", "allocator") for p in cluster.pods(cluster.purelb_namespace, f"component={comp}")]:
+        for c in pod.spec.containers:
+            assert files.get(f"logs/{pod.metadata.name}/{c.name}.log"), f"no log of {pod.metadata.name}/{c.name}"
+    passwords = set()
+
+    def walk(v: object) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                if k == "authPassword" and isinstance(x, str) and x:
+                    passwords.add(x)
+                else:
+                    walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+    if "configs.bgp.purelb.io" in files_kinds:
+        walk(cluster.custom.list_cluster_custom_object("bgp.purelb.io", "v1", "configs"))
+    raw = b"".join(files.values())
+    for pw in passwords:
+        assert pw.encode() not in raw, "an inline BGP password is in the bundle"
 
 
 # ---------------------------------------------------- misconfigurations

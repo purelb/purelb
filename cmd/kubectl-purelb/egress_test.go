@@ -16,6 +16,7 @@ package main
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,15 +164,26 @@ func TestFillLive(t *testing.T) {
 		{Address: "192.0.2.10", Held: true, SliceSize: 4096, Slices: []diagreport.Slice{{Index: 1, Owner: diagreport.NodeID("n1")}},
 			Traffic: diagreport.Traffic{OutPod: diagreport.Count{Packets: 7}}},
 	}}
-	l := traceLive{Node: "n1"}
+	l := traceLive{Node: "n1", Stage: "Netfilter"}
 	fillLive(&l, rep, "192.0.2.10", "4096-8191")
-	assert.Equal(t, "EBPF", l.Stage)
+	assert.Equal(t, "Netfilter", l.Stage, "the agent's stage, not the datapath report's")
 	assert.True(t, l.Held)
 	assert.Equal(t, "n1", l.SliceOwner)
 	assert.Equal(t, uint64(7), l.Traffic.OutPod.Packets)
 	l = traceLive{Node: "n1"}
 	fillLive(&l, rep, "192.0.2.99", "0-1")
 	assert.NotEmpty(t, l.Error)
+}
+
+func TestPodStage(t *testing.T) {
+	state := func(stage string) *purelbv2.EgressNodeState {
+		return &purelbv2.EgressNodeState{Status: purelbv2.EgressNodeStateStatus{Capability: &purelbv2.EgressCapability{PodNodeStage: stage}}}
+	}
+	assert.Equal(t, "EBPF", podStage(state("EBPF")))
+	assert.Equal(t, "Unprobed", podStage(state("Unprobed")))
+	assert.Equal(t, "Unprobed", podStage(state("")), "an older agent leaves it out until its probe reports")
+	assert.Equal(t, "Unprobed", podStage(&purelbv2.EgressNodeState{}), "no capability reported yet")
+	assert.Equal(t, "Unprobed", podStage(nil))
 }
 
 func TestContainerImage(t *testing.T) {
@@ -203,8 +215,17 @@ func TestCleanupPod(t *testing.T) {
 func TestNodeChecks(t *testing.T) {
 	levels := func(n diagreport.NodeChecks) map[string]int {
 		out := map[string]int{}
-		for _, c := range nodeChecks("n", n) {
+		for _, c := range nodeChecks("n", n, false) {
 			out[c.Status]++
+		}
+		return out
+	}
+	kernelLines := func(n diagreport.NodeChecks, probed bool) []checkResult {
+		var out []checkResult
+		for _, c := range nodeChecks("n", n, probed) {
+			if strings.Contains(c.Message, "kernel") {
+				out = append(out, c)
+			}
 		}
 		return out
 	}
@@ -224,7 +245,24 @@ func TestNodeChecks(t *testing.T) {
 	warn.BPFFS = false
 	warn.Forwarding6 = "0"
 	warn.Interfaces = []diagreport.Interface{{Name: "eth0", ArpAnnounce: "0", AcceptRA: "1"}}
-	assert.Equal(t, 4, levels(warn)["WARN"], "no accept_ra warning without IPv6 forwarding")
+	assert.Equal(t, 3, levels(warn)["WARN"], "no accept_ra warning without IPv6 forwarding, none for the kernel config")
+
+	// No /proc/config.gz: the agent's datapath probe answers instead. With
+	// no probe result there is nothing to say; a False is reported from
+	// the EgressNodeStates.
+	noConfig := good
+	noConfig.KernelConfigKnown = false
+	if lines := kernelLines(noConfig, true); assert.Len(t, lines, 1) {
+		assert.Equal(t, "PASS", lines[0].Status)
+		assert.Contains(t, lines[0].Message, "datapath probe")
+	}
+	assert.Empty(t, kernelLines(noConfig, false))
+	// A config that lacks an option fails whatever the probe says.
+	missing := good
+	missing.KernelConfigMissing = []string{"GENEVE"}
+	if lines := kernelLines(missing, true); assert.Len(t, lines, 1) {
+		assert.Equal(t, "FAIL", lines[0].Status)
+	}
 
 	// A pool interface smaller than the default route on the eBPF stage
 	// drops large IPv4 datagrams without DF (#20); the netfilter stage

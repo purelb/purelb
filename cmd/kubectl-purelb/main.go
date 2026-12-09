@@ -52,6 +52,7 @@ func main() {
 		newStatusCmd(flags),
 		newPoolsCmd(flags),
 		newServicesCmd(flags),
+		newAgentCmd(flags),
 		newElectionCmd(flags),
 		newBGPCmd(flags),
 		newInspectCmd(flags),
@@ -62,6 +63,7 @@ func main() {
 		newGoBGPCmd(flags),
 		newIPCmd(flags),
 		newDashboardCmd(flags),
+		newCollectCmd(flags),
 	)
 
 	// cobra prints the error (and, for an unknown command, the --help hint).

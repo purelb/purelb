@@ -94,7 +94,9 @@ func (r *Reconciler) policyObject(ref egress.PolicyRef) runtime.Object {
 
 // event records an event about a policy. A node-bearing event of a
 // Redacted group goes to the address's EgressEndpoints, in the PureLB
-// namespace, instead (D20).
+// namespace, instead (D20). It runs on the queue goroutine, or on a writer
+// worker for an event about a write (onWrite), so it reads only listers,
+// the recorder and its arguments.
 func (r *Reconciler) event(ref egress.PolicyRef, ep *purelbv2.EgressEndpoints, sg *purelbv2.ServiceGroup, nodes bool,
 	warning bool, reason, format string, args ...interface{}) {
 	obj := r.policyObject(ref)
@@ -112,6 +114,29 @@ func (r *Reconciler) event(ref egress.PolicyRef, ep *purelbv2.EgressEndpoints, s
 		typ = corev1.EventTypeWarning
 	}
 	r.recorder.Eventf(obj, typ, reason, format, args...)
+}
+
+// onWrite are the events about one write, recorded once the write
+// succeeds: a write that is refused, dropped while its object backs off,
+// or replaced before it goes out records nothing, and the reconcile that
+// writes the change again records them then, once.
+type onWrite []func()
+
+// event adds an event, as Reconciler.event takes it.
+func (w *onWrite) event(r *Reconciler, ref egress.PolicyRef, ep *purelbv2.EgressEndpoints, sg *purelbv2.ServiceGroup, nodes bool,
+	warning bool, reason, format string, args ...interface{}) {
+	*w = append(*w, func() { r.event(ref, ep, sg, nodes, warning, reason, format, args...) })
+}
+
+// record records the events if the write took effect. It runs in the
+// write, on a writer worker.
+func (w onWrite) record(ok bool) {
+	if !ok {
+		return
+	}
+	for _, e := range w {
+		e()
+	}
 }
 
 // syncStatus publishes the policy's status (§4.8): selection, addresses
@@ -320,14 +345,15 @@ func (r *Reconciler) observeAnnouncers(run *run, ep *purelbv2.EgressEndpoints) {
 	if slices.Equal(old, obs) || r.statusWritten(key, obs) {
 		return
 	}
+	var evs onWrite
 	for _, n := range obs {
 		if !slices.Contains(old, n) {
-			r.event(ref, ep, run.group, true, false, "AnnouncerJoined", "%s announced by %s", ep.Spec.Address, n)
+			evs.event(r, ref, ep, run.group, true, false, "AnnouncerJoined", "%s announced by %s", ep.Spec.Address, n)
 		}
 	}
 	for _, n := range old {
 		if !slices.Contains(obs, n) {
-			r.event(ref, ep, run.group, true, false, "AnnouncerLeft", "%s no longer announced by %s", ep.Spec.Address, n)
+			evs.event(r, ref, ep, run.group, true, false, "AnnouncerLeft", "%s no longer announced by %s", ep.Spec.Address, n)
 		}
 	}
 	patch := statusPatch(purelbv2.EgressEndpointsStatus{ObservedAnnouncers: obs})
@@ -335,12 +361,15 @@ func (r *Reconciler) observeAnnouncers(run *run, ep *purelbv2.EgressEndpoints) {
 	name := ep.Name
 	r.write(ref.String(), key, false, func(ctx context.Context) error {
 		_, err := client.Patch(ctx, name, types.JSONPatchType, patch, metav1.PatchOptions{}, "status")
+		evs.record(err == nil)
 		return err
 	})
 }
 
-// sliceEvents records an address's slice transitions between two specs.
-func (r *Reconciler) sliceEvents(run *run, ep *purelbv2.EgressEndpoints, from, to []purelbv2.EgressSlice) {
+// sliceEvents are an address's slice transitions between two specs, for
+// the write that makes them.
+func (r *Reconciler) sliceEvents(run *run, ep *purelbv2.EgressEndpoints, from, to []purelbv2.EgressSlice) onWrite {
+	var evs onWrite
 	was := map[int32]purelbv2.EgressSlice{}
 	for _, s := range from {
 		was[s.Index] = s
@@ -354,16 +383,17 @@ func (r *Reconciler) sliceEvents(run *run, ep *purelbv2.EgressEndpoints, from, t
 		w, ok := was[s.Index]
 		switch {
 		case s.State == sliceActive && (!ok || w.State != sliceActive || w.Node != s.Node):
-			r.event(run.p.ref, ep, run.group, true, false, "SliceActivated", "%s slice %d active on %s", ep.Spec.Address, s.Index, s.Node)
+			evs.event(r, run.p.ref, ep, run.group, true, false, "SliceActivated", "%s slice %d active on %s", ep.Spec.Address, s.Index, s.Node)
 		case s.State == sliceDraining && ok && w.State != sliceDraining:
-			r.event(run.p.ref, ep, run.group, true, false, "SliceDraining", "%s slice %d draining on %s", ep.Spec.Address, s.Index, s.Node)
+			evs.event(r, run.p.ref, ep, run.group, true, false, "SliceDraining", "%s slice %d draining on %s", ep.Spec.Address, s.Index, s.Node)
 		}
 	}
 	for _, w := range from {
 		if !now[w.Index] && w.Node != "" && w.State != slicePending {
-			r.event(run.p.ref, ep, run.group, true, false, "SliceFreed", "%s slice %d freed on %s", ep.Spec.Address, w.Index, w.Node)
+			evs.event(r, run.p.ref, ep, run.group, true, false, "SliceFreed", "%s slice %d freed on %s", ep.Spec.Address, w.Index, w.Node)
 		}
 	}
+	return evs
 }
 
 // syncNodeLabel applies the D29 egress-capable label from the node's

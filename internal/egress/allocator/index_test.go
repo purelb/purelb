@@ -76,6 +76,31 @@ func TestLatestEndpoints(t *testing.T) {
 	assert.False(t, kept, "caught up: forgotten")
 }
 
+// A reconcile while an address's create is in flight treats the address
+// as existing: it waits for the create instead of creating it again, and
+// the allocation is recorded once, when the create succeeds.
+func TestDeferWhileCreating(t *testing.T) {
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("voice", nil), egressObj("voice", "sip", nil))
+	release := make(chan struct{})
+	var creates int32
+	g.purelb.PrependReactor("create", "egressendpoints", func(k8stesting.Action) (bool, runtime.Object, error) {
+		atomic.AddInt32(&creates, 1)
+		<-release
+		return false, nil, nil
+	})
+	require.NoError(t, g.r.Sync("egress/voice/sip"))
+	require.Eventually(t, func() bool { return atomic.LoadInt32(&creates) == 1 }, time.Second, 10*time.Millisecond)
+	g.q.resetKeepingWrites()
+	require.NoError(t, g.r.Sync("egress/voice/sip")) // the create is in flight
+	assert.Zero(t, countEvents(g.events(), "AddressAllocated"), "not before the create succeeds")
+	close(release)
+	g.settle(t)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&creates), "not created again")
+	assert.True(t, g.q.has("egress/voice/sip"), "rerun when the create finished")
+	assert.Len(t, g.endpoints(t), 1)
+	assert.Equal(t, 1, countEvents(g.events(), "AddressAllocated"))
+}
+
 // While an address's write is in flight, a reconcile leaves the address
 // alone instead of queueing a write that would conflict, and the policy
 // reruns when the write finishes.

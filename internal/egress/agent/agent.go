@@ -790,6 +790,7 @@ func (a *Agent) syncNode() {
 	c = c.DeepCopy()
 	c.Underlay = underlay(s.nodes, a.node)
 	c.Slots = &purelbv2.EgressSlots{Capacity: slotBudget}
+	c.PodNodeStage = "Unprobed"
 	if r := a.stage.Load(); r != nil {
 		c.PodNodeStage = "Netfilter"
 		if r.stage == cnisock.StageBypassed {

@@ -40,6 +40,7 @@ type svcRow struct {
 	IPAM       string `json:"ipam"`
 	Announcing string `json:"announcing"` // "node/iface" or ""
 	SharingKey string `json:"sharingKey"`
+	Egress     string `json:"egress"` // the Egress whose pods leave through this IP, or ""
 	Status     string `json:"status"`
 }
 
@@ -66,8 +67,9 @@ func newServicesCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	var problems bool
 
 	cmd := &cobra.Command{
-		Use:   "services",
-		Short: "Show PureLB-managed services with IPs, announcers, and status",
+		Use:     "services",
+		Aliases: []string{"service", "svc"},
+		Short:   "Show PureLB-managed services with IPs, announcers, and status",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := parseOutputFormat(output)
 			if err != nil {
@@ -86,6 +88,7 @@ func newServicesCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	cmd.Flags().StringVar(&node, "node", "", "Filter to services announced by a specific node")
 	cmd.Flags().StringVar(&ip, "ip", "", "Find the service owning a specific IP address")
 	cmd.Flags().BoolVar(&problems, "problems", false, "Show only services with issues")
+	cmd.AddCommand(newReevaluateCmd(flags))
 
 	return cmd
 }
@@ -109,6 +112,7 @@ func runServices(ctx context.Context, c *clients, format outputFormat, filterPoo
 		serviceGroups: sgList,
 		leases:        leaseList,
 		lbNodeAgents:  lbnaList,
+		serviceEgress: serviceEgressByIP(ctx, c),
 	}
 	return renderServices(snap, format, filterPool, filterNode, filterIP, problemsOnly)
 }
@@ -213,6 +217,7 @@ func renderServices(snap *clusterSnapshot, format outputFormat, filterPool, filt
 				IPAM:       poolIPAM[poolName],
 				Announcing: announcing,
 				SharingKey: sharingKey,
+				Egress:     snap.serviceEgress[svc.Namespace+"/"+svc.Name+"/"+ipStr],
 				Status:     status,
 			}
 
@@ -295,7 +300,7 @@ func renderServices(snap *clusterSnapshot, format outputFormat, filterPool, filt
 
 	// Table output
 	tw := tableWriter(os.Stdout)
-	fmt.Fprintf(tw, "NAMESPACE\tSERVICE\tIPS\tPOOL\tTYPE\tIPAM\tANNOUNCING\tSHARING\tSTATUS\n")
+	fmt.Fprintf(tw, "NAMESPACE\tSERVICE\tIPS\tPOOL\tTYPE\tIPAM\tANNOUNCING\tSHARING\tEGRESS\tSTATUS\n")
 
 	for _, r := range rows {
 		announcing := r.Announcing
@@ -314,14 +319,18 @@ func renderServices(snap *clusterSnapshot, format outputFormat, filterPool, filt
 		if ipam == "" {
 			ipam = "-"
 		}
+		egressName := r.Egress
+		if egressName == "" {
+			egressName = "-"
+		}
 
 		statusMarker := r.Status
 		if r.Status != svcStatusOK && r.Status != svcStatusPending {
 			statusMarker = r.Status + "  ***"
 		}
 
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Namespace, r.Name, r.IP, r.Pool, poolType, ipam, announcing, sharing, statusMarker)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Namespace, r.Name, r.IP, r.Pool, poolType, ipam, announcing, sharing, egressName, statusMarker)
 	}
 	tw.Flush()
 

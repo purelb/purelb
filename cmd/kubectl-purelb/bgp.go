@@ -62,6 +62,7 @@ func newBGPCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
 	cmd.AddCommand(
 		newBGPSessionsCmd(flags),
 		newBGPDataplaneCmd(flags),
+		newBGPResetCmd(flags),
 	)
 
 	return cmd

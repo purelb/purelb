@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
@@ -102,6 +103,7 @@ func (r *Reconciler) retireEndpoints(owner string, conds conditions, ep *purelbv
 		return
 	}
 	spec := *ep.Spec.DeepCopy()
+	var evs onWrite
 	acked, excluded := r.gate(conds, ep, owner)
 	spec.ExcludedNodes = excluded
 	if acked {
@@ -120,7 +122,7 @@ func (r *Reconciler) retireEndpoints(owner string, conds conditions, ep *purelbv
 			logging.Info(r.logger, "op", "egressRelease", "endpoints", ep.Name, "address", ep.Spec.Address,
 				"until", spec.Until.Time, "msg", "address quarantined")
 			if ref, ok := r.ownerRef(ep.Labels); ok {
-				r.event(ref, nil, nil, false, false, "AddressQuarantined", "%s quarantined until %s",
+				evs.event(r, ref, nil, nil, false, false, "AddressQuarantined", "%s quarantined until %s",
 					ep.Spec.Address, spec.Until.Format(time.RFC3339))
 			}
 		}
@@ -135,6 +137,7 @@ func (r *Reconciler) retireEndpoints(owner string, conds conditions, ep *purelbv
 		func(ctx context.Context) error {
 			out, err := client.Update(ctx, upd, metav1.UpdateOptions{})
 			r.wrote(upd.Name, out, err)
+			evs.record(err == nil)
 			return err
 		})
 }
@@ -253,12 +256,14 @@ func (r *Reconciler) expireTombstone(name string) error {
 		return err
 	}
 	logging.Info(r.logger, "op", "egressRelease", "endpoints", name, "address", ep.Spec.Address, "msg", "quarantine ended; address released")
-	r.event(ref, nil, nil, false, false, "AddressReleased", "%s released", ep.Spec.Address)
+	var evs onWrite
+	evs.event(r, ref, nil, nil, false, false, "AddressReleased", "%s released", ep.Spec.Address)
 	forgetAddress(ep.Spec.Address)
 	client := r.purelb.PurelbV2().EgressEndpointses(r.namespace)
 	r.write(key, "EgressEndpoints/"+name, false, func(ctx context.Context) error {
 		err := client.Delete(ctx, name, metav1.DeleteOptions{})
 		r.wrote(name, nil, err)
+		evs.record(err == nil || apierrors.IsNotFound(err)) // the tombstone is gone either way
 		return err
 	})
 	return nil
