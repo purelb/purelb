@@ -9,6 +9,10 @@
 #   /                 who served the request (pod, node, inbound peer)
 #   /fetch?url=...    GET a URL from this pod   [&family=4|6]
 #   /ping?host=...    ping from this pod        [&family=4|6] [&count=1..10]
+#   /iperf?host=...   iperf3 client from this pod, where the image has iperf3
+#                     [&family=4|6] [&port=5201] [&time=1..60] [&parallel=1..16]
+#                     [&reverse=1] [&udp=1] [&bitrate=100M]
+#                     [&all=1: every pod behind $IPERF_PEERS at once, pod i on port+i]
 #   /healthz          readiness probe
 #
 # The pod cannot see its egress address: translation happens after the packet
@@ -16,7 +20,7 @@
 # `kubectl purelb egress trace`) is where the egress address shows.
 
 import http.server, http.client, socket, ssl, os, signal, subprocess
-import ipaddress, urllib.parse
+import ipaddress, urllib.parse, re, shutil, threading
 
 # Exit immediately on SIGTERM so a deleted pod terminates fast.
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
@@ -24,6 +28,7 @@ signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 POD    = os.environ.get("POD_NAME", "<unset>")   # fieldRef: metadata.name
 NODE   = os.environ.get("NODE_NAME", "<unset>")  # fieldRef: spec.nodeName
 PODIPS = os.environ.get("POD_IPS", "<unset>")    # fieldRef: status.podIPs
+PEERS  = os.environ.get("IPERF_PEERS", "")       # headless Service naming every pod, for all=1
 
 TIMEOUT = 10        # seconds, for each connect and read
 BODY_MAX = 2048     # bytes of the response body shown
@@ -112,6 +117,87 @@ def ping(host, family, count):
     return p.returncode == 0, out
 
 
+def bounded(q, name, default, lo, hi):
+    v = int(q.get(name, default))
+    if not lo <= v <= hi:
+        raise ValueError("{} must be {}..{}".format(name, lo, hi))
+    return v
+
+
+# One iperf3 at a time per pod: a second run would share the slice and the
+# CPU, and skew both results. acquire(blocking=False) is the busy test.
+iperf_busy = threading.Lock()
+
+
+def iperf(q, family):
+    """iperf3 client from this pod. Returns (ok, report lines)."""
+    host = q.get("host", "")
+    if not host or host.startswith("-"):
+        raise ValueError("host is required and must not start with '-'")
+    port = bounded(q, "port", 5201, 1, 65535)
+    secs = bounded(q, "time", 10, 1, 60)
+    cmd = ["iperf3", "-c", host, "-p", str(port), "-t", str(secs),
+           "-P", str(bounded(q, "parallel", 1, 1, 16)), "--connect-timeout", "5000"]
+    if family:
+        cmd.append("-" + family)
+    if q.get("reverse") == "1":
+        cmd.append("-R")
+    if q.get("udp") == "1":
+        cmd.append("-u")
+    if q.get("bitrate"):
+        if not re.fullmatch(r"\d+(\.\d+)?[KMG]?", q["bitrate"]):
+            raise ValueError("bitrate must be a number with an optional K, M or G")
+        cmd += ["-b", q["bitrate"]]
+    if not shutil.which("iperf3"):
+        return False, ["error                = iperf3 is not installed in this image"]
+    if not iperf_busy.acquire(blocking=False):
+        return False, ["error                = busy: this pod is already running iperf3"]
+    out = ["command              = " + " ".join(cmd)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=secs + 20)
+    except subprocess.TimeoutExpired:
+        out.append("error                = timed out")
+        return False, out
+    finally:
+        iperf_busy.release()
+    out.append("exit_code            = {}".format(p.returncode))
+    out.append("")
+    out.append((p.stdout + p.stderr).rstrip())
+    return p.returncode == 0, out
+
+
+def iperf_all(q):
+    """/iperf on every pod behind PEERS at once, pod i on port+i. Returns (ok, report lines)."""
+    if not PEERS:
+        raise ValueError("all=1 needs IPERF_PEERS, a headless Service naming every pod")
+    ips = sorted({i[4][0] for i in socket.getaddrinfo(PEERS, 8080, socket.AF_UNSPEC, socket.SOCK_STREAM)},
+                 key=ipaddress.ip_address)
+    port = bounded(q, "port", 5201, 1, 65535)
+    secs = bounded(q, "time", 10, 1, 60)
+    results = [None] * len(ips)
+
+    def run(i, ip):
+        sub = dict(q, port=str(port + i))
+        sub.pop("all", None)
+        try:
+            conn = http.client.HTTPConnection(ip, 8080, timeout=secs + 40)
+            conn.request("GET", "/iperf?" + urllib.parse.urlencode(sub))
+            r = conn.getresponse()
+            results[i] = (r.status == 200, r.read().decode("utf-8", "replace").rstrip())
+        except (OSError, http.client.HTTPException) as e:
+            results[i] = (False, "error                = {}: {}".format(type(e).__name__, e))
+
+    threads = [threading.Thread(target=run, args=(i, ip)) for i, ip in enumerate(ips)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    out = ["peers                = {} pods behind {}".format(len(ips), PEERS)]
+    for i, ip in enumerate(ips):
+        out += ["", "### {}  port {}".format(ip, port + i), results[i][1]]
+    return all(ok for ok, _ in results), out
+
+
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -151,8 +237,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 if not 1 <= count <= 10:
                     raise ValueError("count must be 1..10")
                 ok, out = ping(q.get("host", ""), family, count)
+            elif u.path == "/iperf":
+                ok, out = iperf_all(q) if q.get("all") == "1" else iperf(q, family)
             else:
-                return self.reply(404, ["paths: / /fetch?url= /ping?host= /healthz"])
+                return self.reply(404, ["paths: / /fetch?url= /ping?host= /iperf?host= /healthz"])
         except ValueError as e:
             return self.reply(400, head + ["error                = " + str(e)])
         except OSError as e:      # name resolution

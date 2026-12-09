@@ -1,0 +1,104 @@
+# egress-iperf: two pods behind a LoadBalancer Service that run iperf3 clients
+# on request. The Egress names the Service (serviceRef), so the iperf3 traffic
+# leaves from the Service's own addresses. See README.md.
+#
+#   kubectl create namespace egress-iperf-test
+#   kubectl create configmap egress-iperf -n egress-iperf-test --from-file=../egress-lb/server.py
+#   kubectl apply -f deploy.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-iperf
+  namespace: egress-iperf-test
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: egress-iperf }
+  template:
+    metadata:
+      labels: { app: egress-iperf }
+    spec:
+      terminationGracePeriodSeconds: 3
+      # Prefer one pod per node: each node with a pod gets its own slice.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: { app: egress-iperf }
+      containers:
+      - name: egress-iperf
+        image: python:3.12-alpine
+        # iperf3 comes from the Alpine mirror at each start, through the
+        # pod's own egress: retried until the Egress is ready to carry it.
+        command:
+        - sh
+        - -c
+        - |
+          until apk add --no-cache -q iperf3; do
+            echo "apk add iperf3 failed; retrying in 5s"; sleep 5
+          done
+          exec python3 /app/server.py
+        ports:
+        - { containerPort: 8080 }
+        env:
+        - name: POD_NAME
+          valueFrom: { fieldRef: { fieldPath: metadata.name } }
+        - name: NODE_NAME
+          valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+        - name: POD_IPS
+          valueFrom: { fieldRef: { fieldPath: status.podIPs } }
+        - name: IPERF_PEERS
+          value: egress-iperf-peers
+        volumeMounts:
+        - { name: app, mountPath: /app }
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          periodSeconds: 3
+      volumes:
+      - name: app
+        configMap: { name: egress-iperf }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-iperf
+  namespace: egress-iperf-test
+  annotations:
+    purelb.io/service-group: default
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  ipFamilyPolicy: RequireDualStack
+  ipFamilies: [ IPv4, IPv6 ]
+  selector: { app: egress-iperf }
+  ports:
+  - { name: http, port: 80, targetPort: 8080 }
+---
+# Headless: its DNS name returns every pod's address, for /iperf?all=1. One
+# family, so each pod appears once.
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-iperf-peers
+  namespace: egress-iperf-test
+spec:
+  clusterIP: None
+  ipFamilyPolicy: SingleStack
+  selector: { app: egress-iperf }
+  ports:
+  - { name: http, port: 8080 }
+---
+apiVersion: purelb.io/v2
+kind: Egress
+metadata:
+  name: egress-iperf
+  namespace: egress-iperf-test
+spec:
+  serviceRef:
+    name: egress-iperf
+  destinations:
+    include:
+    - cidrs: ["0.0.0.0/0", "::/0"]
