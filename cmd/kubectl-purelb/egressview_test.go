@@ -16,7 +16,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/netip"
+	"regexp"
 	"testing"
 	"time"
 
@@ -259,4 +261,44 @@ func TestPodView(t *testing.T) {
 
 	_, err = runPodView(t.Context(), c, "shop", "missing")
 	assert.ErrorContains(t, err, "getting the pod")
+}
+
+// TestServicesEgressColumn: each Service IP names the Egress leaving through
+// it, per family; a quarantined address's policy is gone, and other Services
+// show none.
+func TestServicesEgressColumn(t *testing.T) {
+	web := makePureLBService("shop", "web", viewV4.String(), "default", "local")
+	web.Status.LoadBalancer.Ingress = append(web.Status.LoadBalancer.Ingress, v1.LoadBalancerIngress{IP: viewV6.String()})
+	other := makePureLBService("shop", "other", viewV4All.String(), "default", "local")
+	c := newFakeClients([]runtime.Object{web, other})
+	shared := func(addr netip.Addr, state string) *purelbv2.EgressEndpoints {
+		return &purelbv2.EgressEndpoints{
+			TypeMeta: metav1.TypeMeta{APIVersion: "purelb.io/v2", Kind: "EgressEndpoints"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: purelbNamespace, Name: egress.EndpointsName(viewSFTP, addr), Labels: map[string]string{
+				egress.LabelKind: viewSFTP.Kind, egress.LabelNamespace: viewSFTP.Namespace, egress.LabelName: viewSFTP.Name}},
+			Spec: purelbv2.EgressEndpointsSpec{State: state, Address: addr.String(), SharedWith: &purelbv2.EgressServiceRef{Name: "web"}}}
+	}
+	seedView(t, c, gvrEgressEndpoints, purelbNamespace, shared(viewV6, "Active"))
+	seedView(t, c, gvrEgressEndpoints, purelbNamespace, shared(viewV4, "Quarantined"))
+
+	snap, err := fetchSnapshot(t.Context(), c)
+	require.NoError(t, err)
+	out, err := captureOutput(t, func() error { return renderServices(snap, outputJSON, "", "", "", false) })
+	require.NoError(t, err)
+	var got servicesSummary
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	egressOf := map[string]string{}
+	for _, r := range got.Services {
+		egressOf[r.Name+" "+r.IP] = r.Egress
+	}
+	assert.Equal(t, map[string]string{
+		"web " + viewV6.String():      "sftp",
+		"web " + viewV4.String():      "",
+		"other " + viewV4All.String(): "",
+	}, egressOf)
+
+	out, err = captureOutput(t, func() error { return renderServices(snap, outputTable, "", "", "", false) })
+	require.NoError(t, err)
+	assert.Contains(t, out, "SHARING  EGRESS  STATUS")
+	assert.Regexp(t, `web +`+regexp.QuoteMeta(viewV6.String())+` .* sftp +`, out)
 }

@@ -144,6 +144,26 @@ func serviceEgress(ctx context.Context, c *clients, namespace, name string) []st
 	return out
 }
 
+// serviceEgressByIP maps "namespace/service/address" to the Egress whose pods
+// leave through that Service address, read from the EgressEndpoints' policy
+// labels. Nil where egress isn't installed or isn't readable.
+func serviceEgressByIP(ctx context.Context, c *clients) map[string]string {
+	eps, err := listTyped[purelbv2.EgressEndpoints](ctx, c, gvrEgressEndpoints, purelbNamespace)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for i := range eps {
+		ep := &eps[i]
+		// A quarantined address's policy is gone.
+		if ep.Spec.SharedWith == nil || ep.Spec.State == "Quarantined" || ep.Labels[egress.LabelKind] != egress.KindEgress {
+			continue
+		}
+		out[ep.Labels[egress.LabelNamespace]+"/"+ep.Spec.SharedWith.Name+"/"+ep.Spec.Address] = ep.Labels[egress.LabelName]
+	}
+	return out
+}
+
 // egressChecks are validate's: what the API shows, and with live each node's
 // own view through lbnodeagent diag.
 func egressChecks(ctx context.Context, c *clients, agents []*purelbv2.LBNodeAgent, live bool) []checkResult {

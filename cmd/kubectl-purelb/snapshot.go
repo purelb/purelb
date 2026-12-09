@@ -47,6 +47,9 @@ type clusterSnapshot struct {
 	replies []replyNodeState
 	// egress is egress's summary; nil where it isn't installed.
 	egress *egressSummary
+	// serviceEgress names the Egress using each Service address
+	// (serviceEgressByIP); nil where egress isn't installed.
+	serviceEgress map[string]string
 }
 
 // fetchSnapshot fetches all resources needed by the dashboard in parallel.
@@ -120,6 +123,12 @@ func fetchSnapshot(ctx context.Context, c *clients) (*clusterSnapshot, error) {
 		if err != nil {
 			return fmt.Errorf("listing nodes: %w", err)
 		}
+		return nil
+	})
+
+	// Best-effort: without it the EGRESS column shows "-".
+	g.Go(func() error {
+		snap.serviceEgress = serviceEgressByIP(ctx, c)
 		return nil
 	})
 

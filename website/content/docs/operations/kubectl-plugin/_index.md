@@ -35,7 +35,7 @@ Command | Description
 --------|------------
 `kubectl purelb status` | Cluster-wide health overview: components, pools, election, BGP, services, address guard
 `kubectl purelb pools` | ServiceGroup pool utilization (total, used, free per range)
-`kubectl purelb services` | All PureLB-managed services with announcer info
+`kubectl purelb services` | All PureLB-managed services with announcer info, and the Egress using each address
 `kubectl purelb services reevaluate` | Have the allocator re-evaluate Services' addresses, and show each before and after
 `kubectl purelb election` | Node Lease status, subnet coverage, health
 `kubectl purelb bgp sessions` | BGP neighbor state per node

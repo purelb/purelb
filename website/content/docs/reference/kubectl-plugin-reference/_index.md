@@ -44,6 +44,8 @@ All PureLB-managed services.
 kubectl purelb services [flags]
 ```
 
+One row per address. The EGRESS column names the Egress whose pods also leave through the address (its `serviceRef`), separately for each family; `-` where none does, or where egress isn't installed or the role can't read EgressEndpoints.
+
 Flag | Description
 -----|------------
 `--all-namespaces` / `-A` | Show services from all namespaces
