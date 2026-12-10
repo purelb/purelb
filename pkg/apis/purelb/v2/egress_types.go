@@ -30,7 +30,8 @@ import (
 // +kubebuilder:printcolumn:name="Service",type=string,JSONPath=`.spec.serviceRef.name`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Pods",type=integer,JSONPath=`.status.selectedPods`
-// +kubebuilder:printcolumn:name="Addresses",type=string,JSONPath=`.status.addresses[*].address`,priority=1
+// +kubebuilder:printcolumn:name="IPv4",type=string,JSONPath=`.status.addresses[?(@.family=="IPv4")].address`
+// +kubebuilder:printcolumn:name="IPv6",type=string,JSONPath=`.status.addresses[?(@.family=="IPv6")].address`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type Egress struct {
 	metav1.TypeMeta   `json:",inline"`
@@ -350,7 +351,8 @@ type EgressList struct {
 // +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.spec.serviceGroup`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Pods",type=integer,JSONPath=`.status.selectedPods`
-// +kubebuilder:printcolumn:name="Addresses",type=string,JSONPath=`.status.addresses[*].address`,priority=1
+// +kubebuilder:printcolumn:name="IPv4",type=string,JSONPath=`.status.addresses[?(@.family=="IPv4")].address`
+// +kubebuilder:printcolumn:name="IPv6",type=string,JSONPath=`.status.addresses[?(@.family=="IPv6")].address`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type ClusterEgress struct {
 	metav1.TypeMeta   `json:",inline"`

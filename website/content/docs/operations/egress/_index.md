@@ -52,15 +52,15 @@ The policy works on pods that are already running as well as new ones; nothing n
 ## Checking a Policy
 
 ```sh
-kubectl get egress -n shop -o wide
+kubectl get egress -n shop
 ```
 
 ```
-NAME           GROUP    SERVICE   READY   PODS   ADDRESSES      AGE
-partner-sftp   egress             True    2      2001:db8::10   3m3s
+NAME           GROUP    SERVICE   READY   PODS   IPV4   IPV6           AGE
+partner-sftp   egress             True    2             2001:db8::10   3m3s
 ```
 
-`READY` is `True` when every part of the policy works, and `PODS` counts the pods it selects. `ADDRESSES` shows only the first of a dual-stack policy's addresses; the status has both:
+`READY` is `True` when every part of the policy works, and `PODS` counts the pods it selects. `IPV4` and `IPV6` show the policy's address in each family, empty for a family it has no address in. The status has the details of each address:
 
 ```sh
 kubectl get egress partner-sftp -n shop -o yaml
