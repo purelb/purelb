@@ -114,16 +114,154 @@ When policies select the same pod and destination, the one with the higher `prio
 
 ## ClusterEgress
 
-A ClusterEgress is an administrator's policy across namespaces. It has every field of an Egress except `serviceRef`, and these differences:
+A ClusterEgress is an egress policy that a cluster administrator writes for pods in several namespaces. Use one when the source address is the platform's decision rather than the application's: every pod of a team, say, leaves from the one address the team's firewall rules allow. Three things set it apart from an Egress:
+
+- **It is cluster-scoped.** Creating one needs a ClusterRole bound cluster-wide; a RoleBinding in a namespace can't grant it, so a team that runs its own namespaces can't write or change one.
+- **It outranks every Egress.** Its `priority` is 1000 or more, so where it and an Egress select the same pod and destination, the ClusterEgress wins. Between ClusterEgresses the higher priority wins, and on a tie the older policy.
+- **Pods can't opt out** unless the policy sets `optOut: Allowed`. The `purelb.io/egress: "false"` annotation that leaves a pod out of an Egress is ignored by default.
+
+Otherwise it works like an Egress: one address per family by default, shared by the pods of every namespace it selects, with each node given its own slice of source ports.
+
+### Which namespaces it reaches
+
+Four checks decide whose pods a ClusterEgress selects:
+
+1. **`namespaceSelector` matches the namespace.**
+2. **The scope is bounded.** The selector must name its namespaces through the `kubernetes.io/metadata.name` label, in `matchLabels` or with the `In` operator, or the ServiceGroup must list its `namespaces`. A policy that does neither reports `Contained=False ScopeUnbounded` and selects no pods.
+3. **The ServiceGroup serves the namespace.** A group that lists no `namespaces` serves every namespace; one that lists them serves those. A namespace that another group's `enforceNamespaces` confines is out of reach as well (see [Restricting a ServiceGroup to Namespaces]({{< relref "/docs/configuration/service-groups#restricting-a-servicegroup-to-namespaces" >}})).
+4. **With `namespaceScope: AdmittedOnly`**, the namespace also carries the label `purelb.io/cluster-egress-admitted: "true"`. The default, `Respect`, skips this check.
+
+The bounded scope is there because of who can set labels. The API server sets `kubernetes.io/metadata.name` to the namespace's name, and nobody can change it. Any other label can be added by whoever may edit the namespace, so a selector on `team: a` alone would let a namespace's owner put their pods under the policy, and onto its address. `AdmittedOnly` turns the same fact around: the policy's author and whoever may label namespaces must both agree before a namespace's pods are selected.
+
+The pods of a namespace that passes the first check and fails a later one are listed in the policy's status as `NamespaceNotInScope`, not selected. Their traffic leaves as it would without the policy.
+
+### ClusterEgress fields
+
+A ClusterEgress has every field of an Egress except `serviceRef`, so `Inherit` isn't available. These fields differ:
 
 Field | Default | What it does
 ------|---------|-------------
 `serviceGroup` | required | The ServiceGroup to allocate from.
-`namespaceSelector` | required | The namespaces whose pods it selects. The scope must be bounded: the selector constrains `kubernetes.io/metadata.name`, or the group lists its `namespaces`. Otherwise the policy reports `ScopeUnbounded`.
+`namespaceSelector` | required | The namespaces whose pods it selects, bounded as [described above](#which-namespaces-it-reaches).
 `podSelector` | required | The pods in those namespaces. `{}` selects every pod.
-`namespaceScope` | `Respect` | `Respect` takes only the namespaces the group serves. `AdmittedOnly` also requires the namespace label `purelb.io/cluster-egress-admitted: "true"`.
-`priority` | `1000` | 1000 or more: a ClusterEgress always ranks above every Egress.
-`optOut` | `Denied` | As on an Egress, but pods can't opt out unless this is `Allowed`.
+`namespaceScope` | `Respect` | `Respect`: the namespaces the group serves. `AdmittedOnly`: those of them labelled `purelb.io/cluster-egress-admitted: "true"`.
+`priority` | `1000` | 1000 or more.
+`optOut` | `Denied` | `Allowed` lets pods leave with the `purelb.io/egress: "false"` annotation.
+
+### Group and node limits
+
+- **A ServiceGroup can refuse ClusterEgresses.** With `tenancy.allowClusterEgress: false` a ClusterEgress on the group reports `Contained=False ClusterEgressNotAllowed`.
+- **The Egress-only limits don't apply.** A ServiceGroup's `priorityCeiling` and `maxEgressesPerNamespace` limit Egresses; a ClusterEgress is neither clamped nor counted.
+- **Nodes can keep room for ClusterEgresses.** A node has 127 slots, one for each policy address with pods on the node. An LBNodeAgent's `reservedClusterSlots` keeps that many for ClusterEgresses, so Egresses can't fill a node before a platform policy reaches it ([Node Settings]({{< relref "/docs/configuration/lbnodeagent#node-settings" >}})).
+
+### A team's namespaces, step by step
+
+Team A runs `team-a-web` and `team-a-jobs`, and its partner allows one address per family. This policy names both namespaces, so its scope is bounded whatever the group lists:
+
+```yaml
+apiVersion: purelb.io/v2
+kind: ClusterEgress
+metadata:
+  name: team-a
+spec:
+  serviceGroup: egress
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values: ["team-a-web", "team-a-jobs"]
+  podSelector: {}
+  destinations:
+    include:
+    - cidrs: ["0.0.0.0/0", "::/0"]
+```
+
+A ClusterEgress has no namespace, so `kubectl` and the plugin take its name alone:
+
+```
+$ kubectl get clusteregress
+NAME     GROUP    READY   PODS   IPV4         IPV6           AGE
+team-a   egress   True    2      192.0.2.20   2001:db8::20   10s
+
+$ kubectl purelb egress inspect team-a
+Policy:         clusteregress/team-a
+ServiceGroup:   egress
+Priority:       1000
+FailurePolicy:  FailClosed
+Ready:          True
+Selected pods:  2
+...
+Addresses:
+  IPv6  2001:db8::20  pool 2001:db8::/64   SingleAnnouncer  announcers node-3  slices 2 active, 0 draining, 13 free of 15
+  IPv4  192.0.2.20    pool 192.0.2.0/24    SingleAnnouncer  announcers node-2  slices 2 active, 0 draining, 13 free of 15
+
+Slices:
+  node-3  192.0.2.20    ports 4096-8191   Active
+  node-5  192.0.2.20    ports 8192-12287  Active
+  node-3  2001:db8::20  ports 4096-8191   Active
+  node-5  2001:db8::20  ports 8192-12287  Active
+
+Selected pods:
+  node-3  team-a-web/egress-pod-797bdd445c-sfhk4
+  node-5  team-a-jobs/egress-pod-797bdd445c-gl9cl
+...
+```
+
+The selected pods carry their namespace. Each namespace here runs one pod of the repository's `test/egress-pod`, and a host outside the cluster at `203.0.113.10` / `2001:db8:ffff::10` runs `test/echo-server`, which prints the source address it sees. Both namespaces leave from the team's address, each from its own node's ports:
+
+```
+$ kubectl -n team-a-web exec deploy/egress-pod -- wget -qO- http://203.0.113.10:8080/ | grep -o 'tcp_peer_src *= [^ ]*'
+tcp_peer_src         = 192.0.2.20:7824
+$ kubectl -n team-a-web exec deploy/egress-pod -- wget -qO- 'http://[2001:db8:ffff::10]:8080/' | grep -o 'tcp_peer_src *= [^ ]*'
+tcp_peer_src         = [2001:db8::20]:7473
+$ kubectl -n team-a-jobs exec deploy/egress-pod -- wget -qO- http://203.0.113.10:8080/ | grep -o 'tcp_peer_src *= [^ ]*'
+tcp_peer_src         = 192.0.2.20:9557
+$ kubectl -n team-a-jobs exec deploy/egress-pod -- wget -qO- 'http://[2001:db8:ffff::10]:8080/' | grep -o 'tcp_peer_src *= [^ ]*'
+tcp_peer_src         = [2001:db8::20]:11372
+```
+
+A ClusterEgress's events are in the `default` namespace:
+
+```sh
+kubectl get events -n default --field-selector involvedObject.kind=ClusterEgress
+```
+
+**Selecting by your own label instead.** With `matchLabels: {team: a}` in place of the name list, and a group that lists no `namespaces`, the policy doesn't run:
+
+```
+$ kubectl get clusteregress team-a
+NAME     GROUP    READY   PODS   IPV4   IPV6   AGE
+team-a   egress   False                        5s
+
+$ kubectl get clusteregress team-a -o jsonpath='{.status.conditions[?(@.type=="Contained")].reason}: {.status.conditions[?(@.type=="Contained")].message}'
+ScopeUnbounded: namespaceSelector must constrain kubernetes.io/metadata.name, or ServiceGroup egress must list its namespaces
+```
+
+**Requiring admission.** With `namespaceScope: AdmittedOnly`, only the namespaces labelled as admitted are selected. Admitting `team-a-web` alone leaves `team-a-jobs` out:
+
+```
+$ kubectl label namespace team-a-web purelb.io/cluster-egress-admitted=true
+$ kubectl patch clusteregress team-a --type=merge -p '{"spec":{"namespaceScope":"AdmittedOnly"}}'
+$ kubectl purelb egress inspect team-a
+...
+Slices:
+  node-3  192.0.2.20    ports 4096-8191   Active
+  node-5  192.0.2.20    ports 8192-12287  Draining
+  node-3  2001:db8::20  ports 4096-8191   Active
+  node-5  2001:db8::20  ports 8192-12287  Draining
+
+Selected pods:
+  node-3  team-a-web/egress-pod-797bdd445c-sfhk4
+
+Excluded pods:
+  team-a-jobs/egress-pod-797bdd445c-gl9cl  NamespaceNotInScope
+...
+
+$ kubectl -n team-a-jobs exec deploy/egress-pod -- wget -qO- http://203.0.113.10:8080/ | grep -o 'tcp_peer_src *= [^ ]*'
+tcp_peer_src         = 198.51.100.15:27942
+```
+
+`node-5` no longer has a selected pod, so its slices drain. The `team-a-jobs` pod's traffic leaves as it would without the policy, here from its node's address.
 
 ## Examples
 
@@ -154,23 +292,7 @@ spec:
 
 ### Every pod in a team's namespaces
 
-```yaml
-apiVersion: purelb.io/v2
-kind: ClusterEgress
-metadata:
-  name: team-a
-spec:
-  serviceGroup: egress
-  namespaceSelector:
-    matchExpressions:
-    - key: kubernetes.io/metadata.name
-      operator: In
-      values: ["team-a-web", "team-a-jobs"]
-  podSelector: {}
-  destinations:
-    include:
-    - cidrs: ["0.0.0.0/0", "::/0"]
-```
+A ClusterEgress across a team's namespaces is walked through, with its output, in [A team's namespaces, step by step](#a-teams-namespaces-step-by-step).
 
 ### Pods sending from their own Service's address
 

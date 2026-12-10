@@ -10,7 +10,7 @@ Without egress, a pod's traffic leaves the cluster from its node's address, so i
 
 ## The Parts
 
-- **A policy** chooses the pods and the destinations. An `Egress` lives in the pods' namespace; a `ClusterEgress` is an administrator's policy across namespaces. Traffic to destinations the policy doesn't cover, and traffic inside the cluster, takes the CNI's normal path.
+- **A policy** chooses the pods and the destinations. An `Egress` lives in the pods' namespace; a `ClusterEgress` is an administrator's policy across namespaces, which outranks every Egress and reaches only the namespaces it names ([ClusterEgress]({{< relref "/docs/configuration/egress-policies#clusteregress" >}})). Traffic to destinations the policy doesn't cover, and traffic inside the cluster, takes the CNI's normal path.
 - **An address** of each family, allocated from a ServiceGroup that allows egress, exactly as a LoadBalancer address is. A policy can also use a LoadBalancer Service's own address, or take one address per StatefulSet pod.
 - **A holder.** One node holds a local-pool address, chosen by the same [election]({{< relref "/docs/concepts/election" >}}) as a LoadBalancer address. A remote-pool address is advertised by BGP from every node the ServiceGroup's `announcerNodeSelector` allows.
 - **Slices.** Pods on many nodes share one address. Each node with selected pods gets its own *slice*: a range of the address's source ports, 4096 ports by default. A node translates its pods' traffic to the address and a port in its slice, so a reply's port says which node it belongs to.
