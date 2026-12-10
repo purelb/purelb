@@ -106,7 +106,7 @@ leaves the pod. Look from the far side with the
 cluster (here `203.0.113.10` and `2001:db8:ffff::10`):
 
 ```sh
-python3 ../echo-server/server.py        # on the outside host, listens on :8080
+python3 ../echo-server/server.py        # on the outside host, listens on :8080 (PORT=<n> to change)
 ```
 
 Fetch it once per family from each pod:

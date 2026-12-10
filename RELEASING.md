@@ -82,16 +82,20 @@ release worth picking up.
 ## Version-string bump (PureLB itself)
 
 - [ ] `grep -rn "$OLD" README.md BUILDING.md website/content/docs/`
-- [ ] Update each hit to `$NEW`. Watch for:
-      - `README.md`: install URLs (5 occurrences as of v0.16.3) and the
-        helm OCI install command
+- [ ] Update each current-version hit to `$NEW`. The docs keep the current
+      version in one `VERSION=` line at the top of each command block:
+      - `README.md`: the `VERSION=` line and the helm OCI `--version`
       - `BUILDING.md`: example tag in the CI/CD section (cosmetic; bump anyway)
-      - `website/content/docs/installation/manifest/_index.md`
-      - `website/content/docs/installation/helm/_index.md`
-      - `website/content/docs/migration/v1-to-v2/_index.md` (NOTE: leave `v0.15.x`
-        and other "migrating FROM" historical references alone — only bump
-        current-version strings)
-- [ ] Re-run the grep; expected hit count = 0.
+      - `website/content/docs/getting-started/install/_index.md`
+      - `website/content/docs/getting-started/first-service/_index.md`
+      - `website/content/docs/getting-started/first-egress/_index.md`
+      - `website/content/docs/getting-started/uninstall/_index.md`
+      - `website/content/docs/migration/upgrading/_index.md`
+      Leave "changed in" / "before vX" / "migrating FROM" references alone
+      (`migration/*`, release notes in prose): only bump current-version
+      strings. `grep -rn 'VERSION=v' website/content README.md` lists every
+      line to bump.
+- [ ] Re-run both greps; expect no current-version hit of `$OLD`.
 
 ## Do NOT touch
 
@@ -264,8 +268,7 @@ Tear down:
 
 ```bash
 helm uninstall purelb -n purelb-system
-kubectl delete crd servicegroups.purelb.io lbnodeagents.purelb.io \
-  configs.bgp.purelb.io bgpnodestatuses.bgp.purelb.io
+kubectl delete -f deployments/install-crds-${NEW}.yaml   # every CRD, egress's included
 kubectl delete ns purelb-system
 ```
 

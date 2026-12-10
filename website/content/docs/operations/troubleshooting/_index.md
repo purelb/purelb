@@ -55,7 +55,7 @@ kubectl purelb inspect <namespace>/<service>
 
 1. **Switch ARP cache stale.** After failover, the switch may still send traffic to the old node. GARP should update this, but some switches are slow. Check `purelb_lbnodeagent_garp_sent_total` and `purelb_lbnodeagent_garp_errors_total` metrics.
 
-2. **ARP settings not configured.** Without `arp_ignore=1` and `arp_announce=2`, other nodes may respond to ARP for the VIP. See [Prerequisites]({{< relref "/docs/installation/prerequisites#arp-behavior" >}}).
+2. **ARP settings not configured.** Without `arp_ignore=1` and `arp_announce=2`, other nodes may respond to ARP for the VIP. See [Prerequisites]({{< relref "/docs/getting-started/prerequisites#arp-settings" >}}).
 
 3. **No pods running.** Local pools use `externalTrafficPolicy: Cluster` so all nodes forward traffic. If traffic still doesn't reach pods, check that kube-proxy is healthy.
 

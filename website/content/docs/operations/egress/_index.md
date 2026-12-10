@@ -4,7 +4,7 @@ description: "Give an application a fixed source address, check its policy and t
 weight: 15
 ---
 
-This page follows one egress policy from creation to removal. It assumes an administrator has enabled egress on the nodes and allowed it on a ServiceGroup ([Configuring Egress]({{< relref "/docs/configuration/egress" >}})).
+This page follows one egress policy from creation to removal. It assumes an administrator has enabled egress on the nodes and allowed it on a ServiceGroup ([Configuring Egress]({{< relref "/docs/configuration/egress-policies" >}})).
 
 The examples use a namespace `shop` whose `client` pods connect to a partner's SFTP server at `203.0.113.10` and `2001:db8:ffff::10`. The output is from a five-node cluster, with names and addresses changed to documentation values.
 
@@ -47,7 +47,7 @@ spec:
 kubectl apply -f partner-sftp.yaml
 ```
 
-The policy works on pods that are already running as well as new ones; nothing needs restarting. (On Cilium's netkit mode, see [CNIs]({{< relref "/docs/configuration/egress#cnis" >}}).) Every field is described in [Write an Egress Policy]({{< relref "/docs/configuration/egress#step-3-write-an-egress-policy" >}}).
+The policy works on pods that are already running as well as new ones; nothing needs restarting. (On Cilium's netkit mode, see [Egress and Your CNI]({{< relref "/docs/configuration/egress-cnis#cilium" >}}).) Every field is described in [Writing an Egress Policy]({{< relref "/docs/configuration/egress-policies#writing-an-egress-policy" >}}).
 
 ## Checking a Policy
 
@@ -95,7 +95,7 @@ status:
 
 For each address:
 
-- `announcers` are the nodes holding it (a local pool, `SingleAnnouncer`) or advertising it (a routed pool, `MultiAnnouncer`).
+- `announcers` are the nodes holding it (a local pool, `SingleAnnouncer`) or advertising it (a remote pool, `MultiAnnouncer`).
 - `capacity` counts its port slices: `active` slices are in use by nodes with selected pods, `draining` ones are being given up, and `free` ones are left for more nodes.
 
 ### Conditions
@@ -233,11 +233,11 @@ Node node-1
   2001:db8::10  true  1:0x8143915e9d32963c 2:0x8143925e9d3297ef  0        0           14             10
 ```
 
-- `stage` is the node's pod stage: `Netfilter` or `EBPF` once a selected pod has started on the node, `Unprobed` before (see [Step 1]({{< relref "/docs/configuration/egress#step-1-enable-egress-on-nodes" >}})). The holder here has no pods of its own using the address, so it is `Unprobed`.
+- `stage` is the node's pod stage: `Netfilter` or `EBPF` once a selected pod has started on the node, `Unprobed` before (see [LBNodeAgent: Egress]({{< relref "/docs/configuration/lbnodeagent#turning-it-on" >}})). The holder here has no pods of its own using the address, so it is `Unprobed`.
 - `HELD` is whether this node holds the address.
 - `OUT POD` and `RETURN POD` count packets from and back to this node's own pods. `OUT ANNOUNCER` and `RETURN ANNOUNCER` count packets this node relays as the address's holder, for pods on other nodes.
 - A `slot` line is one of this node's slices, with its port range.
-- A node fault is printed first. Here the holder's pool interface has `arp_announce=0`, which egress needs to be 2 ([Node requirements]({{< relref "/docs/configuration/egress#node-requirements" >}})); `kubectl purelb status` reports it as a warning.
+- A node fault is printed first. Here the holder's pool interface has `arp_announce=0`, which egress needs to be 2 ([Egress Node Settings]({{< relref "/docs/getting-started/prerequisites#egress-node-settings" >}})); `kubectl purelb status` reports it as a warning.
 
 ## Opting a Pod Out
 
@@ -285,4 +285,4 @@ e-shop.partner-sftp-aca419f1             2001:db8::10   Quarantined   egress   L
 
 - `kubectl purelb status` summarizes egress across the cluster: policies not ready, nodes, and node faults.
 - `kubectl purelb validate --live` checks each node's requirements.
-- [Troubleshooting]({{< relref "/docs/operations/troubleshooting#egress" >}}) covers egress problems by symptom, and each [egress alert]({{< relref "/docs/operations/monitoring#egress-alerts" >}}) has a runbook.
+- [Troubleshooting]({{< relref "/docs/operations/troubleshooting#egress" >}}) covers egress problems by symptom, and each [egress alert]({{< relref "/docs/operations/monitoring#egress-alerts" >}}) has a runbook. For Grafana, see [Egress dashboards]({{< relref "/docs/operations/monitoring#egress-dashboards" >}}).

@@ -2,6 +2,7 @@
 title: "Uninstall"
 description: "Remove PureLB from a cluster, and the few things it leaves on each node."
 weight: 50
+aliases: ["/docs/installation/uninstall/"]
 ---
 
 LoadBalancer Services keep their addresses in their status after PureLB is removed, but no node announces them any more. Delete them, or move them to another load balancer, first.
@@ -10,7 +11,7 @@ LoadBalancer Services keep their addresses in their status after PureLB is remov
 
 Do these in order, whichever way PureLB was installed.
 
-1. **Egress.** If any LBNodeAgent enables [egress]({{< relref "/docs/configuration/egress" >}}), delete your Egress and ClusterEgress policies, then set `spec.egress.enabled: false` on every LBNodeAgent. Wait until no node reports egress programmed (the `PROGRAMMED` column is empty on every row):
+1. **Egress.** If any LBNodeAgent enables [egress]({{< relref "/docs/configuration/egress-policies" >}}), delete your Egress and ClusterEgress policies, then set `spec.egress.enabled: false` on every LBNodeAgent (`kubectl purelb egress disable --lbnodeagent <name>` does it and waits). Wait until no node reports egress programmed (the `PROGRAMMED` column is empty on every row):
 
    ```sh
    kubectl get egressnodestates -o custom-columns=NODE:.metadata.name,PROGRAMMED:.status.programmed
@@ -21,8 +22,10 @@ Do these in order, whichever way PureLB was installed.
 2. **BGP.** Delete your BGPConfigurations while k8gobgp is still running:
 
    ```sh
-   kubectl delete bgpconfig --all -A
+   kubectl delete configs.bgp.purelb.io --all -A
    ```
+
+   Use the full resource name: on a Calico cluster the short name `bgpconfig` means Calico's own BGPConfiguration, and `kubectl delete bgpconfig` would delete that instead.
 
    k8gobgp holds a finalizer on each one and removes it when the object is deleted. If k8gobgp is gone first, the object, its CRD and the `purelb-system` namespace stay `Terminating` until the finalizer is removed by hand.
 
@@ -55,19 +58,20 @@ kubectl delete namespace purelb-system
 
 ## What stays on each node
 
-Kubernetes never removes host directories that pods mounted, and the node agent doesn't remove its dummy interface when it stops. After an uninstall each node keeps:
+Kubernetes never removes host directories that pods mounted. After an uninstall each node keeps:
 
-| Left on the node | From | Install methods |
-|---|---|---|
-| The dummy interface (`kube-lb0`, or the LBNodeAgent's `dummyInterface`), with no addresses | node agent | all |
-| `/run/purelb/cni-status.json` and `/run/purelb` | egress's `purelb-cni` | everything |
-| `/var/lib/purelb`, empty | egress | everything |
-| `/sys/fs/bpf/purelb`, empty, on nodes that ran egress with bpffs mounted | egress | everything |
+| Left on the node | From |
+|---|---|
+| `/run/purelb/cni-status.json` and `/run/purelb` | egress's `purelb-cni` |
+| `/var/lib/purelb`, empty | egress |
+| `/sys/fs/bpf/purelb`, empty, on nodes that ran egress with bpffs mounted | egress |
+
+The node agent removes its dummy interface (`kube-lb0`, or the LBNodeAgent's `dummyInterface`) when it stops; it stays only on a node whose agent was killed instead.
 
 None of them affects the node. `/run` and the BPF filesystem are cleared at reboot. To remove them now, run on each node:
 
 ```sh
-sudo ip link delete kube-lb0
+sudo ip link delete kube-lb0     # only if it is still there
 sudo rm -f /run/purelb/cni-status.json
 sudo rmdir /run/purelb /var/lib/purelb /sys/fs/bpf/purelb
 ```

@@ -135,7 +135,7 @@ Prometheus:
         regex: '(bgp_peer_(state|type|asn|local_asn|established_timestamp_seconds|flop_count|out_queue_count|password_set|bfd_.*)|bgp_(received|sent)_notification_total|bgp_routes_.*|bgp_(bfd|netlink)_.*|bgp_build_info|bgp_message_handling_.*|fsm_loop_mgmt_op_lock_wait_seconds.*|go_(goroutines|threads|memstats_alloc_bytes)|process_(cpu_seconds_total|resident_memory_bytes|open_fds))'
 
 # You may define a valid spec and set create: true to create a ServiceGroup.
-# See https://purelb.io/install/config/
+# See https://purelb.io/docs/configuration/service-groups/
 serviceGroup:
   name: "default"
   create: false
@@ -216,7 +216,7 @@ leaseConfig:
   retryPeriod: "2s"
 
 # Configurable values specific to lbnodeagent.
-# See https://purelb.io/install/config/
+# See https://purelb.io/docs/configuration/lbnodeagent/
 lbnodeagent:
   # Pace rollouts: each new pod gets this long to re-establish its BGP
   # sessions before the next node restarts. Readiness doesn't track

@@ -1,6 +1,6 @@
 ---
-title: "Annotations Reference"
-description: "Complete reference for all PureLB annotations."
+title: "Annotations and Labels"
+description: "Every annotation and label PureLB reads or sets."
 weight: 20
 ---
 
@@ -16,6 +16,18 @@ Annotation | Value | Description
 `purelb.io/allow-local` | `"true"` | Override: allow `externalTrafficPolicy: Local` on local address pools. Not recommended -- local addresses are announced by a single node, so `Local` policy drops traffic when target pods aren't on that node.
 `purelb.io/multi-pool` | `"true"` or `"false"` | Override the ServiceGroup's `multiPool` setting for this service.
 `purelb.io/re-evaluate` | `"true"` | One-shot trigger to force reprocessing. PureLB deletes this annotation after processing. Addresses outside the ServiceGroup's current pools are released and allocated again (not pinned or external-IPAM ones). Useful when pools or subnets change.
+`purelb.io/node-affinity` | `"service-endpoints"` | On a Service from a local pool, prefer a node with one of its Ready or Serving endpoints when electing the node that announces the address. Ignored for remote pools and for Services sharing an address (`purelb.io/allow-shared-ip`). If no such node is eligible, the election falls back to the usual choice and counts `purelb_election_affinity_fallback_total`.
+
+## Egress Annotations and Labels
+
+These apply to pods, namespaces and nodes rather than Services. See [Egress Policies]({{< relref "/docs/configuration/egress-policies" >}}).
+
+Key | On | Set by | Description
+----|----|--------|------------
+`purelb.io/egress: "false"` | Pod (annotation) | User | Leaves the pod out of every Egress and ClusterEgress whose `optOut` is `Allowed`. The policy lists it under excluded pods with reason `OptedOut`.
+`purelb.io/cluster-egress-admitted: "true"` | Namespace (label) | User | Admits the namespace to ClusterEgress policies with `namespaceScope: AdmittedOnly`.
+`purelb.io/egress-capable: "true"` | Node (label) | Allocator | The node's datapath can run egress. Only these nodes have pods selected, or hold or advertise egress addresses. Don't set it by hand: the allocator sets and removes it from each node's EgressNodeState.
+`purelb.io/egress-ready: "true"` | Lease `purelb-node-<node>` (annotation) | Node agent | The node's remote-pool egress addresses are in place, so pod nodes may send it traffic ([Where the Address Is Placed]({{< relref "/docs/configuration/service-groups#where-the-address-is-placed" >}})).
 
 ## PureLB-Set Annotations
 

@@ -25,6 +25,18 @@ make scan           # Run govulncheck
 make plugin         # Build kubectl-purelb binary
 ```
 
+## Improving the Docs
+
+This site lives in `website/` in the PureLB repository. To preview a change, fetch the theme and run Hugo (extended edition):
+
+```sh
+git submodule update --init website/themes/hugo-book
+cd website
+hugo server
+```
+
+then open http://localhost:1313/. [website/README.md](https://github.com/purelb/purelb/blob/main/website/README.md) describes the layout.
+
 ## Getting Help
 
 - **Slack:** [#purelb-users](https://kubernetes.slack.com/messages/purelb-users) in the Kubernetes workspace
