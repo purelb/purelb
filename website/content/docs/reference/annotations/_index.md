@@ -15,7 +15,7 @@ Annotation | Value | Description
 `purelb.io/allow-shared-ip` | sharing key (string) | Enable IP sharing between services with the same key. Services must use different ports. Forces `externalTrafficPolicy: Cluster`.
 `purelb.io/allow-local` | `"true"` | Override: allow `externalTrafficPolicy: Local` on local address pools. Not recommended -- local addresses are announced by a single node, so `Local` policy drops traffic when target pods aren't on that node.
 `purelb.io/multi-pool` | `"true"` or `"false"` | Override the ServiceGroup's `multiPool` setting for this service.
-`purelb.io/re-evaluate` | `"true"` | One-shot trigger to force reprocessing. PureLB deletes this annotation after processing. Addresses outside the ServiceGroup's current pools are released and allocated again (not pinned or external-IPAM ones). Useful when pools or subnets change.
+`purelb.io/re-evaluate` | `"true"` | One-shot: the allocator checks the Service's addresses against its ServiceGroup's current pools and removes the annotation. Each address no pool contains any more is released and allocated again; addresses still in the pools, pinned addresses and external IPAM addresses are kept. See [Force Re-Evaluation]({{< relref "/docs/operations/services#force-re-evaluation" >}}).
 `purelb.io/node-affinity` | `"service-endpoints"` | On a Service from a local pool, prefer a node with one of its Ready or Serving endpoints when electing the node that announces the address. Ignored for remote pools and for Services sharing an address (`purelb.io/allow-shared-ip`). If no such node is eligible, the election falls back to the usual choice and counts `purelb_election_affinity_fallback_total`.
 
 ## Egress Annotations and Labels
