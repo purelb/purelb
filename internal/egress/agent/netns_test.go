@@ -16,6 +16,7 @@ package agent
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -815,7 +816,16 @@ func TestNetnsWatchNft(t *testing.T) {
 // (one dump per family).
 func TestNetnsListAddrFlags(t *testing.T) {
 	sandbox(t) // eth0: 10.0.0.1/24, fd00::1/64
-	got, err := listAddrFlags()
+	// A dump the kernel interrupts (IPv6 addresses still changing just
+	// after the sandbox brings eth0 up) is run again: the agent itself
+	// just skips that sync's presence verdicts.
+	var got map[netip.Addr]int
+	var err error
+	for range 5 {
+		if got, err = listAddrFlags(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	require.NoError(t, err)
 	for _, a := range []string{"10.0.0.1", "fd00::1"} {
 		f, ok := got[netip.MustParseAddr(a)]
