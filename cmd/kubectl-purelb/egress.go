@@ -690,13 +690,53 @@ func renderDump(dumps []egressDump) {
 				a.Traffic.ReturnPod.Packets, a.Traffic.OutAnnouncer.Packets, a.Traffic.ReturnAnnouncer.Packets)
 		}
 		_ = w.Flush()
+		for _, h := range rep.Helpers {
+			fmt.Printf("  %s\n", helperLine(h))
+		}
 		for _, s := range rep.Slots {
-			fmt.Printf("  slot %d: %s ports %d-%d\n", s.ID, s.Address, s.First, s.Last)
+			fmt.Printf("  %s\n", slotLine(s, rep.Helpers))
 		}
 		for _, e := range rep.Errors {
 			fmt.Printf("  error: %s\n", e)
 		}
 	}
+}
+
+// helperLine is a dump's line for a conntrack helper the table runs: its
+// port and the slots it runs for.
+func helperLine(h diagreport.Helper) string {
+	slots := make([]string, len(h.Slots))
+	for i, id := range h.Slots {
+		slots[i] = strconv.Itoa(int(id))
+	}
+	return fmt.Sprintf("helper %s %s/%d %s: slots %s", h.Name, protoName(h.Proto), h.Port, h.Family, strings.Join(slots, ", "))
+}
+
+// protoName names an IP protocol number: tcp, udp, else the number.
+func protoName(p uint8) string {
+	switch p {
+	case 6:
+		return "tcp"
+	case 17:
+		return "udp"
+	}
+	return strconv.Itoa(int(p))
+}
+
+// slotLine is a dump's line for a slot: its address and ports, and for one
+// that runs helpers, which and the flows their expectations opened.
+func slotLine(s diagreport.Slot, helpers []diagreport.Helper) string {
+	line := fmt.Sprintf("slot %d: %s ports %d-%d", s.ID, s.Address, s.First, s.Last)
+	var runs []string
+	for _, h := range helpers {
+		if slices.Contains(h.Slots, s.ID) {
+			runs = append(runs, fmt.Sprintf("%s %s/%d", h.Name, protoName(h.Proto), h.Port))
+		}
+	}
+	if len(runs) == 0 {
+		return line
+	}
+	return fmt.Sprintf("%s, helpers %s, %d expected flows", line, strings.Join(runs, ", "), s.Expected)
 }
 
 func newEgressCleanupCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {

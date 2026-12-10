@@ -203,6 +203,7 @@ type egressInspect struct {
 	Service           string                         `json:"service,omitempty"`
 	Priority          int32                          `json:"priority"`
 	FailurePolicy     string                         `json:"failurePolicy,omitempty"`
+	Helpers           []purelbv2.EgressHelper        `json:"helpers,omitempty"`
 	Ready             string                         `json:"ready"`
 	SelectedPods      int32                          `json:"selectedPods"`
 	Conditions        []metav1.Condition             `json:"conditions,omitempty"`
@@ -268,7 +269,7 @@ func runEgressInspect(ctx context.Context, c *clients, target string) (*egressIn
 		return nil, fmt.Errorf("no %s", ref)
 	}
 	r := &egressInspect{Policy: ref.String(), Group: p.group, Priority: p.priority,
-		FailurePolicy: p.spec.FailurePolicy, Ready: conditionStatus(p.status.Conditions, "Ready"),
+		FailurePolicy: p.spec.FailurePolicy, Helpers: p.spec.Helpers, Ready: conditionStatus(p.status.Conditions, "Ready"),
 		SelectedPods: p.status.SelectedPods, Conditions: p.status.Conditions, Addresses: p.status.Addresses,
 		Excluded: p.status.ExcludedPods, ExcludedTruncated: p.status.ExcludedPodsTruncated}
 	if p.service != "" {
@@ -374,6 +375,11 @@ func renderEgressInspect(out io.Writer, r *egressInspect) {
 	}
 	fmt.Fprintf(w, "Priority:\t%d\n", r.Priority)
 	fmt.Fprintf(w, "FailurePolicy:\t%s\n", orDash(r.FailurePolicy))
+	helpers := make([]string, len(r.Helpers))
+	for i, h := range r.Helpers {
+		helpers[i] = string(h)
+	}
+	fmt.Fprintf(w, "Helpers:\t%s\n", dashIfEmpty(helpers))
 	fmt.Fprintf(w, "Ready:\t%s\n", r.Ready)
 	fmt.Fprintf(w, "Selected pods:\t%d\n", r.SelectedPods)
 	_ = w.Flush()
@@ -443,6 +449,10 @@ type egressNodeRow struct {
 	Programmed string   `json:"programmed,omitempty"`
 	Lease      string   `json:"lease"`
 	Problems   []string `json:"problems,omitempty"`
+	// Faults are the node's address faults whole: Problems has their
+	// reasons, these their messages too (which helper module is missing,
+	// for one).
+	Faults []purelbv2.EgressAddressFault `json:"addressFaults,omitempty"`
 }
 
 func newEgressNodesCmd(flags *genericclioptions.ConfigFlags) *cobra.Command {
@@ -514,6 +524,7 @@ func runEgressNodes(ctx context.Context, c *clients) ([]egressNodeRow, error) {
 			for _, f := range st.Status.AddressFaults {
 				r.Problems = append(r.Problems, f.Address+" "+f.Reason)
 			}
+			r.Faults = st.Status.AddressFaults
 		}
 		rows = append(rows, r)
 	}
@@ -527,6 +538,23 @@ func renderEgressNodes(out io.Writer, rows []egressNodeRow) {
 	for _, r := range rows {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", r.Node, r.Capable, r.Stage, r.Ready, r.Slots,
 			orDash(r.Programmed), r.Lease, dashIfEmpty(r.Problems))
+	}
+	_ = w.Flush()
+	var faulted []egressNodeRow
+	for _, r := range rows {
+		if len(r.Faults) > 0 {
+			faulted = append(faulted, r)
+		}
+	}
+	if len(faulted) == 0 {
+		return
+	}
+	fmt.Fprintln(out, "\nAddress faults:")
+	w = tableWriter(out)
+	for _, r := range faulted {
+		for _, f := range r.Faults {
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", r.Node, f.Address, f.Reason, orDash(f.Message))
+		}
 	}
 	_ = w.Flush()
 }

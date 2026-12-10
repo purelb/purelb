@@ -43,7 +43,7 @@ from purelb_e2e.nodes import Router, ssh
 from purelb_e2e.wait import wait_until
 
 CAPABILITIES = ("multi-subnet", "ipv6", "dual-homed", "router", "multi-node", "bgp", "power", "egress",
-                "kernel>=6.6")
+                "kernel>=6.6", "nat-helpers")
 
 # The first release of each kernel series with CVE-2025-40183 fixed (the
 # egress tunnel's bpf_redirect_neigh leak): egress's documented floor.
@@ -188,13 +188,20 @@ def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | No
     v6 = False
     dual_homed = False
     kernels = bool(node_ips)
+    # Egress's FTP and SIP helpers rewrite payloads only with the kernel's
+    # NAT helper modules, which nothing loads on demand.
+    nat_helpers = bool(node_ips)
     for name, ip in node_ips.items():
         subnets.add(".".join(ip.split(".")[:3]))
         try:
             out = ssh(ip, "ip -br addr show", timeout=20)
             kernels = kernels and kernel_fixed(ssh(ip, "uname -r", timeout=20).strip())
+            nat_helpers = nat_helpers and ssh(
+                ip, "test -d /sys/module/nf_nat_ftp && test -d /sys/module/nf_nat_sip && echo yes",
+                timeout=20, check=False).strip() == "yes"
         except Exception:  # noqa: BLE001 - a node we cannot reach limits capability, not the run
             kernels = False
+            nat_helpers = False
             continue
         if ":" in out and "inet6" not in out:
             pass
@@ -236,6 +243,7 @@ def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | No
         "power": power.available(node_ips),
         "egress": _egress_served(cluster),
         "kernel>=6.6": kernels,
+        "nat-helpers": nat_helpers,
     }
     # Recorded for --report: a skip list is only actionable next to the
     # reason the capability was absent.

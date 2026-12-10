@@ -231,7 +231,7 @@ Everything about one policy: `namespace/name` for an Egress, `name` for a Cluste
 kubectl purelb egress inspect (<namespace/name> | <name>) [-o json|yaml]
 ```
 
-Its ServiceGroup (or, with `serviceRef`, its Service), priority and `failurePolicy`; its conditions with their messages; its addresses with pool, placement, announcers and capacity; each node's slice of each address, with its ports and state; the pods it selects, by node; the pods it excludes and why; and its last 20 events. A ClusterEgress's events are in the `default` namespace; under `Redacted` the events that name nodes are on the address's EgressEndpoints, and are shown too.
+Its ServiceGroup (or, with `serviceRef`, its Service), priority, `failurePolicy` and `helpers`; its conditions with their messages; its addresses with pool, placement, announcers and capacity; each node's slice of each address, with its ports and state; the pods it selects, by node; the pods it excludes and why; and its last 20 events. A ClusterEgress's events are in the `default` namespace; under `Redacted` the events that name nodes are on the address's EgressEndpoints, and are shown too.
 
 ## egress nodes
 
@@ -250,6 +250,8 @@ Column | Meaning
 `PROGRAMMED` | The release of the agent that programmed it
 `LEASE` | Whether the node's election Lease is `live` or `lapsed`
 `PROBLEMS` | Its False conditions and address faults
+
+When a node has address faults, an `Address faults` section under the table lists each with its reason and message.
 
 Read from the API, without exec. A node without an EgressNodeState shows `-`. `egress dump` reads the nodes themselves.
 
@@ -286,7 +288,7 @@ Flag | Description
 `--node` | Only this node
 `-o`, `--output` | `json` or `yaml`
 
-The node's conditions that are False and its faults, its pod stage as its agent reports it (`Unprobed` until a selected pod starts there), then what the kernel has: NAT flow count, pod devices, each address with its slice owners and traffic, slots, and with `-o json` packet counts by reason. Needs the same `pods/exec` access as `trace --live`.
+The node's conditions that are False and its faults, its pod stage as its agent reports it (`Unprobed` until a selected pod starts there), then what the kernel has: NAT flow count, pod devices, each address with its slice owners and traffic, the connection-tracking helpers (`FTP`, `SIP`) its table runs and for which slots, slots (a slot that runs helpers lists them and its expected flows: connections a helper opened for it), and with `-o json` packet counts by reason. Needs the same `pods/exec` access as `trace --live`.
 
 ## egress opt-out / opt-in
 
