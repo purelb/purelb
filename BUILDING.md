@@ -13,11 +13,11 @@ full target list; the most useful are:
 
 | Target | When to use it |
 |---|---|
-| `make check` | Run `go vet` and race tests (also regenerates client stubs) |
+| `make check` | Run `go vet`, race tests and the consistency checks (gofmt, k8gobgp pins, Helm RBAC and render, install variants, client plurals, egress imports); also regenerates client stubs |
 | `make generate` | Regenerate client stubs after editing `pkg/apis/` |
 | `make crd` | Regenerate CRD manifests after changing API types |
 | `make image` | Build allocator + lbnodeagent container images |
-| `make manifest` | Build the deployment YAML bundle via kustomize |
+| `make manifest` | Build the development bundle with samples via kustomize (the release install files are `make install-manifest*` and `make install-crds*`) |
 | `make helm` | Package the Helm chart |
 | `make scan` | Run `govulncheck` against all packages |
 | `make plugin` | Build the `kubectl-purelb` plugin binary |
