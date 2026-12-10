@@ -114,7 +114,7 @@ Remote (routed) pools are advertised by the k8gobgp sidecar, which the default i
 - TCP port 179 must be free on every node, and open between the nodes and your BGP routers.
 - Your routers must be configured to peer with the nodes. See [BGP Routing]({{< relref "/docs/configuration/bgp" >}}).
 
-Calico's own BGP also wants port 179: turn it off (and use VXLAN) or install PureLB without BGP. If you use only local pools, you can install without BGP: see [Install]({{< relref "/docs/getting-started/install#what-each-install-includes" >}}).
+Calico's own BGP also wants port 179: turn it off (and use VXLAN) or install PureLB without BGP ([Install]({{< relref "/docs/getting-started/install#what-each-install-includes" >}})). Without BGP, local pools need nothing more, and Calico's BGP can advertise remote pools: see [Advertising with Calico's BGP]({{< relref "/docs/configuration/bgp#advertising-with-calicos-bgp" >}}).
 
 ## Control-Plane Sizing for Egress
 
