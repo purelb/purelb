@@ -388,6 +388,27 @@ func TestRunValidate_Clean(t *testing.T) {
 	}
 }
 
+// TestRunValidate_RemoteWithoutBGPConfigWarns: remote pools with no
+// BGPConfiguration are a warning, not a failure -- PureLB installed without
+// BGP still places the addresses, and another BGP speaker (Calico's BGP,
+// BIRD, FRR) can advertise them. --strict still fails on it.
+func TestRunValidate_RemoteWithoutBGPConfigWarns(t *testing.T) {
+	sg := makeSG("routed", "remote", "172.31.0.1-172.31.0.9", "172.31.0.0/24")
+	c := newFakeClients(nil, sg)
+
+	out, err := captureOutput(t, func() error {
+		return runValidate(context.Background(), c, outputTable, false, false)
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out, "WARN  Remote ServiceGroups exist but no BGPConfiguration is deployed: their addresses are advertised only if another BGP speaker")
+	assert.NotContains(t, out, "FAIL  Remote ServiceGroups")
+
+	_, err = captureOutput(t, func() error {
+		return runValidate(context.Background(), c, outputTable, true, false)
+	})
+	assert.Error(t, err, "--strict fails on the warning")
+}
+
 // TestRunValidate_FailsInEveryOutputFormat is the regression test for
 // `validate -o json` reporting failures and exiting 0. The exit-code logic
 // sat below an early return taken by every non-table format, so the
