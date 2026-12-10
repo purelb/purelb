@@ -175,6 +175,19 @@ func TestFillLive(t *testing.T) {
 	assert.NotEmpty(t, l.Error)
 }
 
+func TestDumpHelperLines(t *testing.T) {
+	helpers := []diagreport.Helper{
+		{Name: "ftp", Proto: 6, Port: 21, Family: "IPv4", Slots: []uint8{3, 7}},
+		{Name: "sip", Proto: 17, Port: 5060, Family: "IPv4", Slots: []uint8{7}},
+	}
+	assert.Equal(t, "helper ftp tcp/21 IPv4: slots 3, 7", helperLine(helpers[0]))
+	assert.Equal(t, "slot 7: 192.0.2.10 ports 0-0, helpers ftp tcp/21, sip udp/5060, 2 expected flows",
+		slotLine(diagreport.Slot{ID: 7, Address: "192.0.2.10", Expected: 2}, helpers))
+	assert.Equal(t, "slot 4: 192.0.2.11 ports 4096-8191",
+		slotLine(diagreport.Slot{ID: 4, Address: "192.0.2.11", First: 4096, Last: 8191}, helpers), "no helper: as before")
+	assert.Equal(t, "47", protoName(47))
+}
+
 func TestPodStage(t *testing.T) {
 	state := func(stage string) *purelbv2.EgressNodeState {
 		return &purelbv2.EgressNodeState{Status: purelbv2.EgressNodeStateStatus{Capability: &purelbv2.EgressCapability{PodNodeStage: stage}}}

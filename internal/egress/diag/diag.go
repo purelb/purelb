@@ -57,8 +57,8 @@ func Main(args []string) {
 }
 
 // Read reads the datapath pinned in pinDir, and the nft table.
-func Read(pinDir, node string) diagreport.Report {
-	r := diagreport.Report{Version: diagreport.Version, Node: node, Stage: "Netfilter", Checks: readChecks(pinDir)}
+func Read(pinDir, node string) (r diagreport.Report) {
+	r = diagreport.Report{Version: diagreport.Version, Node: node, Stage: "Netfilter", Checks: readChecks(pinDir)}
 	fail := func(what string, err error) {
 		if err != nil {
 			r.Errors = append(r.Errors, what+": "+err.Error())
@@ -66,6 +66,7 @@ func Read(pinDir, node string) diagreport.Report {
 	}
 	var tableSlots map[uint8]datapath.SlotNAT
 	var tableTraffic map[netip.Addr]datapath.Traffic
+	expected := map[uint8]int{}
 	if c, err := nftables.New(); err != nil {
 		fail("nft", err)
 	} else {
@@ -82,8 +83,31 @@ func Read(pinDir, node string) diagreport.Report {
 			}
 			tableTraffic, err = datapath.SlotTraffic(c, addrs)
 			fail("nft counters", err)
+			uses, shift, err := datapath.TableHelpers(c)
+			fail("nft helpers", err)
+			r.Helpers = helpersOf(uses)
+			for _, u := range uses {
+				if _, ok := expected[u.Slot]; ok {
+					continue
+				}
+				flows, err := datapath.CtFlows(shift, u.Slot)
+				fail(fmt.Sprintf("slot %d's conntrack entries", u.Slot), err)
+				expected[u.Slot] = 0
+				for _, f := range flows {
+					if f.Expected {
+						expected[u.Slot]++
+					}
+				}
+			}
 		}
 	}
+	// Each slot that runs a helper, with its expected flows (r is the
+	// named result, so this reaches the caller).
+	defer func() {
+		for i := range r.Slots {
+			r.Slots[i].Expected = expected[r.Slots[i].ID]
+		}
+	}()
 	if datapath.PinnedEBPFStage(pinDir) {
 		r.Stage = "EBPF"
 	}
@@ -166,6 +190,32 @@ func readMaps(r *diagreport.Report, o *datapath.Objects, tableTraffic map[netip.
 			r.Reasons[k] = v
 		}
 	}
+}
+
+// helpersOf groups the helper rules by helper: the slots each runs for.
+func helpersOf(uses []datapath.HelperUse) []diagreport.Helper {
+	var out []diagreport.Helper
+	for _, u := range uses {
+		fam := map[string]string{"4": "IPv4", "6": "IPv6"}[u.Family]
+		i := slices.IndexFunc(out, func(h diagreport.Helper) bool {
+			return h.Name == u.Name && h.Proto == u.Proto && h.Port == u.Port && h.Family == fam
+		})
+		if i < 0 {
+			out = append(out, diagreport.Helper{Name: u.Name, Proto: u.Proto, Port: u.Port, Family: fam})
+			i = len(out) - 1
+		}
+		if !slices.Contains(out[i].Slots, u.Slot) {
+			out[i].Slots = append(out[i].Slots, u.Slot)
+		}
+	}
+	for i := range out {
+		slices.Sort(out[i].Slots)
+	}
+	slices.SortFunc(out, func(x, y diagreport.Helper) int {
+		return strings.Compare(fmt.Sprintf("%s/%s/%d/%05d", x.Family, x.Name, x.Proto, x.Port),
+			fmt.Sprintf("%s/%s/%d/%05d", y.Family, y.Name, y.Proto, y.Port))
+	})
+	return out
 }
 
 func slotsOf(m map[uint8]datapath.SlotNAT) []diagreport.Slot {

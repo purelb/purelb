@@ -106,6 +106,7 @@ func viewClients(t *testing.T) *clients {
 	seedView(t, c, gvrClusterEgresses, "", &purelbv2.ClusterEgress{TypeMeta: tm("ClusterEgress"),
 		ObjectMeta: metav1.ObjectMeta{Name: "all", CreationTimestamp: metav1.NewTime(time.Unix(200, 0))},
 		Spec: purelbv2.ClusterEgressSpec{ServiceGroup: "redacted", Priority: 1, EgressPolicy: purelbv2.EgressPolicy{
+			Helpers:      []purelbv2.EgressHelper{"FTP", "SIP"},
 			Destinations: purelbv2.EgressDestinations{Include: []purelbv2.EgressDestination{{CIDRs: []string{"0.0.0.0/0"}}}}}},
 		Status: purelbv2.EgressStatus{SelectedPods: 1, Conditions: ready(metav1.ConditionFalse, "NoCapacity"),
 			Addresses: []purelbv2.EgressAddressStatus{{Address: viewV4All.String(), Family: "IPv4"}}}})
@@ -133,9 +134,10 @@ func viewClients(t *testing.T) *clients {
 		Spec: purelbv2.EgressNodeStateSpec{Slices: []purelbv2.EgressNodeSlice{
 			{Endpoints: v6ep, Address: viewV6.String(), Index: 2, State: "Draining", SliceSize: 4096}}},
 		Status: purelbv2.EgressNodeStateStatus{
-			Capability:    &purelbv2.EgressCapability{EgressCapable: true},
-			Conditions:    []metav1.Condition{{Type: "DatapathReady", Status: metav1.ConditionFalse, Reason: "ProgramFailed"}},
-			AddressFaults: []purelbv2.EgressAddressFault{{Address: viewV6.String(), Reason: "DuplicateAddress"}}}})
+			Capability: &purelbv2.EgressCapability{EgressCapable: true},
+			Conditions: []metav1.Condition{{Type: "DatapathReady", Status: metav1.ConditionFalse, Reason: "ProgramFailed"}},
+			AddressFaults: []purelbv2.EgressAddressFault{{Address: viewV6.String(), Reason: "DuplicateAddress"},
+				{Address: viewV4All.String(), Reason: "HelpersUnsupported", Message: "nf_nat_sip is not loaded"}}}})
 	return c
 }
 
@@ -179,7 +181,7 @@ func TestEgressInspect_Egress(t *testing.T) {
 	var out bytes.Buffer
 	renderEgressInspect(&out, r)
 	for _, want := range []string{
-		`Policy:\s+egress/shop/sftp`, `ServiceGroup:\s+default`, `FailurePolicy:\s+FailClosed`,
+		`Policy:\s+egress/shop/sftp`, `ServiceGroup:\s+default`, `FailurePolicy:\s+FailClosed`, `Helpers:\s+-\n`,
 		`Ready\s+True\s+Ready\s+msg Ready`,
 		`IPv6\s+2001:db8::10\s+pool v6\s+Hash\s+announcers n2\s+slices 2 active, 0 draining, 14 free of 16`,
 		`n2\s+2001:db8::10\s+ports 8192-12287\s+Draining`,
@@ -206,6 +208,8 @@ func TestEgressInspect_RedactedClusterEgress(t *testing.T) {
 	var out bytes.Buffer
 	renderEgressInspect(&out, r)
 	assert.Regexp(t, `IPv4\s+192\.0\.2\.20\s+pool -\s+-\s+announcers -\s+slices -`, out.String())
+	assert.Equal(t, []purelbv2.EgressHelper{"FTP", "SIP"}, r.Helpers)
+	assert.Regexp(t, `Helpers:\s+FTP,SIP\n`, out.String())
 
 	_, err = runEgressInspect(t.Context(), viewClients(t), "shop/none")
 	assert.ErrorContains(t, err, "no egress/shop/none")
@@ -217,13 +221,19 @@ func TestEgressNodes(t *testing.T) {
 	assert.Equal(t, []egressNodeRow{
 		{Node: "n1", Capable: "true", Stage: "Netfilter", Ready: "True", Slots: 2, Programmed: "v0.17.0", Lease: "live"},
 		{Node: "n2", Capable: "true", Stage: "Unprobed", Ready: "False", Lease: "lapsed",
-			Problems: []string{"DatapathReady=False ProgramFailed", "2001:db8::10 DuplicateAddress"}},
+			Problems: []string{"DatapathReady=False ProgramFailed", "2001:db8::10 DuplicateAddress", "192.0.2.20 HelpersUnsupported"},
+			Faults: []purelbv2.EgressAddressFault{{Address: viewV6.String(), Reason: "DuplicateAddress"},
+				{Address: viewV4All.String(), Reason: "HelpersUnsupported", Message: "nf_nat_sip is not loaded"}}},
 		{Node: "n3", Capable: "-", Stage: "-", Ready: "-", Lease: "lapsed"},
 	}, rows)
 	var out bytes.Buffer
 	renderEgressNodes(&out, rows)
 	assert.Regexp(t, `n1\s+true\s+Netfilter\s+True\s+2\s+v0\.17\.0\s+live\s+-`, out.String())
 	assert.Regexp(t, `n3\s+-\s+-\s+-\s+0\s+-\s+lapsed\s+-`, out.String())
+	assert.Regexp(t, `Address faults:\n\s+n2\s+2001:db8::10\s+DuplicateAddress\s+-\n\s+n2\s+192\.0\.2\.20\s+HelpersUnsupported\s+nf_nat_sip is not loaded\n`, out.String())
+	out.Reset()
+	renderEgressNodes(&out, rows[:1])
+	assert.NotContains(t, out.String(), "Address faults", "none: no section")
 }
 
 func TestPodView(t *testing.T) {

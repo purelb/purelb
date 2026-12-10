@@ -15,6 +15,7 @@
 package datapath
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -33,12 +34,14 @@ const (
 	ctaIPv6Src   = 3  // CTA_IP_V6_SRC
 )
 
-// CtFlow is one conntrack entry: its original source, and its attributes
-// as the kernel sent them, which delete it.
+// CtFlow is one conntrack entry: its original source, whether a helper's
+// expectation opened it, and its attributes as the kernel sent them, which
+// delete it.
 type CtFlow struct {
-	Src    netip.Addr
-	family uint8
-	attrs  []byte
+	Src      netip.Addr
+	Expected bool
+	family   uint8
+	attrs    []byte
 }
 
 // CtFlows lists the conntrack entries of both families whose mark field
@@ -62,6 +65,9 @@ func CtFlows(shift, v uint8) ([]CtFlow, error) {
 			continue
 		}
 		f.Src = origSrc(f.attrs)
+		if st := ctAttr(f.attrs, nl.CTA_STATUS); len(st) == 4 {
+			f.Expected = binary.BigEndian.Uint32(st)&ipsExpected != 0
+		}
 		out = append(out, f)
 	}
 	return out, nil

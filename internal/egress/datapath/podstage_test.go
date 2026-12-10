@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -282,15 +283,22 @@ func ctMarks(t *testing.T, h *host, src string) map[string]uint32 {
 // under shift), as routing sees them.
 func markProbe(t *testing.T, x *stageNet, src string, port uint16, v uint32, shift uint8) func() (all, marked uint64) {
 	t.Helper()
+	return markProbeOn(t, x, "probe", src, udpPort(port), v, shift)
+}
+
+// markProbeOn is markProbe for the forwarded packets from src that also
+// match l4, counted in its own table, name.
+func markProbeOn(t *testing.T, x *stageNet, name, src string, l4 []expr.Any, v uint32, shift uint8) func() (all, marked uint64) {
+	t.Helper()
 	// A fresh table: an earlier probe's counters are gone.
-	tbl := x.nft.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: "probe"})
+	tbl := x.nft.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: name})
 	x.nft.DelTable(tbl)
 	x.nft.AddTable(tbl)
 	ch := x.nft.AddChain(&nftables.Chain{Name: "fwd", Table: tbl, Type: nftables.ChainTypeFilter,
 		Hooknum: nftables.ChainHookForward, Priority: nftables.ChainPriorityRef(100)})
 	f := familyOf(netip.MustParseAddr(src))
 	match := cat(f.match(), f.saddr(1), []expr.Any{&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: netip.MustParseAddr(src).AsSlice()}},
-		udpPort(port))
+		l4)
 	for _, name := range []string{"all", "marked"} {
 		x.nft.AddObj(&nftables.NamedObj{Table: tbl, Name: name, Type: nftables.ObjTypeCounter, Obj: &expr.Counter{}})
 		e := match
@@ -592,6 +600,54 @@ func TestNetnsPodStage(t *testing.T) {
 	all, marked = probe()
 	assert.Equal(t, uint64(3), all)
 	assert.Equal(t, all, marked, "the field is cleared")
+	// The stage probe too: tagged, it is routed without its pod-set id, so a
+	// slot's rule with the same number never refuses it (a held slot's, before
+	// its address is placed: the probe read as Bypassed on a test cluster).
+	x.n.route(t, &netlink.Route{Dst: cidr("0.0.0.0/0"), Gw: net.ParseIP("10.0.2.2")})
+	x.n.route(t, &netlink.Route{Dst: cidr("::/0"), Gw: net.ParseIP("fd02::2")})
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		def := cidr("0.0.0.0/0")
+		if fam == netlink.FAMILY_V6 {
+			def = cidr("::/0")
+		}
+		x.n.route(t, &netlink.Route{Dst: def, Table: ProhibitTable, Type: unix.RTN_PROHIBIT, Family: fam})
+		mask := uint32(0xff00)
+		rule := netlink.NewRule()
+		rule.Family, rule.Priority, rule.Mark, rule.Mask, rule.Table = fam, PrefSlot, 10<<8, &mask, ProhibitTable
+		require.NoError(t, x.n.nl.RuleAdd(rule))
+	}
+	before, err := ProbeCounts(x.nft)
+	require.NoError(t, err)
+	// Unconnected, as the plugin sends it: a refusal's ICMP error mustn't
+	// fail the next write.
+	require.NoError(t, x.p.in(func() error {
+		conn, err := net.ListenUDP("udp", nil)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		for range 3 {
+			for _, to := range []netip.Addr{cnisock.ProbeV4, cnisock.ProbeV6} {
+				if _, err := conn.WriteToUDP([]byte("x"), &net.UDPAddr{IP: to.AsSlice(), Port: cnisock.ProbePort}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}))
+	for _, f := range []string{"4", "6"} {
+		var c map[string]ProbeCount
+		for end := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			c, err = ProbeCounts(x.nft)
+			require.NoError(t, err)
+			if c[f].Forwarded-before[f].Forwarded == 3 || time.Now().After(end) {
+				break
+			}
+		}
+		assert.Equal(t, ProbeCount{Seen: 3, Tagged: 3, Forwarded: 3},
+			ProbeCount{c[f].Seen - before[f].Seen, c[f].Tagged - before[f].Tagged, c[f].Forwarded - before[f].Forwarded},
+			"IPv%s: tagged, and forwarded past a refusing slot rule", f)
+	}
 
 	// A FailClosed pod on a mark node (Backstop): classified by its source
 	// address whatever its mark, and counted when it arrives without it
@@ -629,10 +685,6 @@ func TestNetnsPodStage(t *testing.T) {
 	assert.False(t, ok, "a map element deleted")
 }
 
-// TestNetnsPodStageHelper runs FTP's helper on a slot (D23): the PORT
-// command reaches the server rewritten to the egress address. Port 2121:
-// an nft-assigned helper runs on the port its rule names, and binding 21
-// needs CAP_NET_BIND_SERVICE.
 // A rewrite keeps the counts of the counters it still has, in both families;
 // SyncTable starts them from zero, for a new session; a rewrite with no table
 // to read from writes it.
@@ -811,15 +863,26 @@ func TestNetnsRewriteCountsThroughout(t *testing.T) {
 	assert.Zero(t, v6)
 }
 
+// TestNetnsPodStageHelper runs FTP's helper on a slot (D23), in both
+// families: the PORT or EPRT command reaches the server rewritten to the
+// egress address, and the data connection the server opens to it reaches
+// the pod, whose answers on it, in the reply direction, carry the slot, as
+// the slot's other packets do, so routing sends them where those go; the
+// server's packets on it keep the reply flag they arrived with, as
+// pl_announce writes it, so a reverse path check uses the reply table. Port
+// 2121: an nft-assigned helper runs on the port its rule names, and
+// binding 21 needs CAP_NET_BIND_SERVICE.
 func TestNetnsPodStageHelper(t *testing.T) {
 	netnsOrSkip(t)
 	x := newStageNet(t)
 	ftp := Helper{Name: "ftp", Proto: unix.IPPROTO_TCP, Port: 2121}
-	if why := HelperUsable(x.nft, "/sys/module", ftp, false); why != "" {
-		if os.Getenv("PURELB_NETNS_TESTS") == "required" && os.Getenv("EGRESS_HELPER_TESTS") == "required" {
-			t.Fatalf("FTP helper: %s", why)
+	for _, v6 := range []bool{false, true} {
+		if why := HelperUsable(x.nft, "/sys/module", ftp, v6); why != "" {
+			if os.Getenv("PURELB_NETNS_TESTS") == "required" && os.Getenv("EGRESS_HELPER_TESTS") == "required" {
+				t.Fatalf("FTP helper: %s", why)
+			}
+			t.Skipf("FTP helper: %s", why)
 		}
-		t.Skipf("FTP helper: %s", why)
 	}
 	assert.Equal(t, "the kernel's H.323 NAT is IPv4 only",
 		HelperUsable(x.nft, "/sys/module", Helper{Name: "Q.931", Proto: unix.IPPROTO_TCP, Port: 1720}, true))
@@ -832,7 +895,7 @@ func TestNetnsPodStageHelper(t *testing.T) {
 		return err
 	}))
 	t.Cleanup(func() { _ = ln.Close() })
-	// The server reports each connection's PORT command.
+	// The server reports each connection's PORT or EPRT command.
 	lines := make(chan string, 4)
 	go func() {
 		for {
@@ -846,19 +909,28 @@ func TestNetnsPodStageHelper(t *testing.T) {
 				if err != nil {
 					break
 				}
-				if strings.HasPrefix(line, "PORT") {
+				if strings.HasPrefix(line, "PORT") || strings.HasPrefix(line, "EPRT") {
 					lines <- strings.TrimSpace(line)
 				}
 			}
 			_ = c.Close()
 		}
 	}()
+	// Pod p asks for its data connection on its own address, port 20000,
+	// in each family, on the slot its policy gives that family.
+	fams := []struct {
+		server, pod, egress, cmd string
+		slot                     uint8
+	}{
+		{"10.0.2.2", "10.0.1.5", "10.9.9.9", "PORT 10,0,1,5,78,32", 1},
+		{"fd02::2", "fd01::5", "fd09::9", "EPRT |2|fd01::5|20000|", 2},
+	}
 	// The FTP helper parses a direction only from just after a line it
 	// saw end, never its first line: as FTP does, USER comes first, and
 	// PORT in a segment of its own.
-	port := func() string {
+	port := func(server, cmd string) string {
 		require.NoError(t, x.p.in(func() error {
-			c, err := net.DialTimeout("tcp", "10.0.2.2:2121", 5*time.Second)
+			c, err := net.DialTimeout("tcp", net.JoinHostPort(server, "2121"), 5*time.Second)
 			if err != nil {
 				return err
 			}
@@ -867,7 +939,7 @@ func TestNetnsPodStageHelper(t *testing.T) {
 				return err
 			}
 			time.Sleep(100 * time.Millisecond)
-			_, err = fmt.Fprintf(c, "PORT 10,0,1,5,78,32\r\n")
+			_, err = fmt.Fprintf(c, "%s\r\n", cmd)
 			return err
 		}))
 		select {
@@ -880,18 +952,110 @@ func TestNetnsPodStageHelper(t *testing.T) {
 
 	stage := testStage()
 	require.NoError(t, SyncTable(x.nft, Table{Pods: &stage}))
-	assert.Equal(t, "PORT 10,0,1,5,78,32", port(), "no helper: the payload is untouched")
-	s := stage.Slots[1]
-	s.Helpers = []Helper{ftp}
-	stage.Slots[1] = s
+	for _, f := range fams {
+		assert.Equal(t, f.cmd, port(f.server, f.cmd), "no helper: the payload is untouched")
+		s := stage.Slots[f.slot]
+		s.Helpers = []Helper{ftp}
+		stage.Slots[f.slot] = s
+	}
 	// Added by a rewrite, as the agent does, and rewritten again with it:
 	// a helper object is deleted and added by the same name in one
 	// transaction.
+	named := map[uint8]netip.AddrPort{}
 	for i := range 2 {
 		require.NoError(t, RewriteTable(x.nft, Table{Pods: &stage}))
 		ok, err := TableIntact(x.nft, Table{Pods: &stage})
 		require.NoError(t, err)
 		assert.True(t, ok, "intact with a helper object, rewrite %d", i)
-		assert.True(t, strings.HasPrefix(port(), "PORT 10,9,9,9,"), "the helper rewrote the PORT command, rewrite %d", i)
+		for _, f := range fams {
+			named[f.slot] = ftpNamed(t, port(f.server, f.cmd))
+			assert.Equal(t, f.egress, named[f.slot].Addr().String(), "the helper rewrote the command, rewrite %d", i)
+		}
 	}
+	// The dump reads the helper rules back, each with its slot.
+	uses, shift, err := TableHelpers(x.nft)
+	require.NoError(t, err)
+	assert.Equal(t, stage.MarkShift, shift)
+	assert.ElementsMatch(t, []HelperUse{{Name: "ftp", Proto: unix.IPPROTO_TCP, Port: 2121, Family: "4", Slot: 1},
+		{Name: "ftp", Proto: unix.IPPROTO_TCP, Port: 2121, Family: "6", Slot: 2}}, uses)
+
+	// The server's packets arrive flagged, as pl_announce flags those the
+	// tunnel or a pool interface brings.
+	x.n.attach(t, "ns", markProg(t, replyFlag), ebpf.AttachTCXIngress)
+	for _, f := range fams {
+		var data net.Listener
+		require.NoError(t, x.p.in(func() error {
+			var err error
+			data, err = net.Listen("tcp", net.JoinHostPort(f.pod, "20000"))
+			return err
+		}))
+		go func() {
+			if c, err := data.Accept(); err == nil {
+				_, _ = c.Write([]byte("data"))
+				_ = c.Close()
+			}
+		}()
+		probe := markProbeOn(t, x, "probe_pod", f.pod, cat(l4protoIs(unix.IPPROTO_TCP), sport(20000)), uint32(f.slot), 0)
+		far := markProbeOn(t, x, "probe_far", f.server, cat(l4protoIs(unix.IPPROTO_TCP), dport(1),
+			[]expr.Any{&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: be16(20000)}}), replyFlag, 0)
+		var got []byte
+		require.NoError(t, x.s.in(func() error {
+			d := net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(f.server)}}
+			c, err := d.Dial("tcp", named[f.slot].String())
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			got, err = io.ReadAll(c)
+			return err
+		}), "the data connection to %s", named[f.slot])
+		_ = data.Close()
+		assert.Equal(t, "data", string(got), "the helper brought the data connection to the pod")
+		all, marked := probe()
+		assert.NotZero(t, all, "the pod answered on the data connection")
+		assert.Equal(t, all, marked, "every answer of the pod's carries slot %d", f.slot)
+		all, marked = far()
+		assert.NotZero(t, all, "the server sent on the data connection")
+		assert.Equal(t, all, marked, "every packet of the server's keeps the reply flag")
+		// The dump counts it: the one flow the helper's expectation opened
+		// with the slot's mark, not the control connections.
+		var flows []CtFlow
+		require.NoError(t, x.n.in(func() error {
+			var err error
+			flows, err = CtFlows(shift, f.slot)
+			return err
+		}))
+		expected := 0
+		for _, fl := range flows {
+			if fl.Expected {
+				expected++
+			}
+		}
+		assert.Greater(t, len(flows), 1, "the control connections carry slot %d too", f.slot)
+		assert.Equal(t, 1, expected, "the data connection, opened from the expectation, with slot %d's mark", f.slot)
+	}
+}
+
+// ftpNamed is the address and port a PORT or EPRT command names.
+func ftpNamed(t *testing.T, line string) netip.AddrPort {
+	t.Helper()
+	if rest, ok := strings.CutPrefix(line, "PORT "); ok {
+		p := strings.Split(rest, ",")
+		require.Len(t, p, 6, line)
+		hi, err := strconv.Atoi(p[4])
+		require.NoError(t, err, line)
+		lo, err := strconv.Atoi(p[5])
+		require.NoError(t, err, line)
+		return netip.AddrPortFrom(netip.MustParseAddr(strings.Join(p[:4], ".")), uint16(hi*256+lo))
+	}
+	rest, ok := strings.CutPrefix(line, "EPRT ")
+	require.True(t, ok && rest != "", "not PORT or EPRT: %q", line)
+	f := strings.Split(rest, rest[:1])
+	require.Len(t, f, 5, line)
+	pt, err := strconv.Atoi(f[3])
+	require.NoError(t, err, line)
+	a, err := netip.ParseAddr(f[2])
+	require.NoError(t, err, line)
+	return netip.AddrPortFrom(a, uint16(pt))
 }

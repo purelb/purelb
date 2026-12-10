@@ -599,6 +599,7 @@ tests with `@pytest.mark.requires(...)`:
 | `power` | `--power-command` reports every node's power state (the egress crash cases) |
 | `egress` | the API serves the egress CRDs (the everything install; not `install-noegress` or `install-nobgp`) |
 | `kernel>=6.6` | every node's kernel has CVE-2025-40183 fixed: 6.6.113+, 6.12.54+, 6.17.4+ or 6.18+. Other series (6.8 among them) count as not fixed: a distribution backport can't be seen from the version |
+| `nat-helpers` | every node has `nf_nat_ftp` and `nf_nat_sip` loaded (`modprobe` them; nothing loads them on demand). It skips no test: without it, `test_every_usage_mode_leaves_from_its_address` runs its PerPod rows without conntrack helpers and leaves out its FTP and SIP checks. `--report` lists it with the other capabilities, so check it there |
 
 A missing capability skips, and the skip is listed at the end of the run.
 `--require multi-subnet,ipv6` turns those two into failures instead.

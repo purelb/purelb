@@ -36,7 +36,9 @@ type Report struct {
 	Nodes      []Node      `json:"nodes,omitempty"`
 	PodDevices []PodDevice `json:"podDevices,omitempty"`
 	Slots      []Slot      `json:"slots,omitempty"`
-	NATFlows   int         `json:"natFlows"`
+	// Helpers are the conntrack helpers the table runs.
+	Helpers  []Helper `json:"helpers,omitempty"`
+	NATFlows int      `json:"natFlows"`
 	// Reasons counts packets by reason, IPv4 then IPv6; zeros left out.
 	Reasons map[string][2]uint64 `json:"reasons,omitempty"`
 	Errors  []string             `json:"errors,omitempty"`
@@ -151,6 +153,22 @@ type Slot struct {
 	Address string `json:"address"`
 	First   uint16 `json:"first,omitempty"`
 	Last    uint16 `json:"last,omitempty"`
+	// Expected counts the conntrack entries a helper's expectation opened
+	// with this slot's mark (active FTP's data, SIP's media); read only
+	// for a slot that runs a helper.
+	Expected int `json:"expected,omitempty"`
+}
+
+// Helper is a conntrack helper the table runs: new flows of each of Slots
+// to Port run it.
+type Helper struct {
+	// Name is the kernel's helper name: ftp, sip, Q.931 or RAS.
+	Name  string `json:"name"`
+	Proto uint8  `json:"proto"`
+	Port  uint16 `json:"port"`
+	// Family is IPv4 or IPv6.
+	Family string  `json:"family"`
+	Slots  []uint8 `json:"slots"`
 }
 
 // NodeID is a node's id in the programs' maps: its name's FNV-1a hash, never 0.

@@ -18,10 +18,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"math/bits"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -138,8 +140,10 @@ const replyFlag = 0x80
 
 // podStage adds the pod-node stage's sets and chains:
 //
-//	classify  prerouting dstnat+10: a reply keeps pl_announce's flag; an
-//	          established flow gets its slot back from the ct mark; a
+//	classify  prerouting dstnat+10: a reply, and the far end's packet on
+//	          a helper's expected flow, keep pl_announce's flag; a
+//	          pod's reply on a helper's expected flow and an
+//	          established flow get their slot back from the ct mark; a
 //	          selected pod's new flow goes to its pod-set's chain; every
 //	          other exit clears the field
 //	helpers   prerouting dstnat+20: a slot's helpers (D23)
@@ -288,7 +292,10 @@ func (b *builder) podStage(p PodStage) error {
 
 	cl := b.chain("classify", filterHook(nftables.ChainHookPrerouting, -90))
 	for _, f := range nftFamilies {
-		b.rule(cl, cat(probeFlow(f), verdict(expr.VerdictReturn))...)
+		// Counted above with pl_pod_tag's mark; routed without it: a pod-set
+		// id is a slot's mark, and a slot's rule could refuse the probe (a
+		// held slot's, before its address is placed), which reads as Bypassed.
+		b.rule(cl, cat(probeFlow(f), m.set(0), verdict(expr.VerdictReturn))...)
 	}
 	if !p.SourceIP {
 		// FailClosed pods' new flows by source address, whatever their mark,
@@ -302,6 +309,14 @@ func (b *builder) podStage(p PodStage) error {
 		b.rule(cl, cat(m.load(), isZero(), m.loadCt(), isZero(), verdict(expr.VerdictReturn))...)
 	}
 	b.rule(cl, cat(ctDirection(1), m.load(), bitsSet(m, replyFlag), verdict(expr.VerdictReturn))...)
+	// A helper's expected flow, opened toward the pod (active FTP's data,
+	// SIP's media): the far end's packets keep pl_announce's flag, so the
+	// reverse path check of one the tunnel brought uses the reply table;
+	// the pod answers in the reply direction, and takes the slot its ct
+	// mark inherited from the master flow, so its packets leave from the
+	// holder.
+	b.rule(cl, cat(ctExpected(), m.load(), bitsSet(m, replyFlag), verdict(expr.VerdictReturn))...)
+	b.rule(cl, cat(ctDirection(1), ctExpected(), m.loadCt(), b.vmap("restore"))...)
 	b.rule(cl, cat(ctDirection(1), m.set(0), verdict(expr.VerdictReturn))...)
 	established := uint32(expr.CtStateBitESTABLISHED | expr.CtStateBitRELATED)
 	b.rule(cl, cat(ctState(established), m.loadCt(), b.vmap("restore"))...)
@@ -527,6 +542,19 @@ func bitsSet(m markField, v uint8) []expr.Any {
 	}
 }
 
+// ipsExpected is conntrack's IPS_EXPECTED status bit: the flow was opened
+// from a helper's expectation.
+const ipsExpected = 1
+
+// ctExpected matches a flow opened from a helper's expectation.
+func ctExpected() []expr.Any {
+	return []expr.Any{
+		&expr.Ct{Register: 1, Key: expr.CtKeySTATUS},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: ne32(ipsExpected), Xor: ne32(0)},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: ne32(0)},
+	}
+}
+
 func isZero() []expr.Any {
 	return []expr.Any{&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: ne32(0)}}
 }
@@ -642,6 +670,90 @@ func TableSlots(c *nftables.Conn) (map[uint8]SlotNAT, error) {
 		}
 	}
 	return out, nil
+}
+
+// HelperUse is one of the table's helper rules: new flows of slot Slot to
+// Port run helper Name (the kernel's name) in Family ("4" or "6").
+type HelperUse struct {
+	Name   string
+	Proto  uint8
+	Port   uint16
+	Family string
+	Slot   uint8
+}
+
+// TableHelpers reads the helper rules back from the table, and the shift
+// of the mark field they match: what runs on this node, for the dump. None
+// without the table or its helpers chain.
+func TableHelpers(c *nftables.Conn) ([]HelperUse, uint8, error) {
+	tbl, err := c.ListTableOfFamily(NftTable, nftables.TableFamilyINet)
+	if err != nil || tbl == nil {
+		// A missing table is an error from the kernel (ENOENT).
+		return nil, 0, nil
+	}
+	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
+	if err != nil {
+		return nil, 0, err
+	}
+	i := slices.IndexFunc(chains, func(ch *nftables.Chain) bool { return ch.Table.Name == NftTable && ch.Name == "helpers" })
+	if i < 0 {
+		return nil, 0, nil
+	}
+	rules, err := c.GetRules(tbl, chains[i])
+	if err != nil {
+		return nil, 0, err
+	}
+	var out []HelperUse
+	var shift uint8
+	for _, r := range rules {
+		// The rule as helpers writes it: the ct mark's field compared to the
+		// slot, the L4 protocol, the destination port, the helper object.
+		var u HelperUse
+		var slot bool
+		var last string
+		for _, e := range r.Exprs {
+			switch e := e.(type) {
+			case *expr.Ct:
+				last = ""
+				if e.Key == expr.CtKeyMARK {
+					last = "mark"
+				}
+			case *expr.Meta:
+				last = ""
+				if e.Key == expr.MetaKeyL4PROTO {
+					last = "proto"
+				}
+			case *expr.Payload:
+				last = ""
+				if e.Base == expr.PayloadBaseTransportHeader && e.Offset == 2 && e.Len == 2 {
+					last = "dport"
+				}
+			case *expr.Bitwise:
+				if last == "mark" && len(e.Mask) == 4 {
+					shift = uint8(bits.TrailingZeros32(binary.NativeEndian.Uint32(e.Mask)))
+				}
+			case *expr.Cmp:
+				switch {
+				case last == "mark" && len(e.Data) == 4:
+					u.Slot, slot = uint8(binary.NativeEndian.Uint32(e.Data)>>shift), true
+				case last == "proto" && len(e.Data) == 1:
+					u.Proto = e.Data[0]
+				case last == "dport" && len(e.Data) == 2:
+					u.Port = binary.BigEndian.Uint16(e.Data)
+				}
+				last = ""
+			case *expr.Objref:
+				// helperObj's name: name_proto_family.
+				name, rest, _ := strings.Cut(e.Name, "_")
+				_, fam, _ := strings.Cut(rest, "_")
+				u.Name, u.Family = name, fam
+			}
+		}
+		if slot && u.Name != "" {
+			out = append(out, u)
+		}
+	}
+	return out, shift, nil
 }
 
 func addrType(f nftFamily) nftables.SetDatatype {

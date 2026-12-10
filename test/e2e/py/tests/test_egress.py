@@ -1727,7 +1727,7 @@ def usage_dsts(u: Usage, env: Env) -> Dict[str, str]:
         {"IPv4": env.local_dst4, "IPv6": env.local_dst6}
 
 
-def usage_group(u: Usage, i: int, sub: topology.Subnet) -> dict:
+def usage_group(u: Usage, i: int, sub: topology.Subnet, helpers: bool = False) -> dict:
     """The row's ServiceGroup: two addresses of each of its families, enough
     for a Service and an Egress; no quarantine, so a rerun finds them free."""
     if u.pool == "external":
@@ -1747,11 +1747,13 @@ def usage_group(u: Usage, i: int, sub: topology.Subnet) -> dict:
         spec = {"remote": {k: v for k, v in pools.items() if {"v4pool": "IPv4", "v6pool": "IPv6"}[k] in u.families}}
     spec["egress"] = {"allowed": True, "affinityModes": ["Hash", "PerPod", "Inherit"], "allowSharedServiceAddress": True,
                       "sliceSize": 4096, "releaseQuarantine": "0s"}
+    if helpers:
+        spec["egress"]["helpers"] = HELPERS
     return {"apiVersion": "purelb.io/v2", "kind": "ServiceGroup",
             "metadata": {"name": usage_group_name(u), "namespace": "purelb-system"}, "spec": spec}
 
 
-def usage_policy(u: Usage, dsts: Dict[str, str]) -> dict:
+def usage_policy(u: Usage, dsts: Dict[str, str], helpers: bool = False) -> dict:
     spec: dict = {"destinations": {"include": [{"cidrs": [f"{dsts[f]}/{32 if f == 'IPv4' else 128}" for f in u.families]}]}}
     if u.shape == "inherit":
         spec["serviceRef"] = {"name": f"u-{u.name}"}
@@ -1762,6 +1764,8 @@ def usage_policy(u: Usage, dsts: Dict[str, str]) -> dict:
         spec["ipFamilyPolicy"] = "SingleStack" if u.families == V4 else "PreferDualStack"
     if u.shape == "perpod":
         spec["affinity"] = {"mode": "PerPod", "identity": "StatefulSetOrdinal"}
+        if helpers:
+            spec["helpers"] = HELPERS
     return {"apiVersion": "purelb.io/v2", "kind": "Egress", "metadata": {"name": f"u-{u.name}", "namespace": NS}, "spec": spec}
 
 
@@ -1797,6 +1801,285 @@ def usage_address_ready(cluster: Cluster, u: Usage) -> Optional[Dict[str, str]]:
     return got if any(p.status.phase == "Running" for p in pods) else None
 
 
+# The conntrack helpers the usage rows run where the nodes can (D23).
+# H.323's is left out: nothing at hand speaks it.
+HELPERS = ["FTP", "SIP"]
+HELPER_RTP_PORT = 41000  # the pod's first RTP port; one per row and family
+
+# On the router: an FTP server (active mode only) on port 21 and a SIP
+# listener on UDP 5060, on each address in argv[3:], until argv[2] sessions
+# are done or argv[1] seconds pass. One JSON line per session: the address
+# the client came from and the one its payload named (rewritten by the
+# helper), and whether the related flow (FTP's data connection, SIP's RTP)
+# went; for SIP, where the pod's RTP answer came from. Each related flow
+# leaves from the address the client reached, as the helper's expectation
+# names it.
+HELPER_PEER = r'''
+import json, re, socket, sys, threading, time
+
+secs, want, addrs = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+lock, done, count = threading.Lock(), threading.Event(), [0]
+
+
+def out(rec):
+    with lock:
+        print(json.dumps(rec), flush=True)
+        count[0] += 1
+        if count[0] >= want:
+            done.set()
+
+
+def fam(a):
+    return socket.AF_INET6 if ":" in a else socket.AF_INET
+
+
+def ftp(conn, local):
+    rec = {"proto": "ftp", "local": local, "peer": conn.getpeername()[0]}
+    port = None
+    send = lambda s: conn.sendall((s + "\r\n").encode())
+    try:
+        send("220 ready")
+        for line in conn.makefile("rb"):
+            verb, _, arg = line.decode().strip().partition(" ")
+            verb = verb.upper()
+            if verb in ("USER", "PASS", "TYPE"):
+                send({"USER": "331 ok", "PASS": "230 ok", "TYPE": "200 ok"}[verb])
+            elif verb == "PORT":
+                p = arg.split(",")
+                port = (".".join(p[:4]), int(p[4]) * 256 + int(p[5]))
+                rec["named"] = port[0]
+                send("200 ok")
+            elif verb == "EPRT":
+                _, _, a, pt, _ = arg.split(arg[0])
+                port = (a, int(pt))
+                rec["named"] = a
+                send("200 ok")
+            elif verb == "RETR" and port:
+                send("150 here")
+                try:
+                    d = socket.socket(fam(local))
+                    d.settimeout(10)
+                    d.bind((local, 0))
+                    d.connect(port)
+                    d.sendall(b"helper-data\r\n")
+                    d.close()
+                    rec["related"] = "sent"
+                    send("226 done")
+                except OSError as e:
+                    rec["related"] = str(e)
+                    send("425 " + str(e))
+            elif verb == "QUIT":
+                send("221 bye")
+                break
+            else:
+                send("502 no")
+    except OSError as e:
+        rec["error"] = str(e)
+    conn.close()
+    out(rec)
+
+
+def ftp_listen(a):
+    s = socket.socket(fam(a))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((a, 21))
+    s.listen(8)
+    s.settimeout(1)
+    while time.time() < end and not done.is_set():
+        try:
+            c, _ = s.accept()
+        except socket.timeout:
+            continue
+        threading.Thread(target=ftp, args=(c, a), daemon=True).start()
+
+
+def sip_listen(a):
+    s = socket.socket(fam(a), socket.SOCK_DGRAM)
+    s.bind((a, 5060))
+    s.settimeout(1)
+    while time.time() < end and not done.is_set():
+        try:
+            data, src = s.recvfrom(4096)
+        except socket.timeout:
+            continue
+        text = data.decode(errors="replace")
+        c = re.search(r"^c=IN IP[46] (\S+)", text, re.M)
+        m = re.search(r"^m=audio (\d+)", text, re.M)
+        via = re.search(r"^Via: SIP/2\.0/UDP (\[[^\]]+\]|[^:;\s]+)", text, re.M)
+        rec = {"proto": "sip", "local": a, "peer": src[0], "named": c and c.group(1), "via": via and via.group(1).strip("[]")}
+        if c and m:
+            r = socket.socket(fam(a), socket.SOCK_DGRAM)
+            r.bind((a, 0))
+            r.settimeout(10)
+            r.sendto(b"helper-rtp", (c.group(1), int(m.group(1))))
+            rec["related"] = "sent"
+            try:
+                rec["back"] = r.recvfrom(100)[1][0]
+            except socket.timeout:
+                rec["back"] = None
+            r.close()
+        out(rec)
+
+
+end = time.time() + secs
+threads = [threading.Thread(target=f, args=(a,), daemon=True) for a in addrs for f in (ftp_listen, sip_listen)]
+for t in threads:
+    t.start()
+print(json.dumps({"serving": addrs}), flush=True)
+for t in threads:
+    t.join()
+'''
+
+# In the pod: argv[1] ftp or sip, argv[2] the peer, argv[3] the pod's own
+# address in that family, argv[4] its RTP port. FTP: an active-mode RETR,
+# whose PORT or EPRT names the pod's address. SIP: an INVITE whose SDP
+# names the pod's address and RTP port; the RTP that comes is answered on
+# the same socket, as symmetric RTP does. Prints "GOT <data>" or "NONE <why>".
+HELPER_CLIENT = r'''
+import ftplib, socket, sys
+
+kind, peer, me, rport = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+v6 = ":" in peer
+try:
+    if kind == "ftp":
+        f = ftplib.FTP(timeout=15)
+        f.connect(peer, 21)
+        f.login("u", "p")
+        f.set_pasv(False)
+        got = []
+        f.retrlines("RETR x", got.append)
+        f.quit()
+        print("GOT", " ".join(got))
+    else:
+        fam = socket.AF_INET6 if v6 else socket.AF_INET
+        rtp = socket.socket(fam, socket.SOCK_DGRAM)
+        rtp.bind((me, rport))
+        rtp.settimeout(10)
+        sig = socket.socket(fam, socket.SOCK_DGRAM)
+        sig.bind((me, 0))
+        sport = sig.getsockname()[1]
+        ip, host, dst = ("IP6", f"[{me}]", f"[{peer}]") if v6 else ("IP4", me, peer)
+        sdp = f"v=0\r\no=- 1 1 IN {ip} {me}\r\ns=-\r\nc=IN {ip} {me}\r\nt=0 0\r\nm=audio {rport} RTP/AVP 0\r\n"
+        msg = (f"INVITE sip:t@{dst} SIP/2.0\r\nVia: SIP/2.0/UDP {host}:{sport};branch=z9hG4bK1\r\n"
+               f"Max-Forwards: 70\r\nFrom: <sip:p@{host}>;tag=1\r\nTo: <sip:t@{dst}>\r\nCall-ID: {rport}@{host}\r\n"
+               f"CSeq: 1 INVITE\r\nContact: <sip:p@{host}:{sport}>\r\nContent-Type: application/sdp\r\n"
+               f"Content-Length: {len(sdp)}\r\n\r\n{sdp}")
+        sig.sendto(msg.encode(), (peer, 5060))
+        data, src = rtp.recvfrom(100)
+        rtp.sendto(b"helper-rtp-back", src)
+        print("GOT", data.decode())
+except Exception as e:  # noqa: BLE001 - the harness reads the line
+    print("NONE", type(e).__name__, e)
+'''
+
+
+def same_ip(a: Optional[str], b: str) -> bool:
+    """a and b name one address (nf_nat_ftp writes an EPRT address in full)."""
+    try:
+        return a is not None and ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return False
+
+
+def pod_ip(pod, fam: str) -> str:  # noqa: ANN001
+    return next(p.ip for p in pod.status.pod_ips if (":" in p.ip) == (fam == "IPv6"))
+
+
+def helper_checks(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env, rows: List[Usage],
+                  pods: Dict[Usage, client.V1Pod], addrs: Dict[Usage, Dict[str, str]]) -> None:
+    """The PerPod rows' FTP and SIP helpers, in each of a row's families: the
+    pod's node has the helpers' ct helper objects; the router sees the
+    egress address in the payload the helper rewrote (FTP's PORT or EPRT,
+    SIP's SDP and Via), and opens the related flow to it, which reaches the
+    pod; the pod's answers on that flow leave its node as the slot's other
+    packets do, through the tunnel when the node doesn't hold the address,
+    and the router sees them come from the address. A helper needs PerPod,
+    and the group must list it."""
+    failures: List[str] = []
+    want = {"IPv4": {("ftp", "tcp", "ip"), ("sip", "udp", "ip"), ("sip", "tcp", "ip")},
+            "IPv6": {("ftp", "tcp", "ip6"), ("sip", "udp", "ip6"), ("sip", "tcp", "ip6")}}
+    for node in sorted({pods[u].spec.node_name for u in rows}):
+        table = ssh(node_ips[node], "sudo nft list table inet purelb_egress", check=False)
+        have = set(re.findall(r'ct helper \S+ \{\s*type "(\w+)" protocol (\w+)\s*l3proto (\w+)', table))
+        for u in rows:
+            if pods[u].spec.node_name == node:
+                for fam in u.families:
+                    if not want[fam] <= have:
+                        failures.append(f"{u.name}: {node}'s ct helpers {sorted(have)} lack {sorted(want[fam] - have)}")
+
+    sessions = [(u, fam) for u in rows for fam in u.families]
+    dsts = sorted({usage_dsts(u, env)[fam] for u, fam in sessions})
+    secs = 60 * len(sessions)
+    peer = in_background(lambda: ssh(
+        router.host, f"sudo timeout {secs + 20} python3 - {secs} {2 * len(sessions)} {' '.join(dsts)} 2>&1 <<'PY'\n{HELPER_PEER}\nPY",
+        timeout=secs + 60, check=False), wait=secs + 90)
+    time.sleep(3)
+    for i, (u, fam) in enumerate(sessions):
+        pod, a, dst = pods[u], addrs[u][fam], usage_dsts(u, env)[fam]
+        node, me, rport = pod.spec.node_name, pod_ip(pod, fam), HELPER_RTP_PORT + 2 * i
+        tunnel = node not in announcers(cluster, a)
+        # The pod's answers on the related flows: its SYN-ACK, its RTP.
+        synack = "tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)" if fam == "IPv4" \
+            else "ip6[6] == 6 and ip6[53] & 0x12 == 0x12"
+        with Router(node_ips[node]).capture("any", f"src host {a} and (({synack}) or udp src port {rport})",
+                                            seconds=90) as cap:
+            for kind in ("ftp", "sip"):
+                got = pod_exec(cluster, pod.metadata.name,
+                               f"python3 -c {shlex.quote(HELPER_CLIENT)} {kind} {dst} {me} {rport}", timeout=60)
+                if not got.startswith("GOT "):
+                    failures.append(f"{u.name} {fam} {kind}: the related flow never reached the pod: {got.strip()}")
+            time.sleep(1)
+        outs = {ln.split()[1] for ln in cap.lines if len(ln.split()) > 2 and ln.split()[2] == "Out"}
+        print(f"{u.name} {fam}: helpers, pod on {node} ({'tunnel' if tunnel else 'holder'}), its answers left by {sorted(outs)}")
+        if not outs:
+            failures.append(f"{u.name} {fam}: no answer of the pod's from {a} left {node}: {cap.lines}")
+        elif tunnel and outs != {TUNNEL}:
+            failures.append(f"{u.name} {fam}: {node} doesn't hold {a}, but the pod's answers left by {sorted(outs)}")
+        elif not tunnel and TUNNEL in outs:
+            failures.append(f"{u.name} {fam}: {node} holds {a}, but the pod's answers went into the tunnel")
+
+    seen = [json.loads(ln) for ln in peer().splitlines() if ln.startswith("{")]
+    for u, fam in sessions:
+        a = addrs[u][fam]
+        for kind in ("ftp", "sip"):
+            rec = next((r for r in seen if r.get("proto") == kind and same_ip(r.get("peer"), a)), None)
+            if rec is None:
+                failures.append(f"{u.name} {fam} {kind}: the router saw no session from {a}: {seen}")
+                continue
+            if not same_ip(rec.get("named"), a):
+                failures.append(f"{u.name} {fam} {kind}: the payload named {rec.get('named')}, not {a}: the helper didn't rewrite it")
+            if rec.get("related") != "sent":
+                failures.append(f"{u.name} {fam} {kind}: the router couldn't open the related flow: {rec}")
+            if kind == "sip" and not (same_ip(rec.get("via"), a) and same_ip(rec.get("back"), a)):
+                failures.append(f"{u.name} {fam} sip: Via {rec.get('via')}, RTP answer from {rec.get('back')}; want {a} for both")
+
+    # Refused: a helper on a Hash policy, and one the group doesn't list.
+    group = usage_group_name(rows[0])
+    refused = {"u-helpers-hash": ({}, ["FTP"], "HelpersRequirePerPod"),
+               "u-helpers-unlisted": ({"affinity": {"mode": "PerPod", "identity": "StatefulSetOrdinal"}}, ["H323"],
+                                      "FeatureNotAllowed")}
+    try:
+        for name, (extra, helpers, _) in refused.items():
+            body = egress_body(name, group, [f"{env.local_dst4}/32"])
+            body["spec"]["podSelector"]["matchLabels"] = {"usage": name}
+            body["spec"].update(extra, helpers=helpers)
+            cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", body)
+        for name, (_, _, reason) in refused.items():
+            try:
+                wait_until(lambda name=name, reason=reason: policy_condition(cluster, name, "Contained") == ("False", reason),
+                           timeout=60, interval=2, description=f"{name}: Contained=False {reason}")
+            except Exception:
+                failures.append(f"{name}: {policy(cluster, name).get('status', {}).get('conditions')}")
+    finally:
+        for name in refused:
+            try:
+                cluster.custom.delete_namespaced_custom_object(GROUP, VERSION, NS, "egresses", name)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+    assert not failures, "\n".join(failures)
+
+
 @pytest.fixture
 def remote_sidecar(cluster: Cluster, sidecar: Dict[str, str]):  # noqa: F811
     """A second sidecar for the external pool announced remotely: the first's
@@ -1815,9 +2098,11 @@ def remote_sidecar(cluster: Cluster, sidecar: Dict[str, str]):  # noqa: F811
 
 
 @pytest.fixture
-def usages(cluster: Cluster, env: Env, remote_sidecar: None):
+def usages(cluster: Cluster, env: Env, remote_sidecar: None, capabilities: Dict[str, bool]):
     """Every usage row up at once: one at a time, each would wait out its
-    predecessor's drain."""
+    predecessor's drain. Where the nodes can run the conntrack helpers, the
+    groups allow them and the PerPod rows run them."""
+    helpers = capabilities["nat-helpers"]
     def gone() -> bool:
         items = cluster.custom.list_namespaced_custom_object(GROUP, VERSION, NS, "egresses")["items"]
         return not [e for e in items if e["metadata"]["name"].startswith("u-")]
@@ -1827,12 +2112,13 @@ def usages(cluster: Cluster, env: Env, remote_sidecar: None):
         for i, u in enumerate(USAGES):
             # External rows share a group; applying it again can race the allocator's status write.
             if usage_group_name(u) not in applied:
-                cluster.apply_cr(usage_group(u, i, env.sub))
+                cluster.apply_cr(usage_group(u, i, env.sub, helpers))
                 applied.add(usage_group_name(u))
             if u.shape in ("separate", "inherit"):
                 cluster.core.create_namespaced_service(NS, usage_service(u))
             usage_workload(cluster, u)
-            cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses", usage_policy(u, usage_dsts(u, env)))
+            cluster.custom.create_namespaced_custom_object(GROUP, VERSION, NS, "egresses",
+                                                           usage_policy(u, usage_dsts(u, env), helpers))
         yield USAGES
     finally:
         for u in USAGES:
@@ -1855,11 +2141,13 @@ def usages(cluster: Cluster, env: Env, remote_sidecar: None):
 
 
 def test_every_usage_mode_leaves_from_its_address(cluster: Cluster, node_ips: Dict[str, str], router: Router, env: Env,
-                                                  usages: List[Usage], agent_metrics) -> None:
+                                                  usages: List[Usage], agent_metrics, capabilities: Dict[str, bool]) -> None:
     """Each row's pod leaves from its policy's address, in each of the row's
     families, in its node's slice where it has one; the address is held as the
     pool type says (one holder; every node, and the router has the route);
-    the traffic is counted, and a dedicated address's placement is logged."""
+    the traffic is counted, and a dedicated address's placement is logged.
+    Where the nodes can run them, the PerPod rows' conntrack helpers work
+    (helper_checks)."""
     addrs = {}
     for u in usages:
         try:
@@ -1974,6 +2262,9 @@ def test_every_usage_mode_leaves_from_its_address(cluster: Cluster, node_ips: Di
                 if router.route(host) is None:
                     failures.append(f"{u.name}: no route to the Service's {host} at the router")
     assert not failures, "\n".join(failures)
+
+    if capabilities["nat-helpers"]:
+        helper_checks(cluster, node_ips, router, env, [u for u in usages if u.shape == "perpod"], pods, addrs)
 
     # An external IPAM giving an address out twice: its state is per group, so
     # another group over the same sidecar is handed the first addresses again.
