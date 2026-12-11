@@ -226,6 +226,10 @@ func (c *controller) setBalancer(svc *v1.Service, _ []*discoveryv1.EndpointSlice
 	// so this is a cheap no-op in steady state.
 	if multiPool {
 		if len(svc.Status.LoadBalancer.Ingress) > 0 && svc.Annotations[purelbv2.BrandAnnotation] == purelbv2.Brand {
+			// Populate first, as Allocate does: after a pool rebuild the
+			// new pools know only what has been replayed into them, and an
+			// address another Service or an egress holds would look free.
+			c.ips.populateFromExisting(st)
 			if err := c.ips.NotifyExisting(pools, svc); err != nil {
 				logging.Info(l, "op", "notifyExisting", "error", err, "ingress", svc.Status.LoadBalancer.Ingress)
 			}

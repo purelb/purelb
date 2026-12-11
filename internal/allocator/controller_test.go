@@ -15,6 +15,7 @@ package allocator
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"testing"
 
@@ -821,6 +822,43 @@ func TestIncrementalMultiPoolViaSetBalancer(t *testing.T) {
 	// Next SetBalancer should pick up the 3rd IP
 	assert.Equal(t, k8s.SyncStateSuccess, c.SetBalancer(svc, nil))
 	assert.Equal(t, 3, len(svc.Status.LoadBalancer.Ingress), "incremental: should now have 3 IPs")
+}
+
+// After a pool rebuild, an existing multi-pool Service missing a range
+// must not be given an address egress holds there: its incremental
+// allocation populates the new pools first, as Allocate does.
+func TestIncrementalMultiPoolAfterRebuildKeepsEgressAddresses(t *testing.T) {
+	c, _ := newMultiPoolController(t,
+		[]purelbv2.AddressPool{
+			{Pool: "192.168.1.1/32", Subnet: "192.168.1.0/24"},
+			{Pool: "192.168.2.1/32", Subnet: "192.168.2.0/24"},
+		},
+		[]purelbv2.AddressPool{
+			{Pool: "fd00:1::1/128", Subnet: "fd00:1::/64"},
+			{Pool: "fd00:2::1/128", Subnet: "fd00:2::/64"},
+		},
+		[]string{"192.168.1.0/24", "192.168.2.0/24", "fd00:1::/64", "fd00:2::/64"},
+	)
+
+	// The Service got the second subnet's addresses while egress held
+	// the first's.
+	svc := multiPoolSvc("svc1")
+	svc.Spec.IPFamilies = []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol}
+	svc.Annotations[purelbv2.BrandAnnotation] = purelbv2.Brand
+	svc.Annotations[purelbv2.PoolAnnotation] = defaultPoolName
+	for _, ip := range []string{"192.168.2.1", "fd00:2::1"} {
+		svc.Status.LoadBalancer.Ingress = append(svc.Status.LoadBalancer.Ingress, v1.LoadBalancerIngress{IP: ip})
+	}
+	c.ips.SetListServices(func() []v1.Service { return []v1.Service{*svc.DeepCopy()} })
+	c.ips.egress = &fakeEgressHook{replay: func(record func(string, string, []net.IP, bool) error) {
+		assert.NoError(t, record(defaultPoolName, "egress:Egress:ns1:e1",
+			[]net.IP{net.ParseIP("192.168.1.1"), net.ParseIP("fd00:1::1")}, false),
+			"egress replay must find its addresses free")
+	}}
+
+	assert.Equal(t, k8s.SyncStateSuccess, c.SetBalancer(svc, nil))
+	assert.ElementsMatch(t, []string{"192.168.2.1", "fd00:2::1"}, ingressAddresses(svc),
+		"the Service must not take the egress addresses")
 }
 
 func TestReEvaluateAnnotationCleared(t *testing.T) {
