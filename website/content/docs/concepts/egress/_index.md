@@ -158,8 +158,10 @@ A selected pod must not send anything before its egress is ready, or its first p
 
 The policy's `failurePolicy` decides what happens while egress isn't ready:
 
-- `FailClosed` (the default) drops the pod's traffic leaving the cluster. A pod doesn't start on a node that can't run egress.
-- `FailOpen` lets it leave from the pod's own address.
+- `FailClosed` (the default) drops the pod's connections to the destinations its policy takes. Its other traffic is never held. A pod doesn't start on a node that can't run egress.
+- `FailOpen` lets those connections leave as they would without egress.
+
+[When egress isn't ready]({{< relref "/docs/configuration/egress-policies#when-egress-isnt-ready" >}}) has the details, including a policy with no address in a family.
 
 A policy created for pods that are already running applies to them too; nothing needs restarting. (On Cilium's netkit mode the agent can't probe for a running pod, so a running pod a `FailClosed` policy selects is held until a selected pod starts on that node: see [CNIs]({{< relref "/docs/configuration/egress-cnis" >}}).)
 

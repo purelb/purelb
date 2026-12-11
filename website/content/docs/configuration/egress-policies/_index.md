@@ -57,20 +57,134 @@ Pods on the host network are never selected. A policy lists the pods it matches 
 
 ### Choosing traffic
 
-`destinations` says which traffic leaves from the egress address. A destination matching an `include` entry and no `exclude` entry uses egress. Each entry has `cidrs` and, optionally, `ports` (a `protocol` of `TCP`, `UDP` or `SCTP`, a `port`, and an `endPort` for a range); without `ports`, every protocol and port matches.
+`destinations` decides which of the selected pods' connections leave from the egress address. A connection the policy takes leaves from its address. A connection it doesn't take is **not dropped**: it leaves exactly as it would without egress, through the CNI's normal path, which usually translates it to the node's address.
+
+A connection is the policy's when its destination matches an `include` entry and no `exclude` entry. This policy takes everything except one network:
 
 ```yaml
   destinations:
     include:
     - cidrs: ["0.0.0.0/0", "::/0"]
     exclude:
-    - cidrs: ["198.51.100.0/24"]
+    - cidrs: ["198.51.100.0/24", "2001:db8:100::/64"]
+```
+
+#### Writing an entry
+
+`include` (required) and `exclude` are lists of entries:
+
+Field | What it does
+------|-------------
+`cidrs` | The destination networks, at most 64. Prefixes only: one host is `/32` or `/128`, and a bare address is refused (`cidrs must be CIDRs`).
+`ports` | Optional, at most 32. Without it, every protocol and port matches, ICMP included.
+`ports[].protocol` | `TCP` (the default), `UDP` or `SCTP`.
+`ports[].port`, `ports[].endPort` | A destination port, or the range `port` to `endPort`.
+
+- **`protocol` defaults to `TCP`.** `{port: 53}` is TCP port 53 only; DNS over UDP needs its own `{protocol: UDP, port: 53}`.
+- **An entry with `ports` matches only the protocols it lists.** ICMP never matches an entry that has `ports`.
+- **Each family is listed on its own.** `0.0.0.0/0` covers no IPv6 traffic; add `::/0`.
+- **Limits:** 1 to 32 `include` entries and up to 32 `exclude` entries.
+
+Everything except your own DNS servers, over TCP and UDP:
+
+```yaml
+  destinations:
+    include:
+    - cidrs: ["0.0.0.0/0", "::/0"]
+    exclude:
+    - cidrs: ["198.51.100.53/32", "2001:db8:100::53/128"]
       ports:
       - protocol: UDP
         port: 53
+      - protocol: TCP
+        port: 53
 ```
 
-Destinations inside the cluster (pods, Services, nodes and the API server) never use egress. Traffic a policy doesn't cover takes the CNI's normal path, usually leaving from the node's own address.
+Only a partner's media ports:
+
+```yaml
+  destinations:
+    include:
+    - cidrs: ["203.0.113.0/24"]
+      ports:
+      - protocol: UDP
+        port: 10000
+        endPort: 20000
+```
+
+#### What exclude means
+
+`exclude` takes a destination out of **this policy**. It doesn't drop the traffic, and it doesn't keep other policies away from it:
+
+- If another policy selecting the same pod covers the destination, that policy may take it. A pod's policies are tried in rank order (see [Overlapping policies](#overlapping-policies)), and the first that includes the destination and doesn't exclude it supplies the address.
+- If no policy takes it, the connection leaves as it would without egress.
+
+Here a policy takes everything except TCP port 8081 at the far end, `203.0.113.10`. A connection to port 8080 leaves from the egress address; one to port 8081 leaves from the node's address, `192.0.2.103`, after the CNI's translation:
+
+```yaml
+  destinations:
+    include:
+    - cidrs: ["0.0.0.0/0", "::/0"]
+    exclude:
+    - cidrs: ["203.0.113.10/32", "2001:db8:ffff::10/128"]
+      ports:
+      - port: 8081
+```
+
+```
+$ kubectl purelb egress trace shop/egress-pod-797bdd445c-gxkw9 --dst 203.0.113.10:8080/tcp
+Pod:          shop/egress-pod-797bdd445c-gxkw9 on node-3
+Destination:  203.0.113.10:8080/TCP
+Policy:       egress/shop/everything-but-8081, priority 0: covers this destination
+Winner:       egress/shop/everything-but-8081 (failurePolicy FailClosed)
+Address:      192.0.2.11 ports 4096-8191 (Active)
+Stage:        Netfilter
+Holders:      node-2
+Route:        tunnel
+
+$ kubectl purelb egress trace shop/egress-pod-797bdd445c-gxkw9 --dst 203.0.113.10:8081/tcp
+Pod:          shop/egress-pod-797bdd445c-gxkw9 on node-3
+Destination:  203.0.113.10:8081/TCP
+Policy:       egress/shop/everything-but-8081, priority 0: doesn't cover this destination
+Note:         no policy covers this flow: it takes the CNI's normal path
+```
+
+`kubectl purelb egress trace` answers this for any pod and destination: which policies cover it, which one wins, and the address and slice it leaves from.
+
+With two policies, the lower-ranked one takes what the higher one excludes. Here `internet` (priority 10) excludes the far end, and `partner` (priority 0) includes only the far end:
+
+```
+$ kubectl purelb egress trace shop/egress-pod-797bdd445c-gxkw9 --dst 203.0.113.10:8080/tcp
+Pod:          shop/egress-pod-797bdd445c-gxkw9 on node-3
+Destination:  203.0.113.10:8080/TCP
+Policy:       egress/shop/internet, priority 10: doesn't cover this destination
+Policy:       egress/shop/partner, priority 0: covers this destination
+Winner:       egress/shop/partner (failurePolicy FailClosed)
+Address:      192.0.2.12 ports 4096-8191 (Active)
+Stage:        Netfilter
+Holders:      node-1
+Route:        tunnel
+```
+
+`partner` reports `PolicyEffective=False PartiallyOutranked` here even though it takes the far end's traffic: the check behind that condition compares `include` networks only, and ignores excludes and ports.
+
+#### What egress never takes
+
+Whatever `include` says, these connections leave as they would without egress:
+
+- **Connections into the pod.** Only connections the pod opens are classified. Replies to a LoadBalancer's clients, or to any other connection into the pod, keep their addresses.
+- **Destinations inside the cluster:** every node's pod CIDRs, the Service CIDRs, every node's InternalIP and ExternalIP, the API server's addresses, the node's own addresses, and the pod routes the node has through other nodes. Also link-local, multicast and broadcast, and the LBNodeAgent's `excludedNetworks` and `podNetworks` (see [Node Settings]({{< relref "/docs/configuration/lbnodeagent#node-settings" >}})).
+- **A family the policy has no address in.** A `SingleStack` policy that includes `::/0` doesn't take IPv6; nor does a policy whose address in a family isn't allocated (see [When egress isn't ready](#when-egress-isnt-ready)).
+
+The nodes' subnets aren't cluster networks: only the nodes' own addresses are. Other hosts on those subnets, such as a router, a storage server or a DNS server, are egress destinations when an `include` covers them. Exclude them in the policy, or add them to the LBNodeAgent's `excludedNetworks` to keep them out of every policy on those nodes.
+
+#### Protocols
+
+A `Hash` address shares its ports between nodes, so it carries only TCP, UDP, SCTP and ICMP echo (ping). A connection in another protocol to a destination the policy takes is dropped under `FailClosed`, and leaves as it would without egress under `FailOpen`. A `PerPod` address carries every protocol. To keep such traffic working on a `Hash` policy, exclude its destinations.
+
+#### Changing destinations
+
+A change applies to new connections. A connection that was already open keeps the address it started with until it closes.
 
 ### Choosing the address
 
@@ -97,10 +211,14 @@ On a `Hash` address:
 
 ### When egress isn't ready
 
-`failurePolicy` decides what a selected pod's traffic does while its egress isn't ready:
+`failurePolicy` decides what happens to the connections a policy takes, in a family where it has an address, while this node's slice of that address isn't active yet:
 
-- `FailClosed` (default) drops its traffic leaving the cluster.
-- `FailOpen` lets it leave from the pod's own address.
+- `FailClosed` (default) drops them until the slice is active.
+- `FailOpen` lets them leave as they would without egress.
+
+Either way, connections to destinations the policy doesn't take are never held.
+
+A policy applies only in the families it has an address in. While it has none in a family, for example `Allocated=False` because a pinned address isn't in the group's pool, its pods' traffic in that family leaves as it would without egress, under `FailClosed` too. Check that a policy is `Ready` before relying on it.
 
 When a selected pod starts, the CNI plugin waits up to 25 seconds for its slice before letting it start. A `FailClosed` pod doesn't start at all on a node that can't run egress, or while a node's first selected pods wait for its eBPF stage: the CNI plugin fails its ADD and kubelet retries.
 
