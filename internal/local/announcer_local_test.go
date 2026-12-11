@@ -102,74 +102,88 @@ func lbSvc(ips ...string) *v1.Service {
 	return svc
 }
 
-func TestClaimAnnounceSlot(t *testing.T) {
-	const key = "purelb.io/announcing-IPv4"
+// TestReconcileSlots covers the one place that writes this node's
+// announcing-* entries: they are rebuilt from slots on every sync, whatever
+// the annotation said before.
+func TestReconcileSlots(t *testing.T) {
+	const nsName = "default/test-svc"
+	for _, fam := range []struct {
+		name, key, ip, ip2 string
+	}{
+		{"IPv4", "purelb.io/announcing-IPv4", "192.0.2.10", "192.0.2.11"},
+		{"IPv6", "purelb.io/announcing-IPv6", "2001:db8::10", "2001:db8::11"},
+	} {
+		// run reconciles svc (ingress ips) with the given annotation value
+		// on node-a, which holds a slot on eth0 for each address in held.
+		run := func(ann string, ingress []string, held ...string) (*v1.Service, *announcer) {
+			a := &announcer{myNode: "node-a", client: nopServiceEvent{}, slots: map[string]string{}}
+			for _, ip := range held {
+				a.slots[renewalKey(nsName, ip)] = "eth0"
+			}
+			svc := lbSvc(ingress...)
+			if ann != "" {
+				svc.Annotations = map[string]string{fam.key: ann}
+			}
+			a.reconcileSlots(svc, nsName)
+			return svc, a
+		}
+		mine, other := "node-a,eth0,"+fam.ip, "node-b,eth0,"+fam.ip
+		mine2, other2 := "node-a,eth0,"+fam.ip2, "node-b,eth0,"+fam.ip2
 
-	t.Run("nil annotations does not panic and creates the slot", func(t *testing.T) {
-		a := &announcer{myNode: "node-a", client: nopServiceEvent{}}
-		svc := lbSvc("192.0.2.10")
-		a.claimAnnounceSlot(svc, "eth0", net.ParseIP("192.0.2.10"))
-		assert.Equal(t, "node-a,eth0,192.0.2.10", svc.Annotations[key])
-	})
+		t.Run(fam.name+" a held address gets an entry, nil annotations included", func(t *testing.T) {
+			svc, _ := run("", []string{fam.ip}, fam.ip)
+			assert.Equal(t, mine, svc.Annotations[fam.key])
+		})
 
-	t.Run("taking the slot from another node replaces it and counts a steal", func(t *testing.T) {
-		before := ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b", "node-a"))
-		a := &announcer{myNode: "node-a", client: nopServiceEvent{}}
-		svc := lbSvc("192.0.2.10")
-		svc.Annotations = map[string]string{key: "node-b,eth0,192.0.2.10"}
-		a.claimAnnounceSlot(svc, "eth0", net.ParseIP("192.0.2.10"))
-		assert.Equal(t, "node-a,eth0,192.0.2.10", svc.Annotations[key])
-		assert.Equal(t, before+1, ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b", "node-a")))
-	})
+		t.Run(fam.name+" taking an address from another node replaces its entry and counts a steal", func(t *testing.T) {
+			before := ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b", "node-a"))
+			svc, _ := run(other, []string{fam.ip}, fam.ip)
+			assert.Equal(t, mine, svc.Annotations[fam.key])
+			assert.Equal(t, before+1, ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b", "node-a")))
+		})
 
-	t.Run("multi-pool keeps another node's slot for a different live IP", func(t *testing.T) {
-		a := &announcer{myNode: "node-a", client: nopServiceEvent{}}
-		svc := lbSvc("192.0.2.10", "192.0.2.11")
-		svc.Annotations = map[string]string{key: "node-b,eth0,192.0.2.11"}
-		a.claimAnnounceSlot(svc, "eth0", net.ParseIP("192.0.2.10"))
-		assert.Equal(t, "node-a,eth0,192.0.2.10 node-b,eth0,192.0.2.11", svc.Annotations[key])
-	})
+		t.Run(fam.name+" another node's entry for another live address stays (multi-pool)", func(t *testing.T) {
+			svc, _ := run(other2, []string{fam.ip, fam.ip2}, fam.ip)
+			assert.Equal(t, mine+" "+other2, svc.Annotations[fam.key])
+		})
 
-	t.Run("re-claiming an owned slot makes no change (idempotent)", func(t *testing.T) {
-		a := &announcer{myNode: "node-a", client: nopServiceEvent{}}
-		svc := lbSvc("192.0.2.10")
-		svc.Annotations = map[string]string{key: "node-a,eth0,192.0.2.10"}
-		a.claimAnnounceSlot(svc, "eth0", net.ParseIP("192.0.2.10"))
-		assert.Equal(t, "node-a,eth0,192.0.2.10", svc.Annotations[key])
-	})
-}
+		t.Run(fam.name+" an unchanged entry is rewritten identically, so nothing is written", func(t *testing.T) {
+			svc, _ := run(mine, []string{fam.ip}, fam.ip)
+			assert.Equal(t, mine, svc.Annotations[fam.key])
+		})
 
-func TestClearOwnAnnounceSlot(t *testing.T) {
-	const key = "purelb.io/announcing-IPv4"
+		t.Run(fam.name+" an entry for an address this node doesn't hold goes, and the key with it", func(t *testing.T) {
+			svc, _ := run(mine, []string{fam.ip})
+			_, present := svc.Annotations[fam.key]
+			assert.False(t, present, "an empty annotation key is deleted, not left blank")
+		})
 
-	t.Run("removes only this node's slot", func(t *testing.T) {
-		a := &announcer{myNode: "node-a"}
-		svc := lbSvc("192.0.2.10", "192.0.2.11")
-		svc.Annotations = map[string]string{key: "node-a,eth0,192.0.2.10 node-b,eth0,192.0.2.11"}
-		a.clearOwnAnnounceSlot(svc, net.ParseIP("192.0.2.10"))
-		assert.Equal(t, "node-b,eth0,192.0.2.11", svc.Annotations[key])
-	})
+		t.Run(fam.name+" this node's entry for an address the Service no longer has goes", func(t *testing.T) {
+			svc, _ := run(mine+" "+other2, []string{fam.ip2})
+			assert.Equal(t, other2, svc.Annotations[fam.key])
+		})
 
-	t.Run("deletes the key when our slot was the only one", func(t *testing.T) {
-		a := &announcer{myNode: "node-a"}
-		svc := lbSvc("192.0.2.10")
-		svc.Annotations = map[string]string{key: "node-a,eth0,192.0.2.10"}
-		a.clearOwnAnnounceSlot(svc, net.ParseIP("192.0.2.10"))
-		_, present := svc.Annotations[key]
-		assert.False(t, present, "empty annotation key should be deleted, not left blank")
-	})
+		t.Run(fam.name+" without a slot, other nodes' entries stay, stale ones included", func(t *testing.T) {
+			// Only a node holding an address sweeps: one that holds nothing
+			// writes nothing for other nodes.
+			svc, _ := run(other+" "+other2, []string{fam.ip2})
+			assert.Equal(t, other+" "+other2, svc.Annotations[fam.key])
+		})
 
-	t.Run("no slot for us is a no-op", func(t *testing.T) {
-		a := &announcer{myNode: "node-a"}
-		svc := lbSvc("192.0.2.10")
-		svc.Annotations = map[string]string{key: "node-b,eth0,192.0.2.10"}
-		a.clearOwnAnnounceSlot(svc, net.ParseIP("192.0.2.10"))
-		assert.Equal(t, "node-b,eth0,192.0.2.10", svc.Annotations[key])
-	})
+		t.Run(fam.name+" holding a slot sweeps other nodes' entries for addresses the Service no longer has", func(t *testing.T) {
+			svc, _ := run(other, []string{fam.ip2}, fam.ip2)
+			assert.Equal(t, mine2, svc.Annotations[fam.key])
+		})
+	}
 
-	t.Run("nil annotations does not panic", func(t *testing.T) {
-		a := &announcer{myNode: "node-a"}
-		a.clearOwnAnnounceSlot(lbSvc("192.0.2.10"), net.ParseIP("192.0.2.10"))
+	t.Run("each family is reconciled from its own addresses", func(t *testing.T) {
+		a := &announcer{myNode: "node-a", client: nopServiceEvent{},
+			slots: map[string]string{renewalKey(nsName, "192.0.2.10"): "eth0"}}
+		svc := lbSvc("192.0.2.10", "2001:db8::10")
+		svc.Annotations = map[string]string{"purelb.io/announcing-IPv6": "node-b,eth0,2001:db8::10"}
+		a.reconcileSlots(svc, nsName)
+		assert.Equal(t, "node-a,eth0,192.0.2.10", svc.Annotations["purelb.io/announcing-IPv4"])
+		assert.Equal(t, "node-b,eth0,2001:db8::10", svc.Annotations["purelb.io/announcing-IPv6"])
 	})
 }
 
@@ -1621,6 +1635,49 @@ func TestSetBalancerWithdrawsDroppedFamily(t *testing.T) {
 			assert.Empty(t, svc.Annotations[tc.dropSlotKey], "dropped family's announce slot must be cleared")
 			assert.Contains(t, fe.forgot, tc.drop, "dropped address's election key must be forgotten, canonically")
 			assert.NotContains(t, fe.forgot, tc.keep, "kept address must not be forgotten")
+		})
+	}
+}
+
+// TestSetBalancerClearsStaleSlotOnRetry is the regression test for a
+// slot left behind when the Service write that removed it is lost. The
+// Service moves to new addresses; this node's first sync withdraws the old
+// one and clears its slot, but its write loses a conflict to another
+// node's. The retry runs from the informer cache, whose annotation still
+// holds the slot, while svcIngresses already lists the new addresses: the
+// old address no longer looks dropped, and the slot must still go. Only
+// this node's slot: another node's entry is that node's to clear.
+func TestSetBalancerClearsStaleSlotOnRetry(t *testing.T) {
+	const ns, name, nsName = "default", "test-svc", "default/test-svc"
+	for _, tc := range []struct {
+		desc, oldIP, newIP, slotKey string
+	}{
+		{"IPv4", "192.0.2.1", "198.51.100.1", "purelb.io/announcing-IPv4"},
+		{"IPv6", "2001:db8::1", "2001:db8:2::1", "purelb.io/announcing-IPv6"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			a := withdrawalTestAnnouncer(&purelbv2.LBNodeAgentLocalSpec{LocalInterface: "^purelb-nomatch$"})
+			a.election = &fakeElection{}
+			a.svcIngresses[nsName] = []v1.LoadBalancerIngress{{IP: tc.oldIP}}
+			announceForTest(a, nsName, tc.oldIP)
+
+			// What the cache holds until the write lands: the new address,
+			// and the annotation as it was before the move.
+			cached := lbSvc(tc.newIP)
+			cached.Namespace, cached.Name = ns, name
+			cached.Annotations = map[string]string{
+				tc.slotKey: "node-a,eth0," + tc.oldIP + " node-b,eth0," + tc.oldIP,
+			}
+
+			first := cached.DeepCopy()
+			assert.NoError(t, a.SetBalancer(first, nil))
+			require.Equal(t, "node-b,eth0,"+tc.oldIP, first.Annotations[tc.slotKey],
+				"first sync clears this node's slot (the write that is then lost)")
+
+			retry := cached.DeepCopy()
+			assert.NoError(t, a.SetBalancer(retry, nil))
+			assert.Equal(t, "node-b,eth0,"+tc.oldIP, retry.Annotations[tc.slotKey],
+				"retry must clear this node's stale slot and leave another node's")
 		})
 	}
 }

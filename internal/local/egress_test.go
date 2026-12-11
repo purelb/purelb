@@ -238,6 +238,7 @@ func TestNetnsExternalRemote(t *testing.T) {
 		assert.True(t, announced, ip)
 	}
 	assert.NotZero(t, addrOn(t, dummy, "2001:db8:99::5").Flags&unix.IFA_F_DEPRECATED, "never a source")
+	assert.Empty(t, a.slots, "a remote address gets no announcing-* entry")
 
 	local := svc.DeepCopy()
 	local.Annotations[purelbv2.PoolAnnotation] = "ipam-local"
