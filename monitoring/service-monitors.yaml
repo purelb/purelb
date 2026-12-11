@@ -52,6 +52,10 @@ spec:
     path: /metrics
     scrapeTimeout: 30s
     targetPort: 7472
+    # The Grafana dashboards group by node.
+    relabelings:
+    - sourceLabels: [__meta_kubernetes_pod_node_name]
+      targetLabel: node
   jobLabel: purelb
   namespaceSelector:
     matchNames:
@@ -75,6 +79,10 @@ spec:
     path: /metrics
     scrapeTimeout: 30s
     targetPort: 7472
+    # The Grafana dashboards group by node.
+    relabelings:
+    - sourceLabels: [__meta_kubernetes_pod_node_name]
+      targetLabel: node
   jobLabel: purelb
   namespaceSelector:
     matchNames:

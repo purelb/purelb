@@ -333,6 +333,9 @@ helm:  ## Package PureLB using Helm
 	cp deployments/components/gobgp/gobgp-bgpconfig-crd.yaml build/build/purelb/crds/bgp.purelb.io_bgpconfigurations.yaml
 	cp deployments/components/gobgp/gobgp-bgpnodestatus-crd.yaml build/build/purelb/crds/bgp.purelb.io_bgpnodestatuses.yaml
 	cp README.md build/build/purelb
+	mkdir -p build/build/purelb/dashboards
+	cp monitoring/dashboard.json build/build/purelb/dashboards/load-balancing.json
+	cp monitoring/egress-dashboard.json build/build/purelb/dashboards/egress.json
 
 # Inject ClusterRole rules from the kustomize sources into the Helm
 # templates. Each source file is the single source of truth for one role

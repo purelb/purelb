@@ -32,14 +32,15 @@ Prometheus:
       ## Specify the labels to add to the ServiceMonitors to be selected for target discovery
       extraLabels: {}
 
-      ## Specify the endpoints
+      ## Endpoints to scrape. The default scrapes the metrics Service (needs
+      ## Metrics.enabled) and labels each series with the pod's node, which
+      ## the Grafana dashboards group by. Setting endpoints replaces it.
       ## ref: https://github.com/prometheus-operator/prometheus-operator/blob/master/Documentation/design.md#servicemonitor
-      endpoints: []
-      ## Sample
-      ## endpoints:
-      ## - port: metrics
-      ##   path: /metrics
-      ##   scheme: http
+      endpoints:
+      - port: metrics
+        relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
     prometheusRules:
       ## Toggle the prometheusRules to true if you have Prometheus Operator installed and configured
       ##
@@ -80,14 +81,15 @@ Prometheus:
       ## Specify the labels to add to the ServiceMonitors to be selected for target discovery
       extraLabels: {}
 
-      ## Specify the endpoints
+      ## Endpoints to scrape. The default scrapes the metrics Service (needs
+      ## Metrics.enabled) and labels each series with the pod's node, which
+      ## the Grafana dashboards group by. Setting endpoints replaces it.
       ## ref: https://github.com/prometheus-operator/prometheus-operator/blob/master/Documentation/design.md#servicemonitor
-      endpoints: []
-      ## Sample
-      ## endpoints:
-      ## - port: metrics
-      ##   path: /metrics
-      ##   scheme: http
+      endpoints:
+      - port: metrics
+        relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
     prometheusRules:
       ## Toggle the prometheusRules true if you have Prometheus Operator installed and configured
       ##
@@ -133,6 +135,22 @@ Prometheus:
       - sourceLabels: [__name__]
         action: keep
         regex: '(bgp_peer_(state|type|asn|local_asn|established_timestamp_seconds|flop_count|out_queue_count|password_set|bfd_.*)|bgp_(received|sent)_notification_total|bgp_routes_.*|bgp_(bfd|netlink)_.*|bgp_build_info|bgp_message_handling_.*|fsm_loop_mgmt_op_lock_wait_seconds.*|go_(goroutines|threads|memstats_alloc_bytes)|process_(cpu_seconds_total|resident_memory_bytes|open_fds))'
+
+  # PureLB's Grafana dashboards (Load Balancing and Egress) as ConfigMaps
+  # for a Grafana dashboard sidecar, such as kube-prometheus-stack's, which
+  # loads ConfigMaps labelled grafana_dashboard: "1". The dashboards group by
+  # the node label that the ServiceMonitors above add.
+  grafanaDashboards:
+    enabled: false
+    # Namespace for the ConfigMaps; empty means the release namespace. The
+    # sidecar must watch it (kube-prometheus-stack:
+    # grafana.sidecar.dashboards.searchNamespace).
+    namespace: ""
+    labels:
+      grafana_dashboard: "1"
+    # For example grafana_folder: PureLB, with kube-prometheus-stack's
+    # grafana.sidecar.dashboards.folderAnnotation: grafana_folder.
+    annotations: {}
 
 # You may define a valid spec and set create: true to create a ServiceGroup.
 # See https://purelb.io/docs/configuration/service-groups/

@@ -66,7 +66,7 @@ Metric | Type | Labels | Description
 `purelb_lbnodeagent_address_renewals_total` | Counter | | Total address lifetime renewals (for non-permanent addresses)
 `purelb_lbnodeagent_address_renewal_errors_total` | Counter | | Total address renewal failures
 `purelb_lbnodeagent_address_additions_total` | Counter | | Total addresses added to interfaces
-`purelb_lbnodeagent_address_withdrawals_total` | Counter | | Total addresses withdrawn from interfaces
+`purelb_lbnodeagent_address_withdrawals_total` | Counter | | Addresses taken off an interface (a withdrawal of an address the node doesn't hold isn't counted)
 `purelb_lbnodeagent_na_sent_total` | Counter | | Total Neighbor Advertisement packets sent (IPv6)
 `purelb_lbnodeagent_na_errors_total` | Counter | | Total Neighbor Advertisement send failures
 `purelb_lbnodeagent_address_dad_failures_total` | Counter | | IPv6 addresses that failed duplicate address detection: another host on the link has the address. The node withdraws it, raises a `DADFailed` Warning event on the Service and tries again after 1 s, doubling to 5 min (most failures are an election move, where the old holder lets go within a second)
@@ -140,6 +140,9 @@ Metric | Type | Labels | Description
 `purelb_egress_slices` | Gauge | `ip`, `state` | An address's slices by state. Not reported for `Redacted` groups
 `purelb_egress_slice_utilization_ratio` | Gauge | `ip` | Share of its usable slices in use, draining included. Not reported for `Redacted` groups
 `purelb_egress_lagging_nodes` | Gauge | `egress` | Nodes evicted from a policy's gating for ack lag
+`purelb_egress_policy_condition_false` | Gauge | `egress`, `condition`, `reason` | 1 for each False condition of each policy (`egress/<namespace>/<name>` or `clusteregress/<name>`). For dashboards; alert on `purelb_egress_policy_conditions_false`
+`purelb_egress_node_condition_false` | Gauge | `node`, `condition`, `reason` | 1 for each False EgressNodeState condition of each node. For dashboards; alert on `purelb_egress_node_conditions_false`
+`purelb_egress_address_announcers` | Gauge | `egress`, `ip`, `family`, `pool`, `placement`, `announcer` | Each address in a policy's status, valued by its number of announcers. `announcer` names the node when there is exactly one. 0 when no node announces it, or under a `Redacted` group (status leaves announcers empty)
 
 ## LBNodeAgent Election Results
 
