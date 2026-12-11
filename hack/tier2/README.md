@@ -90,6 +90,13 @@ ansible-playbook site.yml -e @~/.config/purelb-tier2/vars.yml --limit t2_calico 
 ansible-playbook site.yml -e @~/.config/purelb-tier2/vars.yml --limit t2_cilium -e cilium_routing=native -e cilium_ipam=cluster-pool
 ```
 
+To build Cilium in netkit mode (eBPF host routing, netkit pod devices,
+Cilium's kube-proxy replacement), build without kube-proxy:
+
+```bash
+ansible-playbook site.yml -e @~/.config/purelb-tier2/vars.yml --limit t2_cilium -e cilium_profile=netkit -e kube_proxy_mode=none
+```
+
 The reboot matters: Canal leaves `flannel.1`/`flannel-v6.1` with routes to the
 other nodes' pod subnets, which conflict with the next CNI's routes for the
 same pod CIDR.
