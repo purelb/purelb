@@ -207,7 +207,7 @@ Selected pods:
 ...
 ```
 
-The selected pods carry their namespace. Each namespace here runs one pod of the repository's `test/egress-pod`, and a host outside the cluster at `203.0.113.10` / `2001:db8:ffff::10` runs `test/echo-server`, which prints the source address it sees. Both namespaces leave from the team's address, each from its own node's ports:
+The selected pods carry their namespace. Each namespace here runs one pod of [egress-pod]({{< relref "/docs/reference/test-apps#egress-pod" >}}), and a host outside the cluster at `203.0.113.10` / `2001:db8:ffff::10` runs [echo-server]({{< relref "/docs/reference/test-apps#running-a-far-end" >}}), which prints the source address it sees. Both namespaces leave from the team's address, each from its own node's ports:
 
 ```
 $ kubectl -n team-a-web exec deploy/egress-pod -- wget -qO- http://203.0.113.10:8080/ | grep -o 'tcp_peer_src *= [^ ]*'

@@ -10,7 +10,7 @@
 #   /fetch?url=...    GET a URL from this pod   [&family=4|6]
 #   /ping?host=...    ping from this pod        [&family=4|6] [&count=1..10]
 #   /iperf?host=...   iperf3 client from this pod, where the image has iperf3
-#                     [&family=4|6] [&port=5201] [&time=1..60] [&parallel=1..16]
+#                     [&family=4|6] [&port=5201] [&time=1..3600] [&parallel=1..16]
 #                     [&reverse=1] [&udp=1] [&bitrate=100M]
 #                     [&all=1: every pod behind $IPERF_PEERS at once, pod i on port+i]
 #   /healthz          readiness probe
@@ -135,7 +135,7 @@ def iperf(q, family):
     if not host or host.startswith("-"):
         raise ValueError("host is required and must not start with '-'")
     port = bounded(q, "port", 5201, 1, 65535)
-    secs = bounded(q, "time", 10, 1, 60)
+    secs = bounded(q, "time", 10, 1, 3600)
     cmd = ["iperf3", "-c", host, "-p", str(port), "-t", str(secs),
            "-P", str(bounded(q, "parallel", 1, 1, 16)), "--connect-timeout", "5000"]
     if family:
@@ -173,7 +173,7 @@ def iperf_all(q):
     ips = sorted({i[4][0] for i in socket.getaddrinfo(PEERS, 8080, socket.AF_UNSPEC, socket.SOCK_STREAM)},
                  key=ipaddress.ip_address)
     port = bounded(q, "port", 5201, 1, 65535)
-    secs = bounded(q, "time", 10, 1, 60)
+    secs = bounded(q, "time", 10, 1, 3600)
     results = [None] * len(ips)
 
     def run(i, ip):

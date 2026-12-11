@@ -176,3 +176,4 @@ The allocator saw a new LoadBalancer Service, took an address of each family fro
 - [Your First Egress]({{< relref "/docs/getting-started/first-egress" >}}) gives pods a fixed source address from the same pool.
 - [Managing Services]({{< relref "/docs/operations/services" >}}) covers choosing a pool, requesting an address, and sharing one.
 - [ServiceGroups]({{< relref "/docs/configuration/service-groups" >}}) covers remote (routed) pools for BGP, and pools on several subnets.
+- [Test Applications]({{< relref "/docs/reference/test-apps" >}}) describes echo-server's endpoints and the repository's other test apps.

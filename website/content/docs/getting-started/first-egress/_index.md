@@ -203,4 +203,4 @@ The allocator allocated the policy's addresses from the pool and gave each node 
 
 - [Egress Policies]({{< relref "/docs/configuration/egress-policies" >}}): choosing pods, destinations and addresses, sharing a LoadBalancer Service's address, and cluster-wide policies.
 - [Using Egress]({{< relref "/docs/operations/egress" >}}): checking a policy and its traffic day to day.
-- More test apps in the repository: `test/egress-lb` sends a LoadBalancer Service's pods out from the Service's own address, and `test/egress-iperf` measures throughput through egress.
+- [Test Applications]({{< relref "/docs/reference/test-apps" >}}) describes this one's endpoints and the repository's other test apps: `egress-lb` sends a LoadBalancer Service's pods out from the Service's own address, and `egress-iperf` measures throughput through egress.
