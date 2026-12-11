@@ -1546,7 +1546,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_repointed_slots_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_repointed_slots_total{node=~\"$node\"}) - sum by (node) (purelb_egress_repointed_slots_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} slots repointed",
           "range": true,
           "instant": false
@@ -1557,7 +1557,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_mark_moves_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_mark_moves_total{node=~\"$node\"}) - sum by (node) (purelb_egress_mark_moves_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} mark moves",
           "range": true,
           "instant": false
@@ -1611,7 +1611,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (by) (increase(purelb_egress_pods_tagged_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (by) (purelb_egress_pods_tagged_total{node=~\"$node\"}) - sum by (by) (purelb_egress_pods_tagged_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "by {{by}} run",
           "range": true,
           "instant": false
@@ -1839,7 +1839,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (cause) (increase(purelb_egress_datapath_full_causes_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (cause) (purelb_egress_datapath_full_causes_total{node=~\"$node\"}) - sum by (cause) (purelb_egress_datapath_full_causes_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{cause}}",
           "range": true,
           "instant": false
@@ -1958,7 +1958,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (what) (increase(purelb_egress_pod_repairs_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (what) (purelb_egress_pod_repairs_total{node=~\"$node\"}) - sum by (what) (purelb_egress_pod_repairs_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "repair {{what}}",
           "range": true,
           "instant": false
@@ -1969,7 +1969,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (increase(purelb_egress_pod_pass_fallbacks_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (reason) (purelb_egress_pod_pass_fallbacks_total{node=~\"$node\"}) - sum by (reason) (purelb_egress_pod_pass_fallbacks_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "pass fallback {{reason}}",
           "range": true,
           "instant": false
@@ -2089,7 +2089,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_conntrack_insert_failed_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_conntrack_insert_failed_total{node=~\"$node\"}) - sum by (node) (purelb_egress_conntrack_insert_failed_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} conntrack insert failed",
           "range": true,
           "instant": false
@@ -2100,7 +2100,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_nat_gc_skipped_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_nat_gc_skipped_total{node=~\"$node\"}) - sum by (node) (purelb_egress_nat_gc_skipped_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} NAT GC skipped",
           "range": true,
           "instant": false
@@ -2111,7 +2111,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_flow_log_overflows_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_flow_log_overflows_total{node=~\"$node\"}) - sum by (node) (purelb_egress_flow_log_overflows_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} flow log overflows",
           "range": true,
           "instant": false
@@ -2243,7 +2243,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (op, result) (increase(purelb_egress_cni_requests_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (op, result) (purelb_egress_cni_requests_total{node=~\"$node\"}) - sum by (op, result) (purelb_egress_cni_requests_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "{{op}} {{result}}",
           "range": true,
           "instant": false
@@ -2297,7 +2297,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_cni_add_waited_full_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_cni_add_waited_full_total{node=~\"$node\"}) - sum by (node) (purelb_egress_cni_add_waited_full_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} ADDs that waited for a full apply",
           "range": true,
           "instant": false
@@ -2308,7 +2308,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_egress_chain_reattached_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_egress_chain_reattached_total{node=~\"$node\"}) - sum by (node) (purelb_egress_chain_reattached_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} chain reattached",
           "range": true,
           "instant": false

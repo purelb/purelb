@@ -679,7 +679,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool, reason) (increase(purelb_address_pool_allocation_rejected_total{pool=~\"$pool\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (pool, reason) (purelb_address_pool_allocation_rejected_total{pool=~\"$pool\"}) - sum by (pool, reason) (purelb_address_pool_allocation_rejected_total{pool=~\"$pool\"} offset $__interval), 0) > 0",
           "legendFormat": "{{pool}} {{reason}}",
           "range": true,
           "instant": false
@@ -733,7 +733,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool) (increase(purelb_address_pool_multipool_allocations_total{pool=~\"$pool\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (pool) (purelb_address_pool_multipool_allocations_total{pool=~\"$pool\"}) - sum by (pool) (purelb_address_pool_multipool_allocations_total{pool=~\"$pool\"} offset $__interval), 0)",
           "legendFormat": "{{pool}} allocations",
           "range": true,
           "instant": false
@@ -744,7 +744,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (pool) (increase(purelb_address_pool_multipool_partial_total{pool=~\"$pool\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (pool) (purelb_address_pool_multipool_partial_total{pool=~\"$pool\"}) - sum by (pool) (purelb_address_pool_multipool_partial_total{pool=~\"$pool\"} offset $__interval), 0)",
           "legendFormat": "{{pool}} partial",
           "range": true,
           "instant": false
@@ -948,7 +948,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_election_winner_changes_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (node) (purelb_election_winner_changes_total{node=~\"$node\"}) - sum by (node) (purelb_election_winner_changes_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "{{node}}",
           "range": true,
           "instant": false
@@ -1066,7 +1066,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_garp_errors_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_garp_errors_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_garp_errors_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} GARP errors",
           "range": true,
           "instant": false
@@ -1077,7 +1077,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_na_errors_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_na_errors_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_na_errors_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} NA errors",
           "range": true,
           "instant": false
@@ -1088,7 +1088,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_address_dad_failures_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_address_dad_failures_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_address_dad_failures_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} IPv6 DAD failures",
           "range": true,
           "instant": false
@@ -1099,7 +1099,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_address_renewal_errors_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_address_renewal_errors_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_address_renewal_errors_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} renewal errors",
           "range": true,
           "instant": false
@@ -1153,7 +1153,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_address_additions_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_address_additions_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_address_additions_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "{{node}} added",
           "range": true,
           "instant": false
@@ -1164,7 +1164,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_address_withdrawals_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_address_withdrawals_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_address_withdrawals_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "{{node}} withdrawn",
           "range": true,
           "instant": false
@@ -1175,7 +1175,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node) (increase(purelb_lbnodeagent_address_renewals_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (node) (purelb_lbnodeagent_address_renewals_total{node=~\"$node\"}) - sum by (node) (purelb_lbnodeagent_address_renewals_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "{{node}} renewed",
           "range": true,
           "instant": false
@@ -1229,7 +1229,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (from, to) (increase(purelb_lbnodeagent_announce_slot_steal_total[$__rate_interval]))",
+          "expr": "clamp_min(sum by (from, to) (purelb_lbnodeagent_announce_slot_steal_total) - sum by (from, to) (purelb_lbnodeagent_announce_slot_steal_total offset $__interval), 0)",
           "legendFormat": "{{from}} \u2192 {{to}}",
           "range": true,
           "instant": false
@@ -1511,7 +1511,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (key) (increase(purelb_election_affinity_fallback_total{node=~\"$node\"}[$__rate_interval]))",
+          "expr": "clamp_min(sum by (key) (purelb_election_affinity_fallback_total{node=~\"$node\"}) - sum by (key) (purelb_election_affinity_fallback_total{node=~\"$node\"} offset $__interval), 0)",
           "legendFormat": "{{key}}",
           "range": true,
           "instant": false
@@ -1852,14 +1852,14 @@
       "gridPos": {
         "x": 0,
         "y": 85,
-        "w": 12,
+        "w": 8,
         "h": 7
       }
     },
     {
-      "type": "timeseries",
-      "title": "k8gobgp",
-      "description": "The BGP sidecar: configuration applied (1), connected to gobgpd (1), and failed reconciles and BGPNodeStatus writes.",
+      "type": "state-timeline",
+      "title": "k8gobgp health",
+      "description": "The BGP sidecar on each node: **OK** when its BGPConfiguration is applied and it reaches gobgpd. Otherwise **Config not applied** (the configuration was rejected or failed to apply), **gobgpd disconnected** (gobgpd isn't answering), or **Both down**.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1871,8 +1871,94 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node) (k8gobgp_configuration_ready{node=~\"$node\"})",
-          "legendFormat": "{{node}} config ready",
+          "expr": "max by (node) (k8gobgp_configuration_ready{node=~\"$node\"}) + 2 * max by (node) (k8gobgp_gobgpd_connection_status{node=~\"$node\"})",
+          "legendFormat": "{{node}}",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "3": {
+                  "text": "OK",
+                  "color": "green",
+                  "index": 0
+                },
+                "2": {
+                  "text": "Config not applied",
+                  "color": "red",
+                  "index": 1
+                },
+                "1": {
+                  "text": "gobgpd disconnected",
+                  "color": "red",
+                  "index": 2
+                },
+                "0": {
+                  "text": "Both down",
+                  "color": "red",
+                  "index": 3
+                }
+              }
+            }
+          ],
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "noValue": "k8gobgp not running"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "never",
+        "mergeValues": true,
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": false
+        }
+      },
+      "id": 31,
+      "gridPos": {
+        "x": 8,
+        "y": 85,
+        "w": 8,
+        "h": 7
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "k8gobgp errors",
+      "description": "Drawn only when non-zero. **Reconcile failed**: applying the BGPConfiguration failed (`failed`, `validation_failed`, `connection_failed`). **Status write failed**: the sidecar couldn't write its BGPNodeStatus, usually because the API server or etcd was slow; BGP isn't affected and the next write retries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "clamp_min(sum by (node) (k8gobgp_reconcile_total{node=~\"$node\", result=~\".*failed\"}) - sum by (node) (k8gobgp_reconcile_total{node=~\"$node\", result=~\".*failed\"} offset $__interval), 0) > 0",
+          "legendFormat": "{{node}} reconcile failed",
           "range": true,
           "instant": false
         },
@@ -1882,30 +1968,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node) (k8gobgp_gobgpd_connection_status{node=~\"$node\"})",
-          "legendFormat": "{{node}} gobgpd connected",
-          "range": true,
-          "instant": false
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (node) (increase(k8gobgp_reconcile_total{node=~\"$node\", result=~\".*failed\"}[$__rate_interval]))",
-          "legendFormat": "{{node}} reconcile failures",
-          "range": true,
-          "instant": false
-        },
-        {
-          "refId": "D",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (node) (increase(k8gobgp_nodestatus_write_total{node=~\"$node\", result=\"error\"}[$__rate_interval]))",
-          "legendFormat": "{{node}} status write errors",
+          "expr": "clamp_min(sum by (node) (k8gobgp_nodestatus_write_total{node=~\"$node\", result=\"error\"}) - sum by (node) (k8gobgp_nodestatus_write_total{node=~\"$node\", result=\"error\"} offset $__interval), 0) > 0",
+          "legendFormat": "{{node}} status write failed",
           "range": true,
           "instant": false
         }
@@ -1914,12 +1978,13 @@
         "defaults": {
           "unit": "short",
           "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
+            "drawStyle": "bars",
+            "fillOpacity": 60,
             "lineWidth": 1,
             "showPoints": "auto",
             "spanNulls": false
-          }
+          },
+          "noValue": "0"
         },
         "overrides": []
       },
@@ -1934,11 +1999,11 @@
           "sort": "desc"
         }
       },
-      "id": 31,
+      "id": 32,
       "gridPos": {
-        "x": 12,
+        "x": 16,
         "y": 85,
-        "w": 12,
+        "w": 8,
         "h": 7
       }
     },
@@ -1947,7 +2012,7 @@
       "title": "Address guard",
       "collapsed": false,
       "panels": [],
-      "id": 32,
+      "id": 33,
       "gridPos": {
         "x": 0,
         "y": 92,
@@ -2107,7 +2172,7 @@
           }
         }
       ],
-      "id": 33,
+      "id": 34,
       "gridPos": {
         "x": 0,
         "y": 93,
@@ -2160,7 +2225,7 @@
           "sort": "desc"
         }
       },
-      "id": 34,
+      "id": 35,
       "gridPos": {
         "x": 0,
         "y": 100,
@@ -2214,7 +2279,7 @@
           "sort": "desc"
         }
       },
-      "id": 35,
+      "id": 36,
       "gridPos": {
         "x": 12,
         "y": 100,
@@ -2279,7 +2344,7 @@
           "sort": "desc"
         }
       },
-      "id": 36,
+      "id": 37,
       "gridPos": {
         "x": 0,
         "y": 107,
@@ -2333,7 +2398,7 @@
           "sort": "desc"
         }
       },
-      "id": 37,
+      "id": 38,
       "gridPos": {
         "x": 12,
         "y": 107,
@@ -2346,7 +2411,7 @@
       "title": "Agent health",
       "collapsed": false,
       "panels": [],
-      "id": 38,
+      "id": 39,
       "gridPos": {
         "x": 0,
         "y": 114,
@@ -2369,7 +2434,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, kind) (increase(purelb_k8s_client_update_errors_total{node=~\"$node\"}[$__rate_interval])) > 0",
+          "expr": "clamp_min(sum by (node, kind) (purelb_k8s_client_update_errors_total{node=~\"$node\"}) - sum by (node, kind) (purelb_k8s_client_update_errors_total{node=~\"$node\"} offset $__interval), 0) > 0",
           "legendFormat": "{{node}} {{kind}}",
           "range": true,
           "instant": false
@@ -2400,7 +2465,7 @@
           "sort": "desc"
         }
       },
-      "id": 39,
+      "id": 40,
       "gridPos": {
         "x": 0,
         "y": 115,
@@ -2477,7 +2542,7 @@
           }
         }
       ],
-      "id": 40,
+      "id": 41,
       "gridPos": {
         "x": 12,
         "y": 115,
@@ -2554,7 +2619,7 @@
           }
         }
       ],
-      "id": 41,
+      "id": 42,
       "gridPos": {
         "x": 0,
         "y": 122,
@@ -2577,7 +2642,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (outcome) (increase(purelb_allocator_sg_status_writes_total[$__rate_interval]))",
+          "expr": "clamp_min(sum by (outcome) (purelb_allocator_sg_status_writes_total) - sum by (outcome) (purelb_allocator_sg_status_writes_total offset $__interval), 0)",
           "legendFormat": "{{outcome}}",
           "range": true,
           "instant": false
@@ -2608,7 +2673,7 @@
           "sort": "desc"
         }
       },
-      "id": 42,
+      "id": 43,
       "gridPos": {
         "x": 12,
         "y": 122,

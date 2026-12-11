@@ -245,7 +245,7 @@ PureLB has two Grafana dashboards. Both pick the Prometheus data source from a d
 - **PureLB: Load Balancing** (`monitoring/dashboard.json`): pool use and rejected allocations, which node announces each Service address, GARP and Neighbor Advertisements, elections, BGP sessions and routes, the address guard, and agent errors. Filter by pool as well.
 - **PureLB: Egress** (`monitoring/egress-dashboard.json`): every egress address with its policy, pool, announcer, slices and traffic; the policies and nodes with a condition False; slices, datapath drops and run times, NAT and conntrack, and the CNI plugin. Filter by egress address as well.
 
-Each dashboard links to the other.
+Each dashboard links to the other. Bars that count events show how many happened since the previous bar, so zooming out adds them up rather than averaging them.
 
 ### Egress addresses table
 
@@ -328,7 +328,8 @@ Each panel's ⓘ tooltip shows the same text.
 - **Routes advertised**: Routes each node advertises to its peers, by address family.
 - **Routes received and accepted**: Routes each node received from its peers and accepted into its table, by address family.
 - **BFD sessions**: BFD sessions per node by state, when BFD is configured. BFD detects a dead peer in under a second instead of the BGP hold time.
-- **k8gobgp**: The BGP sidecar: configuration applied (1), connected to gobgpd (1), and failed reconciles and BGPNodeStatus writes.
+- **k8gobgp health**: The BGP sidecar on each node: **OK** when its BGPConfiguration is applied and it reaches gobgpd. Otherwise **Config not applied** (the configuration was rejected or failed to apply), **gobgpd disconnected** (gobgpd isn't answering), or **Both down**.
+- **k8gobgp errors**: Drawn only when non-zero. **Reconcile failed**: applying the BGPConfiguration failed (`failed`, `validation_failed`, `connection_failed`). **Status write failed**: the sidecar couldn't write its BGPNodeStatus, usually because the API server or etcd was slow; BGP isn't affected and the next write retries.
 
 **Address guard**
 
