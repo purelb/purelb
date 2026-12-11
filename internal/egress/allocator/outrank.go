@@ -60,7 +60,19 @@ func memberPodIndex(obj interface{}) ([]string, error) {
 type outranking struct {
 	by      map[string]bool // policies that take every destination of some pod
 	partial bool            // some pod shares destinations with a higher policy
+	// takes caches each other policy's verdict for this run: it depends
+	// on the two policies only, not on the pod.
+	takes map[egress.PolicyRef]take
 }
+
+// take is how much of a policy's destinations another policy takes.
+type take uint8
+
+const (
+	takesNone take = iota
+	takesSome
+	takesAll
+)
 
 // outranked reports whether a higher-ranked policy that selects pod takes
 // every destination the policy has for it, so it never supplies the pod's
@@ -70,27 +82,74 @@ func (r *Reconciler) outranked(run *run, pod *corev1.Pod) bool {
 	objs, _ := r.membersIdx.ByIndex(idxMemberPod, pod.Namespace+"/"+pod.Name)
 	if run.outrank.by == nil {
 		run.outrank.by = map[string]bool{}
+		run.outrank.takes = map[egress.PolicyRef]take{}
 	}
-	mine := run.p.rank()
 	full := false
 	for _, o := range objs {
 		ref, ok := r.ownerRef(o.(*purelbv2.EgressMembers).Labels)
 		if !ok || ref == run.p.ref {
 			continue
 		}
-		q, found, _ := r.load(ref)
-		if !found || !egress.Before(q.rank(), mine) || !contained(q) ||
-			!destinationsOverlap(q.spec.Destinations, run.p.spec.Destinations) {
-			continue
+		t, done := run.outrank.takes[ref]
+		if !done {
+			t = r.takes(run.p, ref)
+			run.outrank.takes[ref] = t
 		}
-		if destinationsCover(q.spec.Destinations, run.p.spec.Destinations) {
+		switch t {
+		case takesAll:
 			run.outrank.by[ref.String()] = true
 			full = true
-			continue
+		case takesSome:
+			run.outrank.partial = true
 		}
-		run.outrank.partial = true
 	}
 	return full
+}
+
+// takes reports how much of p's destinations the policy ref takes from a
+// pod both select: none unless ref ranks higher and is still contained.
+func (r *Reconciler) takes(p *policy, ref egress.PolicyRef) take {
+	q, found, _ := r.load(ref)
+	switch {
+	case !found || !egress.Before(q.rank(), p.rank()) || !contained(q):
+		return takesNone
+	}
+	hi := r.inForce(q)
+	switch {
+	case !destinationsOverlap(hi, p.spec.Destinations):
+		return takesNone
+	case destinationsCover(hi, p.spec.Destinations):
+		return takesAll
+	}
+	return takesSome
+}
+
+// inForce is p's destinations in the families it holds an Active address
+// in. Nodes stage a policy only in those, so in another family its flows
+// fall through to the next policy.
+func (r *Reconciler) inForce(p *policy) purelbv2.EgressDestinations {
+	var v4, v6 bool
+	for _, a := range r.heldAddresses(p) {
+		v4, v6 = v4 || a.ip.Is4(), v6 || !a.ip.Is4()
+	}
+	keep := func(entries []purelbv2.EgressDestination) []purelbv2.EgressDestination {
+		var out []purelbv2.EgressDestination
+		for _, e := range entries {
+			var cidrs []string
+			for _, c := range e.CIDRs {
+				if pf, err := netip.ParsePrefix(c); err == nil && (pf.Addr().Is4() && v4 || !pf.Addr().Is4() && v6) {
+					cidrs = append(cidrs, c)
+				}
+			}
+			if len(cidrs) > 0 {
+				e.CIDRs = cidrs
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	d := p.spec.Destinations
+	return purelbv2.EgressDestinations{Include: keep(d.Include), Exclude: keep(d.Exclude)}
 }
 
 // policyEffective reports the outranking: OutrankedBy when every pod the
@@ -127,90 +186,153 @@ func contained(q *policy) bool {
 }
 
 // destinationsCover reports whether hi matches every flow lo matches:
-// hi excludes nothing, and each of lo's entries lies inside one of hi's.
+// each flow in lo's includes is in hi's includes and not in hi's
+// excludes, or lo excludes it.
 func destinationsCover(hi, lo purelbv2.EgressDestinations) bool {
-	if len(hi.Exclude) > 0 {
-		return false
-	}
-	for _, l := range lo.Include {
-		covered := false
-		for _, h := range hi.Include {
-			covered = covered || (cidrsCover(h.CIDRs, l.CIDRs) && portsCover(h.Ports, l.Ports))
-		}
-		if !covered {
+	loEx, hiEx := boxes(lo.Exclude), boxes(hi.Exclude)
+	hiOrLoEx := append(boxes(hi.Include), loEx...)
+	for _, l := range boxes(lo.Include) {
+		if !covered(l, hiOrLoEx) {
 			return false
+		}
+		for _, h := range hiEx {
+			if b, ok := l.intersect(h); ok && !covered(b, loEx) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-// destinationsOverlap reports whether some network is in both a's and
-// b's includes; ports and excludes are ignored, so it may say yes for
-// policies that never meet.
+// destinationsOverlap reports whether some flow is matched by both a and
+// b: it is in an include of each and in neither's excludes. A flow a
+// policy excludes falls through to the next policy, so it isn't shared.
 func destinationsOverlap(a, b purelbv2.EgressDestinations) bool {
-	for _, x := range a.Include {
-		for _, y := range b.Include {
-			for _, cx := range x.CIDRs {
-				for _, cy := range y.CIDRs {
-					px, err1 := netip.ParsePrefix(cx)
-					py, err2 := netip.ParsePrefix(cy)
-					if err1 == nil && err2 == nil && px.Overlaps(py) {
-						return true
-					}
-				}
+	ex := append(boxes(a.Exclude), boxes(b.Exclude)...)
+	for _, x := range boxes(a.Include) {
+		for _, y := range boxes(b.Include) {
+			if i, ok := x.intersect(y); ok && !covered(i, ex) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-// cidrsCover reports whether every prefix in lo lies inside one in hi.
-func cidrsCover(hi, lo []string) bool {
-	for _, l := range lo {
-		pl, err := netip.ParsePrefix(l)
-		if err != nil {
-			return false
-		}
-		in := false
-		for _, h := range hi {
-			ph, err := netip.ParsePrefix(h)
-			in = in || (err == nil && ph.Addr().Is4() == pl.Addr().Is4() && ph.Bits() <= pl.Bits() && ph.Contains(pl.Addr()))
-		}
-		if !in {
-			return false
-		}
-	}
-	return true
+// A flow is a destination address and a point on a port axis: TCP, UDP
+// and SCTP take 65536 points each, from tcpBase, udpBase and sctpBase,
+// and every other protocol one point, otherProtocols. A box is the flows
+// in a range of addresses and a range of the axis, both inclusive.
+type box struct {
+	first, last netip.Addr
+	lo, hi      uint32
 }
 
-// portsCover reports whether hi's ports match every port lo's do: hi has
-// none (every port), or each of lo's ranges lies in one of hi's with the
-// same protocol.
-func portsCover(hi, lo []purelbv2.EgressPortRange) bool {
-	if len(hi) == 0 {
-		return true
-	}
-	if len(lo) == 0 {
-		return false
-	}
-	end := func(p purelbv2.EgressPortRange) int32 {
-		if p.EndPort != nil {
-			return *p.EndPort
+const (
+	tcpBase        = 0
+	udpBase        = 1 << 16
+	sctpBase       = 2 << 16
+	otherProtocols = 3 << 16
+)
+
+// boxes returns the flows entries match, as the pod stage matches them:
+// an entry without ports matches every protocol and port, one with ports
+// only those ports of the protocols it lists (TCP by default).
+func boxes(entries []purelbv2.EgressDestination) []box {
+	var out []box
+	for _, e := range entries {
+		for _, c := range e.CIDRs {
+			p, err := netip.ParsePrefix(c)
+			if err != nil {
+				continue
+			}
+			p = p.Masked()
+			first, last := p.Addr(), lastAddr(p)
+			if len(e.Ports) == 0 {
+				out = append(out, box{first, last, tcpBase, otherProtocols})
+				continue
+			}
+			for _, r := range e.Ports {
+				base := uint32(tcpBase)
+				switch r.Protocol {
+				case string(corev1.ProtocolUDP):
+					base = udpBase
+				case string(corev1.ProtocolSCTP):
+					base = sctpBase
+				}
+				end := r.Port
+				if r.EndPort != nil {
+					end = *r.EndPort
+				}
+				out = append(out, box{first, last, base + uint32(r.Port), base + uint32(end)})
+			}
 		}
-		return p.Port
 	}
-	proto := func(p purelbv2.EgressPortRange) string {
-		if p.Protocol == "" {
-			return string(corev1.ProtocolTCP)
-		}
-		return p.Protocol
+	return out
+}
+
+// lastAddr returns the highest address in p.
+func lastAddr(p netip.Prefix) netip.Addr {
+	a, bits := p.Addr().As16(), p.Bits()
+	if p.Addr().Is4() {
+		bits += 96
 	}
-	for _, l := range lo {
-		in := false
-		for _, h := range hi {
-			in = in || (proto(h) == proto(l) && h.Port <= l.Port && end(l) <= end(h))
+	for i := bits; i < 128; i++ {
+		a[i/8] |= 0x80 >> (i % 8)
+	}
+	if p.Addr().Is4() {
+		return netip.AddrFrom16(a).Unmap()
+	}
+	return netip.AddrFrom16(a)
+}
+
+// intersect returns the flows in both b and c. Addresses of different
+// families never meet: netip orders every IPv4 address before IPv6.
+func (b box) intersect(c box) (box, bool) {
+	i := box{first: b.first, last: b.last, lo: max(b.lo, c.lo), hi: min(b.hi, c.hi)}
+	if c.first.Compare(i.first) > 0 {
+		i.first = c.first
+	}
+	if c.last.Compare(i.last) < 0 {
+		i.last = c.last
+	}
+	return i, i.first.Compare(i.last) <= 0 && i.lo <= i.hi
+}
+
+// covered reports whether every flow in b is in one of cs. Between two
+// consecutive address edges of the boxes in cs, each of them holds the
+// whole address range or none of it, so the port axis is checked once at
+// each edge.
+func covered(b box, cs []box) bool {
+	var in []box
+	edges := []netip.Addr{b.first}
+	for _, c := range cs {
+		c, ok := b.intersect(c)
+		if !ok {
+			continue
 		}
-		if !in {
+		in = append(in, c)
+		edges = append(edges, c.first)
+		if c.last.Compare(b.last) < 0 {
+			edges = append(edges, c.last.Next())
+		}
+	}
+	for _, a := range edges {
+		var at []box
+		for _, c := range in {
+			if c.first.Compare(a) <= 0 && a.Compare(c.last) <= 0 {
+				at = append(at, c)
+			}
+		}
+		sort.Slice(at, func(i, j int) bool { return at[i].lo < at[j].lo })
+		next := b.lo // the lowest point not yet covered
+		for _, c := range at {
+			if c.lo > next {
+				break
+			}
+			next = max(next, c.hi+1)
+		}
+		if next <= b.hi {
 			return false
 		}
 	}

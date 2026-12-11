@@ -166,8 +166,6 @@ Holders:      node-1
 Route:        tunnel
 ```
 
-`partner` reports `PolicyEffective=False PartiallyOutranked` here even though it takes the far end's traffic: the check behind that condition compares `include` networks only, and ignores excludes and ports.
-
 #### What egress never takes
 
 Whatever `include` says, these connections leave as they would without egress:

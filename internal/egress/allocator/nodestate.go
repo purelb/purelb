@@ -143,6 +143,13 @@ func (r *Reconciler) handleEndpoints(inf cache.SharedIndexInformer) {
 		}
 		if e, _ := firstNonNil(n, o).(*purelbv2.EgressEndpoints); e != nil {
 			r.enqueue(addressPrefix+e.Name, false)
+			// An address gained or lost changes the families its policy
+			// takes flows in, so what it outranks (inForce).
+			if activeChanged(o, n) {
+				for _, k := range r.outrankable(e.Labels) {
+					r.enqueue(k, false)
+				}
+			}
 		}
 		if n != nil && n.Spec.State == stateQuarantined {
 			r.enqueue(tombstonePrefix+n.Name, false)
@@ -156,6 +163,13 @@ func (r *Reconciler) handleEndpoints(inf cache.SharedIndexInformer) {
 		UpdateFunc: changed,
 		DeleteFunc: func(obj interface{}) { changed(obj, nil) },
 	})
+}
+
+// activeChanged reports whether an EgressEndpoints' change adds or removes
+// an Active address.
+func activeChanged(o, n *purelbv2.EgressEndpoints) bool {
+	active := func(e *purelbv2.EgressEndpoints) bool { return e != nil && e.Spec.State == stateActive }
+	return active(o) != active(n) || active(o) && o.Spec.Address != n.Spec.Address
 }
 
 // handleNodeStates reconciles the owners of the addresses a node's status

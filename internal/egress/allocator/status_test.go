@@ -415,6 +415,67 @@ func TestOutranking(t *testing.T) {
 	assert.Equal(t, metav1.ConditionTrue, condition(t, g.egress(t, "voice", "high"), condPolicyEffective).Status)
 }
 
+// A lower-ranked policy taking only what a higher one excludes is fully
+// effective: the excluded flows fall through to it.
+func TestOutrankingFallThrough(t *testing.T) {
+	sel := map[string]string{"app": "a"}
+	far := []string{"203.0.113.10/32", "2001:db8:ffff::10/128"}
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("shop", nil),
+		node("n1", true), pod("shop", "a-1", "n1", sel),
+		egressObj("shop", "internet", func(s *purelbv2.EgressSpec) {
+			s.Priority = 10
+			s.Destinations = purelbv2.EgressDestinations{
+				Include: []purelbv2.EgressDestination{{CIDRs: []string{"0.0.0.0/0", "::/0"}}},
+				Exclude: []purelbv2.EgressDestination{{CIDRs: far}}}
+		}),
+		egressObj("shop", "partner", func(s *purelbv2.EgressSpec) {
+			s.Destinations = purelbv2.EgressDestinations{Include: []purelbv2.EgressDestination{{CIDRs: far}}}
+		}))
+	g.reconcile(t, "egress/shop/internet")
+	g.reconcile(t, "egress/shop/partner")
+
+	partner := g.egress(t, "shop", "partner")
+	assert.Equal(t, metav1.ConditionTrue, condition(t, partner, condPolicyEffective).Status)
+	assert.Equal(t, int32(1), partner.Status.SelectedPods)
+	assert.Empty(t, partner.Status.ExcludedPods)
+}
+
+// A higher-ranked policy takes flows only in the families it holds an
+// address in: elsewhere nodes don't stage it, so its flows fall through.
+func TestOutrankingFamilies(t *testing.T) {
+	sel := map[string]string{"app": "a"}
+	g := newGatingFixture(t, []*purelbv2.ServiceGroup{group("default")}, namespace("shop", nil),
+		node("n1", true), pod("shop", "a-1", "n1", sel),
+		// The group's pool is IPv4 only: v4only holds no IPv6 address.
+		egressObj("shop", "v4only", func(s *purelbv2.EgressSpec) {
+			s.Priority = 10
+			s.Destinations.Include = []purelbv2.EgressDestination{{CIDRs: []string{"0.0.0.0/0", "::/0"}}}
+		}),
+		egressObj("shop", "v6", func(s *purelbv2.EgressSpec) {
+			s.Destinations.Include = []purelbv2.EgressDestination{{CIDRs: []string{"::/0"}}}
+		}))
+	g.reconcile(t, "egress/shop/v4only")
+	g.reconcile(t, "egress/shop/v6")
+
+	v6 := g.egress(t, "shop", "v6")
+	assert.Equal(t, metav1.ConditionTrue, condition(t, v6, condPolicyEffective).Status)
+	assert.Equal(t, int32(1), v6.Status.SelectedPods)
+}
+
+// Only an address entering or leaving Active changes the families a
+// policy takes flows in.
+func TestActiveChanged(t *testing.T) {
+	ep := func(state, addr string) *purelbv2.EgressEndpoints {
+		return &purelbv2.EgressEndpoints{Spec: purelbv2.EgressEndpointsSpec{State: state, Address: addr}}
+	}
+	assert.True(t, activeChanged(nil, ep(stateActive, "192.168.10.10")))
+	assert.True(t, activeChanged(ep(stateActive, "192.168.10.10"), nil))
+	assert.True(t, activeChanged(ep(stateActive, "192.168.10.10"), ep(stateQuarantined, "192.168.10.10")))
+	assert.True(t, activeChanged(ep(stateActive, "192.168.10.10"), ep(stateActive, "2001:db8::10")))
+	assert.False(t, activeChanged(ep(stateActive, "192.168.10.10"), ep(stateActive, "192.168.10.10")), "a slice change")
+	assert.False(t, activeChanged(nil, ep(stateQuarantined, "192.168.10.10")))
+}
+
 func TestDestinationsCover(t *testing.T) {
 	d := func(cidrs ...string) purelbv2.EgressDestinations {
 		return purelbv2.EgressDestinations{Include: []purelbv2.EgressDestination{{CIDRs: cidrs}}}
@@ -428,7 +489,12 @@ func TestDestinationsCover(t *testing.T) {
 	assert.False(t, destinationsCover(d("0.0.0.0/0"), d("::/0")), "families don't cover each other")
 	hi := d("0.0.0.0/0")
 	hi.Exclude = d("10.0.0.0/8").Include
-	assert.False(t, destinationsCover(hi, d("192.0.2.0/24")), "an exclude may hand flows back")
+	assert.False(t, destinationsCover(hi, d("10.1.0.0/16")), "an exclude hands flows back")
+	assert.True(t, destinationsCover(hi, d("192.0.2.0/24")), "an exclude lo never reaches")
+	lo := d("10.0.0.0/8")
+	lo.Exclude = d("10.1.0.0/16").Include
+	hi.Exclude = d("10.1.0.0/16").Include
+	assert.True(t, destinationsCover(hi, lo), "hi excludes only what lo excludes too")
 	assert.True(t, destinationsCover(withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 1, EndPort: ptr(int32(1024))}),
 		withPorts(d("10.0.0.0/8"), purelbv2.EgressPortRange{Port: 443})))
 	assert.False(t, destinationsCover(withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 443}), d("10.0.0.0/8")),
@@ -438,6 +504,43 @@ func TestDestinationsCover(t *testing.T) {
 
 	assert.True(t, destinationsOverlap(d("10.0.0.0/8"), d("10.1.0.0/16")))
 	assert.False(t, destinationsOverlap(d("10.0.0.0/8"), d("192.0.2.0/24")))
+	assert.False(t, destinationsOverlap(d("0.0.0.0/0"), d("::/0")), "families never meet")
+
+	// Everything but TCP 8081 at the far end, and a policy for just that port.
+	all := d("0.0.0.0/0", "::/0")
+	all.Exclude = withPorts(d("203.0.113.10/32", "2001:db8:ffff::10/128"), purelbv2.EgressPortRange{Port: 8081}).Include
+	assert.False(t, destinationsOverlap(all, withPorts(d("203.0.113.10/32"), purelbv2.EgressPortRange{Port: 8081})))
+	assert.False(t, destinationsOverlap(all, withPorts(d("2001:db8:ffff::10/128"), purelbv2.EgressPortRange{Port: 8081})))
+	assert.True(t, destinationsOverlap(all, withPorts(d("203.0.113.10/32"), purelbv2.EgressPortRange{Protocol: "UDP", Port: 8081})),
+		"the exclude is TCP only")
+	assert.True(t, destinationsOverlap(all, d("203.0.113.10/32")), "other ports and protocols are shared")
+	assert.False(t, destinationsCover(all, d("203.0.113.10/32")))
+
+	// The internet but the far end, and a policy for just the far end.
+	internet := d("0.0.0.0/0", "::/0")
+	internet.Exclude = d("203.0.113.10/32", "2001:db8:ffff::10/128").Include
+	assert.False(t, destinationsOverlap(internet, d("203.0.113.10/32", "2001:db8:ffff::10/128")))
+	assert.True(t, destinationsOverlap(internet, d("203.0.113.0/24")), "the rest of the /24 is shared")
+
+	// Ports and protocols: disjoint ranges, TCP and UDP, an exclude of part.
+	assert.False(t, destinationsOverlap(withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 1, EndPort: ptr(int32(1023))}),
+		withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 1024, EndPort: ptr(int32(2047))})))
+	assert.False(t, destinationsOverlap(withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 53}),
+		withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Protocol: "UDP", Port: 53})))
+	part := d("0.0.0.0/0")
+	part.Exclude = withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 80, EndPort: ptr(int32(90))}).Include
+	assert.True(t, destinationsOverlap(part, withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 85, EndPort: ptr(int32(95))})))
+	assert.False(t, destinationsOverlap(part, withPorts(d("0.0.0.0/0"), purelbv2.EgressPortRange{Port: 85, EndPort: ptr(int32(90))})))
+
+	// Only both excludes together cover the shared flows, one from each policy.
+	a := d("10.0.0.0/8")
+	a.Exclude = d("10.0.0.0/9").Include
+	b := d("10.0.0.0/8")
+	b.Exclude = withPorts(d("10.128.0.0/9"), purelbv2.EgressPortRange{Port: 0, EndPort: ptr(int32(65535))},
+		purelbv2.EgressPortRange{Protocol: "UDP", Port: 0, EndPort: ptr(int32(65535))}).Include
+	assert.True(t, destinationsOverlap(a, b), "SCTP and ICMP to 10.128/9 are shared")
+	b.Exclude = d("10.128.0.0/9").Include
+	assert.False(t, destinationsOverlap(a, b))
 }
 
 // A status already submitted isn't written again while the informer
