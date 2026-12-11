@@ -86,10 +86,17 @@ for k in $KERNELS; do
 			result=FAIL
 		fi
 	done
-	grep -E '^vminit: (kernel|module)|^--- (FAIL|SKIP)|ns/packet|^VMTEST ' "$log" | sed 's/^/    /'
+	grep -E '^vminit: (kernel|module)|^--- SKIP|^ *--- FAIL|ns/packet|^VMTEST ' "$log" | sed 's/^/    /'
 	echo "    $result"
 	if [ $result = FAIL ]; then
 		failed+=("$k")
+		# Each failed top-level test's own output, from its === RUN to its
+		# --- FAIL: the assertion messages, which the tail may not reach.
+		echo "    --- failed tests' output ---"
+		awk '/^=== RUN   / && $3 !~ /\// { cur = $3; buf = "" }
+			cur != "" { buf = buf $0 "\n" }
+			/^--- (PASS|FAIL|SKIP): / && $3 == cur { if ($2 == "FAIL:") printf "%s", buf; cur = "" }' "$log" |
+			sed 's/^/    | /'
 		echo "    --- console (last 60 lines) ---"
 		tail -60 "$log" | sed 's/^/    | /'
 		echo "    full console: $log"
