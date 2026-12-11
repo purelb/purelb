@@ -109,12 +109,14 @@ Value | Type | Default | Description
 `Prometheus.allocator.Metrics.enabled` | bool | `false` | Create metrics Service for allocator
 `Prometheus.allocator.serviceMonitor.enabled` | bool | `false` | Create ServiceMonitor for allocator
 `Prometheus.allocator.serviceMonitor.extraLabels` | object | `{}` | Additional labels on ServiceMonitor
+`Prometheus.allocator.serviceMonitor.endpoints` | []object | port `metrics`, `node` relabel | Endpoints to scrape; the default labels each series with its pod's `node`, which the Grafana dashboards group by. Setting it replaces the default
 `Prometheus.allocator.prometheusRules.enabled` | bool | `false` | Create PrometheusRules for allocator
 `Prometheus.allocator.prometheusRules.namespace` | string | `""` | Namespace for PrometheusRules
 `Prometheus.allocator.prometheusRules.rules` | []object | `[]` | Alert rules
 `Prometheus.lbnodeagent.Metrics.enabled` | bool | `false` | Create metrics Service for lbnodeagent
 `Prometheus.lbnodeagent.serviceMonitor.enabled` | bool | `false` | Create ServiceMonitor for lbnodeagent
 `Prometheus.lbnodeagent.serviceMonitor.extraLabels` | object | `{}` | Additional labels on ServiceMonitor
+`Prometheus.lbnodeagent.serviceMonitor.endpoints` | []object | port `metrics`, `node` relabel | Endpoints to scrape; the default labels each series with its pod's `node`, which the Grafana dashboards group by. Setting it replaces the default
 `Prometheus.lbnodeagent.prometheusRules.enabled` | bool | `false` | Create PrometheusRules for lbnodeagent
 `Prometheus.lbnodeagent.prometheusRules.rules` | []object | `[]` | Alert rules
 `Prometheus.lbnodeagent.prometheusRules.addressGuardAlerts` | bool | `false` | Add the address guard alerts (`PurelbAddressGuardStandingDown`, `PurelbAddressGuardUnguardedVIPs`, `PurelbAddressGuardAttachErrors`, `PurelbAddressGuardFailedVIPs`, `PurelbAddressGuardRestartRequired`) to the lbnodeagent PrometheusRules. Needs `prometheusRules.enabled` too
@@ -123,6 +125,10 @@ Value | Type | Default | Description
 `Prometheus.gobgp.serviceMonitor.extraLabels` | object | `{}` | Additional labels on the ServiceMonitor
 `Prometheus.gobgp.serviceMonitor.interval` | string | `30s` | Scrape interval for both endpoints. gobgpd caches its collector for 15s, so faster scraping only replays the cache
 `Prometheus.gobgp.serviceMonitor.gobgpdMetricRelabelings` | []object | upstream keep-list | `metricRelabelings` for 7475 only. The default is k8gobgp's keep-list (about 14 series per peer instead of 35). Set `[]` to keep everything
+`Prometheus.grafanaDashboards.enabled` | bool | `false` | Create a ConfigMap for each Grafana dashboard (Load Balancing, Egress) for a Grafana dashboard sidecar. See [Monitoring]({{< relref "/docs/operations/monitoring" >}}#grafana-dashboards)
+`Prometheus.grafanaDashboards.namespace` | string | `""` | Namespace for the dashboard ConfigMaps; empty means the release namespace
+`Prometheus.grafanaDashboards.labels` | object | `grafana_dashboard: "1"` | Labels the sidecar selects dashboards by
+`Prometheus.grafanaDashboards.annotations` | object | `{}` | Annotations on the dashboard ConfigMaps, such as a sidecar folder annotation
 
 ## Extra Objects
 

@@ -140,6 +140,9 @@ Metric | Type | Labels | Description
 `purelb_egress_slices` | Gauge | `ip`, `state` | An address's slices by state. Not reported for `Redacted` groups
 `purelb_egress_slice_utilization_ratio` | Gauge | `ip` | Share of its usable slices in use, draining included. Not reported for `Redacted` groups
 `purelb_egress_lagging_nodes` | Gauge | `egress` | Nodes evicted from a policy's gating for ack lag
+`purelb_egress_policy_condition_false` | Gauge | `egress`, `condition`, `reason` | 1 for each False condition of each policy (`egress/<namespace>/<name>` or `clusteregress/<name>`). For dashboards; alert on `purelb_egress_policy_conditions_false`
+`purelb_egress_node_condition_false` | Gauge | `node`, `condition`, `reason` | 1 for each False EgressNodeState condition of each node. For dashboards; alert on `purelb_egress_node_conditions_false`
+`purelb_egress_address_announcers` | Gauge | `egress`, `ip`, `family`, `pool`, `placement`, `announcer` | Each address in a policy's status, valued by its number of announcers. `announcer` names the node when there is exactly one. 0 when no node announces it, or under a `Redacted` group (status leaves announcers empty)
 
 ## LBNodeAgent Election Results
 

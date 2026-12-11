@@ -591,11 +591,18 @@ func TestStatusCollector(t *testing.T) {
 			}}))
 	}
 	eIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	// Addresses: one announcer names it, several only count, a redacted
+	// status (no announcers) counts 0.
 	require.NoError(t, eIdx.Add(&purelbv2.Egress{ObjectMeta: metav1.ObjectMeta{Namespace: "x", Name: "e"},
-		Status: purelbv2.EgressStatus{Conditions: []metav1.Condition{falseCond("AddressUnique", "SplitBrain")}}}))
+		Status: purelbv2.EgressStatus{Conditions: []metav1.Condition{falseCond("AddressUnique", "SplitBrain")},
+			Addresses: []purelbv2.EgressAddressStatus{
+				{Address: "192.0.2.10", Family: "IPv4", Pool: "p4", Placement: "SingleAnnouncer", Announcers: []string{"a"}},
+				{Address: "2001:db8::10", Family: "IPv6", Pool: "p6", Placement: "MultiAnnouncer", Announcers: []string{"a", "b"}}}}}))
 	cIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, cIdx.Add(&purelbv2.ClusterEgress{ObjectMeta: metav1.ObjectMeta{Name: "c"},
-		Status: purelbv2.EgressStatus{Conditions: []metav1.Condition{falseCond("AddressUnique", "SplitBrain")}}}))
+		Status: purelbv2.EgressStatus{Conditions: []metav1.Condition{falseCond("AddressUnique", "SplitBrain")},
+			Addresses: []purelbv2.EgressAddressStatus{
+				{Address: "2001:db8::20", Family: "IPv6", Pool: "p6", Placement: "SingleAnnouncer"}}}}))
 	// Egress is programmed on a and b; a's agent renews its Lease, b's
 	// doesn't: one agent down.
 	lIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
@@ -605,15 +612,28 @@ func TestStatusCollector(t *testing.T) {
 		leases: lIdx, namespace: testNS})
 
 	require.NoError(t, ptu.CollectAndCompare(statusCollector{}, strings.NewReader(`
+# HELP purelb_egress_address_announcers Announcers of a policy's egress address (status.addresses); announcer names the node when there is exactly one.
+# TYPE purelb_egress_address_announcers gauge
+purelb_egress_address_announcers{announcer="a",egress="egress/x/e",family="IPv4",ip="192.0.2.10",placement="SingleAnnouncer",pool="p4"} 1
+purelb_egress_address_announcers{announcer="",egress="egress/x/e",family="IPv6",ip="2001:db8::10",placement="MultiAnnouncer",pool="p6"} 2
+purelb_egress_address_announcers{announcer="",egress="clusteregress/c",family="IPv6",ip="2001:db8::20",placement="SingleAnnouncer",pool="p6"} 0
 # HELP purelb_egress_agents_down Nodes egress is programmed on (EgressNodeState status.programmed) whose agent's Lease has lapsed.
 # TYPE purelb_egress_agents_down gauge
 purelb_egress_agents_down 1
 # HELP purelb_egress_node_address_faults Faults nodes report on egress addresses (EgressNodeState status.addressFaults), by reason.
 # TYPE purelb_egress_node_address_faults gauge
 purelb_egress_node_address_faults{reason="DADFailed"} 2
+# HELP purelb_egress_node_condition_false An EgressNodeState condition that is False: one series per node and condition.
+# TYPE purelb_egress_node_condition_false gauge
+purelb_egress_node_condition_false{condition="DatapathCompatible",node="a",reason="ChainMissing"} 1
+purelb_egress_node_condition_false{condition="DatapathCompatible",node="b",reason="ChainMissing"} 1
 # HELP purelb_egress_node_conditions_false Nodes with an EgressNodeState condition False, by condition and reason.
 # TYPE purelb_egress_node_conditions_false gauge
 purelb_egress_node_conditions_false{condition="DatapathCompatible",reason="ChainMissing"} 2
+# HELP purelb_egress_policy_condition_false An Egress or ClusterEgress condition that is False: one series per policy and condition.
+# TYPE purelb_egress_policy_condition_false gauge
+purelb_egress_policy_condition_false{condition="AddressUnique",egress="clusteregress/c",reason="SplitBrain"} 1
+purelb_egress_policy_condition_false{condition="AddressUnique",egress="egress/x/e",reason="SplitBrain"} 1
 # HELP purelb_egress_policy_conditions_false Egress and ClusterEgress policies with a condition False, by condition and reason.
 # TYPE purelb_egress_policy_conditions_false gauge
 purelb_egress_policy_conditions_false{condition="AddressUnique",reason="SplitBrain"} 2

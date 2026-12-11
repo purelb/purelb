@@ -33,9 +33,22 @@ Prometheus:
       enabled: true
     serviceMonitor:
       enabled: true
+  gobgp:
+    serviceMonitor:
+      enabled: true
 ```
 
+The `gobgp` ServiceMonitor scrapes the BGP sidecar (`k8gobgp_*` and `bgp_*` metrics), when BGP is enabled.
+
 Or apply the ServiceMonitor manifests directly from the repository's `monitoring/service-monitors.yaml`.
+
+Each ServiceMonitor labels every series with the `node` its pod runs on. The [Grafana dashboards](#grafana-dashboards) group by that label, so if you write your own scrape configuration, copy its relabeling:
+
+```yaml
+relabelings:
+- sourceLabels: [__meta_kubernetes_pod_node_name]
+  targetLabel: node
+```
 
 ### PrometheusRules
 
@@ -227,16 +240,170 @@ rate(purelb_lbnodeagent_address_additions_total[5m]) + rate(purelb_lbnodeagent_a
 
 ## Grafana Dashboards
 
-### Load balancing dashboard
+PureLB has two Grafana dashboards. Both pick the Prometheus data source from a dropdown, filter by node, and need the `node` label that the [ServiceMonitors](#servicemonitor-prometheus-operator) add.
 
-A pre-built Grafana dashboard is available at `monitoring/dashboard.json` in the PureLB repository. It shows pool utilization tables and node agent health. Import it into Grafana with your Prometheus data source.
+- **PureLB: Load Balancing** (`monitoring/dashboard.json`): pool use and rejected allocations, which node announces each Service address, GARP and Neighbor Advertisements, elections, BGP sessions and routes, the address guard, and agent errors. Filter by pool as well.
+- **PureLB: Egress** (`monitoring/egress-dashboard.json`): every egress address with its policy, pool, announcer, slices and traffic; the policies and nodes with a condition False; slices, datapath drops and run times, NAT and conntrack, and the CNI plugin. Filter by egress address as well.
 
-### Egress dashboards
+Each dashboard links to the other.
 
-<!-- TODO(v0.17.0): egress Grafana dashboards -->
+### Egress addresses table
 
-> [!NOTE]
-> Grafana dashboards for egress are being added for the v0.17.0 release. Until then, use the [egress alerts](#egress-alerts) and the [egress metrics]({{< relref "/docs/reference/metrics#egress-metrics-lbnodeagent" >}}).
+The Egress dashboard's first table has one row per egress address of each policy (a dual-stack policy has two):
+
+Column | Meaning
+-------|--------
+Policy | The Egress (`<namespace>/<name>`) or ClusterEgress (`clusteregress/<name>`) that owns the address
+Address | The source address the policy's pods' traffic leaves the cluster with
+Pool | The ServiceGroup pool the address came from: the pool's name, or its subnet when it has none. Blank for an external IPAM pool
+Placement | `Single`: a local pool, one node holds the address on its interface. `Multi`: a remote pool, every node advertises it over BGP
+Announcer | The node holding the address, when exactly one does; `-` otherwise
+Announcers | How many nodes hold or advertise the address. 0 means none (the policy is `Announced=False`), or the ServiceGroup's `statusDetail` is `Redacted`, which leaves announcers out
+Active | Port slices given to nodes. A slice is a range of the address's source ports, 4096 by default; each node with selected pods gets its own, so a reply's port says which node it belongs to
+Free | Slices left for more nodes. At the default size 15 slices fit in ports 1024-65535, fewer when a slice would hold a reserved or Service port
+Used | (active + draining) / usable slices. At 100% a new node with selected pods gets no slice, and the policy is `DatapathReady=False` with `SlotsExhausted`
+Out | Bits per second the policy's pods send on the address, counted at the announcer
+Return | Bits per second of replies coming back to the address, counted at the announcer
+
+Draining slices (being given up, waiting for their flows to end) are counted in Used and drawn in **Slices by state**. Slice counts are not reported for `Redacted` groups.
+
+The **Egress throughput** and **Egress packets** graphs count each flow twice, once by role: `pod_node` on the pod's node and `announcer` on the node holding the address. Traffic with `pod_node` but no `announcer` means the pods are sending but nothing leaves on the address.
+
+### Installing with Helm
+
+The chart can install both dashboards as ConfigMaps for a Grafana dashboard sidecar, such as kube-prometheus-stack's:
+
+```yaml
+Prometheus:
+  grafanaDashboards:
+    enabled: true
+```
+
+Each ConfigMap carries the label `grafana_dashboard: "1"`, which kube-prometheus-stack's sidecar looks for in every namespace by default. If your sidecar uses another label, or only watches its own namespace, set `Prometheus.grafanaDashboards.labels` or `Prometheus.grafanaDashboards.namespace`. Use `Prometheus.grafanaDashboards.annotations` for a sidecar folder annotation.
+
+### Importing
+
+Without a sidecar, import the JSON files from the repository's `monitoring/` directory (**Dashboards > New > Import**) and choose your Prometheus data source.
+
+### Load Balancing dashboard panels
+
+Each panel's ⓘ tooltip shows the same text.
+
+**Status**
+
+- **Agents reporting**: lbnodeagents Prometheus has metrics from, one per node. Fewer than your nodes means an agent is down or isn't scraped.
+- **Unhealthy leases**: Nodes whose election Lease is not valid. A node without a valid Lease is out of every election, so it announces no local-pool address.
+- **BGP sessions down**: BGP peers, per node, whose session is not Established. 0 when BGP isn't used.
+- **Guard standing down**: Nodes announcing nothing because the address guard is configured fail-closed and isn't working there. **Guard per node** names them.
+- **Stale CRDs**: PureLB CRDs whose `purelb.io/crd-version` stamp differs from the running release. Helm never upgrades CRDs, and an old CRD rejects or drops fields the new binaries write. Any build with another release tag, such as a test image, reports every CRD stale.
+- **Fullest pool**: The highest addresses in use / size of any pool. Orange at 80%, red at 90%; at 100% new Services get no address from it.
+
+**Pools**
+
+- **Pools**: Each allocator pool (ServiceGroup): size, addresses in use, free, and the share used. Size counts both families.
+- **Addresses in use**: Addresses allocated from each pool over time.
+- **Rejected allocations**: Allocations the allocator refused, by pool and reason: `exhausted`, `port_conflict` or `sharing_key_conflict` (a shared address), `namespace_denied`, `unknown_pool`, `no_usable_pool`, `ambiguous_namespace_default`, or a multi-pool reason. A Service that names no pool is counted under `<none>`.
+- **Multi-pool allocations**: Allocations for Services that take an address from each range of a multi-pool ServiceGroup. **Partial**: some ranges gave no address, because they were exhausted or had no active nodes.
+
+**Announcements**
+
+- **Announced addresses**: Which node announces each Service address. A local pool has one winner per address; a remote pool is announced by every node (over BGP).
+- **Addresses announced per node**: Addresses each node announces, by family, stacked. A local pool's addresses spread across the nodes on their subnet.
+- **Election winner changes**: A local-pool address moving to a node from another one, counted on the node it moved to. Bursts follow a node leaving or joining; a steady stream means elections are flapping.
+- **GARP and NA sent**: Gratuitous ARP (IPv4) and unsolicited Neighbor Advertisements (IPv6) per second, sent when a node takes an address so the network learns where it moved.
+- **Announcement errors**: Drawn only when non-zero. Failed GARP and NA sends, IPv6 addresses that failed duplicate address detection (another host on the link has the address), and failed address lifetime renewals.
+- **Addresses added and renewed**: **Added**: addresses put on an interface (a node winning an address). **Renewed**: lifetime renewals of addresses already on an interface.
+- **Announce slot steals**: A node took a Service's `announcing-*` annotation from another node (`from` → `to`). One after a failover is normal; a sustained rate means two nodes are announcing the same address.
+
+**Elections**
+
+- **Lease health**: Whether each node's election Lease is valid over time. A gap is a period the node announced no local-pool address.
+- **Election members and subnets**: Each node's view of the election: healthy members, subnets across all members, and subnets on the node itself. Nodes that disagree on members don't see the same Leases.
+- **Lease renewals**: Lease renewals per second, every half lease duration (5 s at the default). Failures should stay 0: repeated failures let the Lease expire.
+- **Affinity fallbacks**: Addresses of Services opted into node affinity with no preferred node eligible, so they were elected by hash instead. Counted on the winner.
+
+**BGP**
+
+- **BGP sessions**: BGP peers on each node (k8gobgp sidecar): session and admin state, time since the session was established, and flaps.
+- **Routes advertised**: Routes each node advertises to its peers, by address family.
+- **Routes received and accepted**: Routes each node received from its peers and accepted into its table, by address family.
+- **BFD sessions**: BFD sessions per node by state, when BFD is configured. BFD detects a dead peer in under a second instead of the BGP hold time.
+- **k8gobgp**: The BGP sidecar: configuration applied (1), connected to gobgpd (1), and failed reconciles and BGPNodeStatus writes.
+
+**Address guard**
+
+- **Guard per node**: The address guard on each node: program loaded (1), interfaces attached, position in the tcx chain (1 = runs first; higher, other programs see VIP traffic first), standing down (1), restart required (enabled or disabled after the agent started), and VIPs it isn't filtering or couldn't write.
+- **Guard packets**: Packets to announced addresses the guard checked, by verdict and family: `pass`, `drop`, or `would_drop` in monitor mode.
+- **Guard drops by reason**: Packets the guard dropped, or would drop in monitor mode, by reason: `port_denied`, `proto_denied`, `icmp_denied`, `malformed`, `egress_slice`. Drawn only when non-zero.
+- **Unguarded and failed VIPs**: Drawn only when non-zero. **Unguarded**: VIPs the guard isn't filtering (`not_loaded`, `map_write_failed`, `restart_pending`). **Failed**: under fail-closed, VIPs whose rules couldn't be written: `withheld` ones aren't announced from the node, `incomplete` ones may drop a Service port.
+- **Unread packets**: Frames the guard couldn't read, so dropped (or would drop in monitor mode) whatever their destination: `truncated`, or `vlan_depth` (more than two VLAN tags).
+
+**Agent health**
+
+- **Kubernetes update errors**: Syncs of Kubernetes objects that failed and are retried, in the allocator and agents, by kind: `service`, `config`, `egress`, `pool_status`, `cache_sync`. Drawn only when non-zero.
+- **Interface selector state**: Which interface selector each node uses: `default` (no LBNodeAgent), `configured`, `deselected` (no LBNodeAgent selects the node: it announces nothing), `invalid` (bad configuration: it announces nothing), or `guardUnavailable` (the fail-closed guard isn't working).
+- **Stale CRDs**: Each stale CRD and the components that report it (the allocator and every agent check). Apply the running release's CRDs (install-crds manifest).
+- **ServiceGroup status writes**: The allocator's writes of ServiceGroup status (pool usage), by outcome: `success`, `conflict`, `forbidden` (RBAC missing), `other`. Anything but success means `kubectl get sg` shows stale usage.
+
+### Egress dashboard panels
+
+Each panel's ⓘ tooltip shows the same text.
+
+**Status**
+
+- **Policy conditions False**: Egress and ClusterEgress conditions that are False now. **Policies with conditions False** names the policy.
+- **Node conditions False**: EgressNodeState (per-node egress state) conditions that are False now. **Nodes with conditions False** names the node.
+- **Agents down**: Nodes egress is programmed on whose agent has stopped renewing its Lease. Reported by the allocator, because a dead agent can't report itself.
+- **Lagging nodes**: Nodes a policy has stopped waiting for because they were too slow to confirm their datapath changes.
+- **Tunnel peers down**: Tunnel peers not answering this node's probes: traffic that must reach the node holding an address through the tunnel can't. `kubectl purelb egress dump` names them.
+- **Forward blocked**: Node/family pairs where pods' new egress flows are marked but none reaches SNAT: something on the node blocks forwarding.
+- **Pod stage bypassed**: Node/family pairs where selected pods' new flows skip the eBPF pod stage, so their traffic leaves untranslated.
+- **Mark conflict**: Nodes where another netfilter rule uses egress's mark byte.
+
+**Addresses**
+
+- **Egress addresses**: one row per egress address of each policy; see [Egress addresses table](#egress-addresses-table).
+
+**Conditions**
+
+- **Policies with conditions False**: Each False condition of each Egress (`namespace/name`) and ClusterEgress (`clusteregress/name`). `kubectl purelb egress inspect` shows the message.
+- **Nodes with conditions False**: Each False EgressNodeState condition of each node.
+- **Address faults**: Faults nodes report on egress addresses (EgressNodeState status.addressFaults), counted by reason.
+- **Datapath faults**: History of the node faults in Status: forward blocked, pod stage bypassed, tunnel peers down, mark conflict. Shows when each started and stopped; empty while all is well.
+
+**Traffic**
+
+- **Egress throughput**: Bits/s per egress address: out = pods to their destinations, return = replies. Each flow is counted twice, by role: `pod_node` on the pod's node and `announcer` on the node holding the address. `pod_node` with no `announcer` means pods are sending but nothing leaves on the address.
+- **Egress packets**: Packets/s per egress address, by direction and role, as in **Egress throughput**.
+
+**Slices**
+
+- **Slice utilization**: Each address's share of port slices in use (active + draining) over time. A rising line warns before `SlotsExhausted`, when a new node with selected pods gets no slice.
+- **Slices by state**: Active, draining and free slices per address. Draining slices are being given up and wait for their flows to end.
+- **Slot and mark changes**: **Slots repointed**: a node shutting down gracefully sent its addresses' slots through the tunnel to the nodes that remain. **Mark moves**: an unset mark field moved to another byte, away from one the node's other rules use.
+- **Pods tagged**: Pods given their egress tag, by a per-pod update (`pod`) or a full datapath apply (`full`). Mostly per-pod is normal; many full runs mean expensive reruns.
+
+**Datapath**
+
+- **Drops by reason**: Packets the egress programs dropped, by reason and family; drawn only when something drops. `fail_closed`: selected pods whose traffic couldn't be translated were blocked, not leaked.
+- **Passes by reason (top 10)**: What the egress programs mostly do with traffic: translate new flows, replies, probes. A check that traffic takes the expected path.
+- **Hardening drops**: Packets the host hardening chains dropped, by chain: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_in` (a non-node to the tunnel port).
+- **Full datapath runs by cause**: Why full datapath applies ran: the session's start, a changed plan (`spec`), or a watcher, the reconcile or a retry. A steady stream points at something churning.
+- **Datapath run duration**: p50 and p99 time of datapath runs, by kind: a full apply or a per-pod update.
+- **Pod repairs and pass fallbacks**: **Repairs**: what a full apply had to fix after a per-pod update; 0 except `overtaken`, which a CNI attaching late causes. **Fallbacks**: pods a per-pod update left to a full apply (`device` gone or wrong, `families` not all there yet, `error`).
+
+**NAT and conntrack**
+
+- **NAT flows**: Flows in the eBPF pod stage's NAT table, per node, as of the agent's last NAT sync (each full datapath apply, or after a per-pod update). Only nodes whose pod stage is `EBPF` report it: on `Netfilter` and `Unprobed` nodes it is always 0, because their translation is in the kernel's conntrack.
+- **Conntrack and flow log problems**: Drawn only when non-zero. **Conntrack insert failed**: new connections conntrack couldn't confirm (netfilter-stage nodes while the pod stage runs). **NAT GC skipped**: idle flows kept because a packet reused them after the scan. **Flow log overflows**: the flow log's event socket overflowed and lost events.
+
+**CNI**
+
+- **CNI ADD latency**: p50 and p99 time purelb-cni's ADD waits for the new pod's egress state: egress's cost to pod start.
+- **CNI requests**: Requests the agent answered for purelb-cni, by operation (ADD, DEL, PROBE) and result (`ready`, `held`, `pass`, `error`).
+- **CNI waits and chain reattaches**: **ADDs that waited for a full apply**: selected pods' ADDs that arrived while one ran. **Chain reattached**: the stage's programs attached again because another program went ahead of them (a CNI restart).
+- **CNI unrecorded pods**: Pods whose sandbox started without purelb-cni (before it was chained, or in the CNI boot window): their first packets weren't held or classified. Should stay 0.
+- **CNI snapshot age**: Age of the snapshot of pod egress state the agent last wrote for purelb-cni. A sawtooth; a line that keeps climbing means the agent stopped refreshing it.
 
 ## Terminal Monitoring
 

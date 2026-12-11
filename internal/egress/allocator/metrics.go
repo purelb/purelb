@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 
+	"purelb.io/internal/egress"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 	listers "purelb.io/pkg/generated/listers/purelb/v2"
 )
@@ -44,6 +45,22 @@ var (
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "policy_conditions_false"),
 		"Egress and ClusterEgress policies with a condition False, by condition and reason.",
 		[]string{"condition", "reason"}, nil)
+	// The dashboards' inputs (user decision 2026-12-11): which policy or
+	// node, for the Grafana tables. Alerts stay on the counts above.
+	nodeConditionFalseDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "node_condition_false"),
+		"An EgressNodeState condition that is False: one series per node and condition.",
+		[]string{"node", "condition", "reason"}, nil)
+	policyConditionFalseDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "policy_condition_false"),
+		"An Egress or ClusterEgress condition that is False: one series per policy and condition.",
+		[]string{"egress", "condition", "reason"}, nil)
+	// One series per address, whatever the cluster's size: a
+	// MultiAnnouncer address lists every node, so the names stay out.
+	addressAnnouncersDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "address_announcers"),
+		"Announcers of a policy's egress address (status.addresses); announcer names the node when there is exactly one.",
+		[]string{"egress", "ip", "family", "pool", "placement", "announcer"}, nil)
 	// agentsDownDesc counts nodes egress is programmed on whose agent has
 	// stopped renewing its Lease: the node's own metrics are gone with it,
 	// so no node-side alert can fire.
@@ -80,6 +97,9 @@ func (statusCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- addressFaultsDesc
 	ch <- policyConditionsDesc
 	ch <- agentsDownDesc
+	ch <- nodeConditionFalseDesc
+	ch <- policyConditionFalseDesc
+	ch <- addressAnnouncersDesc
 }
 
 func (statusCollector) Collect(ch chan<- prometheus.Metric) {
@@ -92,6 +112,9 @@ func (statusCollector) Collect(ch chan<- prometheus.Metric) {
 	if nss, err := l.nodeStates.List(labels.Everything()); err == nil {
 		for _, ns := range nss {
 			countFalse(nodes, ns.Status.Conditions)
+			eachFalse(ns.Status.Conditions, func(c metav1.Condition) {
+				ch <- prometheus.MustNewConstMetric(nodeConditionFalseDesc, prometheus.GaugeValue, 1, ns.Name, c.Type, c.Reason)
+			})
 			for _, f := range ns.Status.AddressFaults {
 				faults[f.Reason]++
 			}
@@ -103,11 +126,13 @@ func (statusCollector) Collect(ch chan<- prometheus.Metric) {
 	if es, err := l.egresses.List(labels.Everything()); err == nil {
 		for _, e := range es {
 			countFalse(policies, e.Status.Conditions)
+			policySeries(ch, egress.PolicyRef{Kind: egress.KindEgress, Namespace: e.Namespace, Name: e.Name}, &e.Status)
 		}
 	}
 	if cs, err := l.clusterEgresses.List(labels.Everything()); err == nil {
 		for _, c := range cs {
 			countFalse(policies, c.Status.Conditions)
+			policySeries(ch, egress.PolicyRef{Kind: egress.KindClusterEgress, Name: c.Name}, &c.Status)
 		}
 	}
 	for k, n := range nodes {
@@ -136,9 +161,29 @@ func (l *statusListers) leaseLive(node string) bool {
 }
 
 func countFalse(into map[conditionKey]int, conds []metav1.Condition) {
+	eachFalse(conds, func(c metav1.Condition) { into[conditionKey{c.Type, c.Reason}]++ })
+}
+
+func eachFalse(conds []metav1.Condition, f func(metav1.Condition)) {
 	for _, c := range conds {
 		if c.Status == metav1.ConditionFalse {
-			into[conditionKey{c.Type, c.Reason}]++
+			f(c)
 		}
+	}
+}
+
+// policySeries sends a policy's False conditions and its addresses.
+func policySeries(ch chan<- prometheus.Metric, ref egress.PolicyRef, st *purelbv2.EgressStatus) {
+	p := ref.String()
+	eachFalse(st.Conditions, func(c metav1.Condition) {
+		ch <- prometheus.MustNewConstMetric(policyConditionFalseDesc, prometheus.GaugeValue, 1, p, c.Type, c.Reason)
+	})
+	for _, a := range st.Addresses {
+		one := ""
+		if len(a.Announcers) == 1 {
+			one = a.Announcers[0]
+		}
+		ch <- prometheus.MustNewConstMetric(addressAnnouncersDesc, prometheus.GaugeValue, float64(len(a.Announcers)),
+			p, a.Address, a.Family, a.Pool, a.Placement, one)
 	}
 }
