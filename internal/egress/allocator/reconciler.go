@@ -522,11 +522,17 @@ func (r *Reconciler) membersPolicies(obj interface{}) []string {
 	if !ok {
 		return nil
 	}
-	if m.Labels[egress.LabelKind] == egress.KindClusterEgress {
+	return r.outrankable(m.Labels)
+}
+
+// outrankable are the policies the policy owning an object with labels l
+// can outrank: those in its namespace (every policy for a ClusterEgress).
+func (r *Reconciler) outrankable(l map[string]string) []string {
+	if l[egress.LabelKind] == egress.KindClusterEgress {
 		return r.allPolicies()
 	}
 	keys := r.clusterPolicies()
-	egs, _ := r.egresses.Egresses(m.Labels[egress.LabelNamespace]).List(labels.Everything())
+	egs, _ := r.egresses.Egresses(l[egress.LabelNamespace]).List(labels.Everything())
 	for _, e := range egs {
 		keys = append(keys, r.policyOf(e)...)
 	}
