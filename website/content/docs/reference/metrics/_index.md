@@ -66,7 +66,7 @@ Metric | Type | Labels | Description
 `purelb_lbnodeagent_address_renewals_total` | Counter | | Total address lifetime renewals (for non-permanent addresses)
 `purelb_lbnodeagent_address_renewal_errors_total` | Counter | | Total address renewal failures
 `purelb_lbnodeagent_address_additions_total` | Counter | | Total addresses added to interfaces
-`purelb_lbnodeagent_address_withdrawals_total` | Counter | | Total addresses withdrawn from interfaces
+`purelb_lbnodeagent_address_withdrawals_total` | Counter | | Addresses taken off an interface (a withdrawal of an address the node doesn't hold isn't counted)
 `purelb_lbnodeagent_na_sent_total` | Counter | | Total Neighbor Advertisement packets sent (IPv6)
 `purelb_lbnodeagent_na_errors_total` | Counter | | Total Neighbor Advertisement send failures
 `purelb_lbnodeagent_address_dad_failures_total` | Counter | | IPv6 addresses that failed duplicate address detection: another host on the link has the address. The node withdraws it, raises a `DADFailed` Warning event on the Service and tries again after 1 s, doubling to 5 min (most failures are an election move, where the old holder lets go within a second)

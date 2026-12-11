@@ -1140,8 +1140,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Addresses added and renewed",
-      "description": "**Added**: addresses put on an interface (a node winning an address). **Renewed**: lifetime renewals of addresses already on an interface.",
+      "title": "Addresses added, withdrawn and renewed",
+      "description": "**Added**: addresses put on an interface (a node winning an address). **Withdrawn**: addresses taken off an interface (a node losing one, or a Service going away). **Renewed**: lifetime renewals of addresses already on an interface.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1160,6 +1160,17 @@
         },
         {
           "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (node) (increase(purelb_lbnodeagent_address_withdrawals_total{node=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{node}} withdrawn",
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "C",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"

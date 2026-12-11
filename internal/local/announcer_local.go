@@ -1045,6 +1045,9 @@ func (a *announcer) deleteAddress(nsName, reason string, svcAddr net.IP) error {
 	if removed == 0 {
 		logging.Info(a.logger, "event", "withdrawAddressNotPresent", "ip", svcAddr, "service", nsName,
 			"reason", reason, "msg", "address was not on any interface at withdraw time")
+		// Not counted: every node that loses an address's election comes
+		// through here on each sync, whether or not it ever held it.
+		return nil
 	}
 	RecordAddressWithdrawal()
 

@@ -312,7 +312,7 @@ Each panel's ⓘ tooltip shows the same text.
 - **Election winner changes**: A local-pool address moving to a node from another one, counted on the node it moved to. Bursts follow a node leaving or joining; a steady stream means elections are flapping.
 - **GARP and NA sent**: Gratuitous ARP (IPv4) and unsolicited Neighbor Advertisements (IPv6) per second, sent when a node takes an address so the network learns where it moved.
 - **Announcement errors**: Drawn only when non-zero. Failed GARP and NA sends, IPv6 addresses that failed duplicate address detection (another host on the link has the address), and failed address lifetime renewals.
-- **Addresses added and renewed**: **Added**: addresses put on an interface (a node winning an address). **Renewed**: lifetime renewals of addresses already on an interface.
+- **Addresses added, withdrawn and renewed**: **Added**: addresses put on an interface (a node winning an address). **Withdrawn**: addresses taken off an interface (a node losing one, or a Service going away). **Renewed**: lifetime renewals of addresses already on an interface.
 - **Announce slot steals**: A node took a Service's `announcing-*` annotation from another node (`from` → `to`). One after a failover is normal; a sustained rate means two nodes are announcing the same address.
 
 **Elections**

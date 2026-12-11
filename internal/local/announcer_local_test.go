@@ -1847,16 +1847,44 @@ func TestWithdrawalKeepsEgressReferencedAddress(t *testing.T) {
 	a.egress = eg
 	ip := net.ParseIP("192.0.2.1")
 
+	// The address is on no interface here, so the withdrawal counter
+	// doesn't move either way: the log says whether it was withdrawn.
+	var logs strings.Builder
+	a.logger = log.NewLogfmtLogger(&logs)
+	withdrawn := func() int { return strings.Count(logs.String(), "event=withdrawAddress ip=192.0.2.1") }
+
 	announceForTest(a, "default/svc-a", "192.0.2.1")
-	before := ptu.ToFloat64(addressWithdrawals)
 	assert.NoError(t, a.deleteAddress("default/svc-a", "test", ip))
-	assert.Equal(t, before, ptu.ToFloat64(addressWithdrawals), "an address egress uses isn't withdrawn")
+	assert.Equal(t, 0, withdrawn(), "an address egress uses isn't withdrawn")
 	assert.Equal(t, []string{"default/svc-a 192.0.2.1 false"}, eg.reports)
 
 	eg.referenced = nil
 	announceForTest(a, "default/svc-a", "192.0.2.1")
 	assert.NoError(t, a.deleteAddress("default/svc-a", "test", ip))
-	assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals))
+	assert.Equal(t, 1, withdrawn())
+}
+
+// TestNetnsWithdrawalCount: address_withdrawals_total counts an address
+// taken off an interface, not a withdrawal of one the node doesn't hold,
+// which every node that lost the address's election makes on each sync.
+func TestNetnsWithdrawalCount(t *testing.T) {
+	a, eth1, _ := placeSandbox(t)
+	for _, vip := range []string{"192.0.2.10/32", "2001:db8:1::10/128"} {
+		ip, _, err := net.ParseCIDR(vip)
+		require.NoError(t, err)
+		addr, err := netlink.ParseAddr(vip)
+		require.NoError(t, err)
+		addr.Flags = syscall.IFA_F_NODAD
+		require.NoError(t, netlink.AddrAdd(eth1, addr))
+
+		before := ptu.ToFloat64(addressWithdrawals)
+		require.NoError(t, a.deleteAddress("default/svc", "lostElection", ip))
+		assert.Nil(t, addrOn(t, eth1, ip.String()), "%s withdrawn", vip)
+		assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals), "%s taken off eth1: counted", vip)
+
+		require.NoError(t, a.deleteAddress("default/svc", "lostElection", ip))
+		assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals), "%s on no interface: not counted", vip)
+	}
 }
 
 // fakeReplies is the reply steering as the announcer sees it: what it was

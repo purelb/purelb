@@ -236,6 +236,7 @@ jobs:
             setpriv --inh-caps=-all --bounding-set=-all,+net_admin,+sys_admin -- \
             ./local.test -test.v -test.run '^TestNetns' | tee local.out
           grep -q -- '--- PASS: TestNetnsPlaceEgress' local.out
+          grep -q -- '--- PASS: TestNetnsWithdrawalCount' local.out
 
   # The same tests on a matrix of distribution kernels, each in a QEMU VM:
   # the verifier differs between kernels, and the runner's tests one.

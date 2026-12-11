@@ -63,12 +63,13 @@ var (
 		Help:      "Total number of addresses added to interfaces",
 	})
 
-	// addressWithdrawals counts addresses withdrawn from interfaces.
+	// addressWithdrawals counts addresses taken off an interface. A
+	// withdrawal of an address the node doesn't hold isn't counted.
 	addressWithdrawals = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "address_withdrawals_total",
-		Help:      "Total number of addresses withdrawn from interfaces",
+		Help:      "Total number of addresses taken off an interface",
 	})
 
 	// naSent counts unsolicited IPv6 Neighbor Advertisements sent —
