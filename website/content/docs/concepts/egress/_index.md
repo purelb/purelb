@@ -10,7 +10,7 @@ Without egress, a pod's traffic leaves the cluster from its node's address, so i
 
 ## The Parts
 
-- **A policy** chooses the pods and the destinations. An `Egress` lives in the pods' namespace; a `ClusterEgress` is an administrator's policy across namespaces. Traffic to destinations the policy doesn't cover, and traffic inside the cluster, takes the CNI's normal path.
+- **A policy** chooses the pods and the destinations. An `Egress` lives in the pods' namespace; a `ClusterEgress` is an administrator's policy across namespaces, which outranks every Egress and reaches only the namespaces it names ([ClusterEgress]({{< relref "/docs/configuration/egress-policies#clusteregress" >}})). Traffic to destinations the policy doesn't cover, and traffic inside the cluster, takes the CNI's normal path.
 - **An address** of each family, allocated from a ServiceGroup that allows egress, exactly as a LoadBalancer address is. A policy can also use a LoadBalancer Service's own address, or take one address per StatefulSet pod.
 - **A holder.** One node holds a local-pool address, chosen by the same [election]({{< relref "/docs/concepts/election" >}}) as a LoadBalancer address. A remote-pool address is advertised by BGP from every node the ServiceGroup's `announcerNodeSelector` allows.
 - **Slices.** Pods on many nodes share one address. Each node with selected pods gets its own *slice*: a range of the address's source ports, 4096 ports by default. A node translates its pods' traffic to the address and a port in its slice, so a reply's port says which node it belongs to.
@@ -50,7 +50,98 @@ graph LR
     A2 -.->|"by port, to node-3"| Pod
 {{< /mermaid >}}
 
-The tunnel uses UDP port 6082 by default and carries traffic between nodes only. It adds 36 bytes over an IPv4 underlay and 56 over IPv6; PureLB clamps TCP MSS and answers oversize packets so the path MTU works ([MTU]({{< relref "/docs/configuration/egress-cnis#mtu" >}})).
+## The Tunnel
+
+Pod nodes and the nodes holding an egress address reach each other through a Geneve tunnel. It carries egress traffic between nodes only; traffic inside the cluster and traffic no policy covers never enter it.
+
+### How It Is Made
+
+When egress starts on a node, the node agent creates one Geneve device, `purelb-eg0`. It is a *collect-metadata* device: it has no fixed remote end, so one device serves every other node, and PureLB's eBPF programs set each packet's destination node as it is sent.
+
+- **Endpoints.** A node's tunnel addresses are its Node's first InternalIP of each family, which it publishes in its EgressNodeState. The outer packet uses the inner packet's family when both nodes have it, otherwise the family they share: between nodes with IPv4 InternalIPs only, IPv6 egress traffic crosses the tunnel inside IPv4.
+- **Port.** UDP 6082 by default (`spec.egress.tunnelPort` on the LBNodeAgent). It must differ from your CNI's own Geneve or VXLAN port.
+- **Encapsulation.** `spec.egress.tunnelEncapsulation`: `Auto` (the default) makes an L3 device, which carries IP packets without an inner Ethernet header, where the kernel supports it, and an L2 device otherwise. Every node must agree. In L2 mode each node has a fixed MAC address derived from its node ID, so the device needs no ARP.
+- **Restarts.** A restarted agent keeps a `purelb-eg0` that already matches, with its programs attached, and replaces one that doesn't.
+
+```sh
+kubectl get egressnodestates -o custom-columns=NODE:.metadata.name,TUNNEL:.status.capability.tunnelEncapsulation,IPV4:.status.capability.underlay.ipv4,IPV6:.status.capability.underlay.ipv6
+```
+```
+NODE     TUNNEL   IPV4            IPV6
+node-1   L3       198.51.100.11   <none>
+node-2   L3       198.51.100.12   <none>
+node-3   L3       198.51.100.13   <none>
+node-4   L3       198.51.100.14   <none>
+node-5   L3       198.51.100.15   <none>
+```
+```sh
+ip -d link show purelb-eg0     # on a node
+```
+```
+14: purelb-eg0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 65465 qdisc noqueue state UNKNOWN mode DEFAULT group default
+    link/none  promiscuity 0 allmulti 0 minmtu 68 maxmtu 65465
+    geneve external id 0 ttl auto dstport 6082 udp6zerocsumrx innerprotoinherit ...
+```
+
+`external` is the collect-metadata mode, and `innerprotoinherit` is L3.
+
+### Into the Tunnel: the Pod Node
+
+1. The stage translates the pod's packet to the egress address and a port in the node's slice, and marks it with its *slot*: one (policy, address) pair on this node.
+2. Each slot has a routing rule (preference 90) that chooses where its packets go:
+   - this node holds the address: the address's pool interface table, or `main` for a remote pool. The packet leaves directly;
+   - other nodes hold it: table 7700, whose default route is `purelb-eg0`;
+   - no other holder is available: table 7799, which refuses the packet.
+
+   Table 7700 sends the cluster's networks and every node's tunnel address back to `main`, so only traffic leaving the cluster enters the tunnel.
+3. On its way out of `purelb-eg0`, an eBPF program (`pl_steer`) picks one of the address's holders by the flow's hash, so every packet of a flow, fragments included, goes to the same node. It sets the tunnel's destination to that node's tunnel address, and the kernel encapsulates the packet and sends it from this node's own.
+
+```sh
+ip rule        # on a pod node
+```
+```
+80:	from all fwmark 0x80/0xff lookup 7800
+90:	from all fwmark 0x1/0xff lookup 7700
+90:	from all fwmark 0x2/0xff lookup 7700
+90:	from all fwmark 0x3/0xff lookup main
+90:	from all fwmark 0x5/0xff lookup main
+```
+```sh
+ip route show table 7700
+```
+```
+default dev purelb-eg0 mtu 1464
+throw 169.254.0.0/16
+throw 10.244.0.0/24
+throw 10.244.1.0/24
+throw 10.244.2.0/24
+throw 10.244.3.0/24
+throw 10.244.5.0/24
+throw 10.96.0.0/16
+throw 198.51.100.11
+throw 198.51.100.12
+throw 198.51.100.13
+throw 198.51.100.14
+throw 198.51.100.15
+throw 224.0.0.0/4
+throw 255.255.255.255
+```
+
+Here slots 1 and 2 are tunnelled to other nodes, and slots 3 and 5 belong to remote-pool addresses this node advertises itself. The IPv6 rules and table are the same, and the tunnel route carries the path MTU.
+
+### Out of the Tunnel: the Holder
+
+1. `purelb-eg0` takes the Geneve header off. An eBPF program (`pl_announce`) on the device checks the inner packet: its source must be an egress address this node holds, and its port must lie in the sending node's slice. It then sends the packet out of the address's pool interface. Anything else is dropped as forged.
+2. The reply comes back to a holder: for a remote pool, to whichever advertiser the router picks. `pl_announce`, which also runs on the node's uplinks behind the address guard, reads the destination port, finds the node whose slice the port is in, and sends the reply back through `purelb-eg0` to it, or up the local stack when the pod is on this node.
+3. On the pod's node, `pl_announce` on `purelb-eg0` passes the reply up with the reply mark (`0x80`). Its rule (preference 80, table 7800) keeps the kernel's reverse-path check pointing back into the tunnel, and the stage reverses the translation and delivers the reply to the pod.
+
+### What Guards It
+
+- The tunnel port accepts packets only from the nodes, and only at their tunnel addresses. Host processes and hostNetwork pods can't send to it; only the datapath can. Tunnel packets bypass conntrack.
+- A holder forwards only inner packets whose port is in the sending node's slice, so one node can't send as another.
+- Every 10 seconds each node probes every other egress-capable node through the tunnel, in each family they share. A node that hasn't answered for 3 intervals is unreachable: for a remote-pool address, pod nodes stop sending to an advertiser that can't be reached while another one remains.
+
+The tunnel adds 36 bytes over an IPv4 underlay and 56 over IPv6, plus 14 in L2 mode. PureLB clamps TCP MSS and answers oversize packets so the path MTU works ([MTU]({{< relref "/docs/configuration/egress-cnis#mtu" >}})). The tunnel isn't encrypted, even where the CNI encrypts traffic between nodes ([Encryption]({{< relref "/docs/configuration/egress-cnis#encryption" >}})).
 
 ## The Datapath: Two Stages
 
@@ -67,8 +158,10 @@ A selected pod must not send anything before its egress is ready, or its first p
 
 The policy's `failurePolicy` decides what happens while egress isn't ready:
 
-- `FailClosed` (the default) drops the pod's traffic leaving the cluster. A pod doesn't start on a node that can't run egress.
-- `FailOpen` lets it leave from the pod's own address.
+- `FailClosed` (the default) drops the pod's connections to the destinations its policy takes. Its other traffic is never held. A pod doesn't start on a node that can't run egress.
+- `FailOpen` lets those connections leave as they would without egress.
+
+[When egress isn't ready]({{< relref "/docs/configuration/egress-policies#when-egress-isnt-ready" >}}) has the details, including a policy with no address in a family.
 
 A policy created for pods that are already running applies to them too; nothing needs restarting. (On Cilium's netkit mode the agent can't probe for a running pod, so a running pod a `FailClosed` policy selects is held until a selected pod starts on that node: see [CNIs]({{< relref "/docs/configuration/egress-cnis" >}}).)
 

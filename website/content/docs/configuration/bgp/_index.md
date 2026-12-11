@@ -6,7 +6,7 @@ weight: 40
 
 PureLB ships [k8gobgp](https://github.com/purelb/k8gobgp) as a sidecar in the lbnodeagent DaemonSet. k8gobgp advertises [remote addresses]({{< relref "/docs/concepts/address-types#remote-addresses" >}}) to upstream BGP routers, enabling routed access to LoadBalancer Services.
 
-BGP is enabled by default. To disable it, install with the `-nobgp` manifest variant or set `gobgp.enabled=false` in Helm.
+BGP is enabled by default. To disable it, install with the `-nobgp` manifest variant or set `gobgp.enabled=false` in Helm. On a cluster where Calico's BGP is on, Calico can advertise the remote addresses instead: see [Advertising with Calico's BGP](#advertising-with-calicos-bgp).
 
 ## How It Works
 
@@ -247,6 +247,75 @@ Upgrading from k8gobgp v0.2.4 renames or removes several metrics; see the
 `/readyz` reports whether gobgpd is answering. It does **not** report BGP
 sessions: a pod can be Ready with no session established. Watch
 `bgp_peer_state` for sessions.
+
+## Advertising with Calico's BGP
+
+When Calico's BGP is on, Calico's BIRD already uses port 179, so k8gobgp can't run beside it. Remote pools still work: install PureLB without BGP (the `-nobgp` files, or `gobgp.enabled=false`) and let Calico advertise the addresses.
+
+The node agent places remote addresses on `kube-lb0` with or without k8gobgp, and Calico's BIRD learns the routes of every interface but its own (`cali*`, `kube-ipvs*`). It sends its peers only the routes it knows about, such as its pod blocks. A BGPFilter export rule adds PureLB's. Tested with Calico v3.33.
+
+{{% steps %}}
+
+1. Create a BGPFilter that accepts each remote pool's subnet on `kube-lb0`, one rule per subnet:
+
+   ```yaml
+   apiVersion: projectcalico.org/v3
+   kind: BGPFilter
+   metadata:
+     name: purelb-remote-pools
+   spec:
+     exportV4:
+     - action: Accept
+       matchOperator: In
+       cidr: 172.31.0.0/24
+       interface: kube-lb0
+     exportV6:
+     - action: Accept
+       matchOperator: In
+       cidr: fd00:2::/112
+       interface: kube-lb0
+   ```
+
+2. Name the filter in each BGPPeer that should receive the addresses. Calico runs one BIRD per family, so an IPv6 pool needs an IPv6 peer:
+
+   ```yaml
+   apiVersion: projectcalico.org/v3
+   kind: BGPPeer
+   metadata:
+     name: router-v4
+   spec:
+     peerIP: 192.0.2.1
+     asNumber: 65001
+     filters: [purelb-remote-pools]
+   ---
+   apiVersion: projectcalico.org/v3
+   kind: BGPPeer
+   metadata:
+     name: router-v6
+   spec:
+     peerIP: 2001:db8::1
+     asNumber: 65001
+     filters: [purelb-remote-pools]
+   ```
+
+3. With a Service on the pool, check what a node exports. `show protocols` names each peer's protocol:
+
+   ```sh
+   kubectl -n calico-system exec <calico-node pod> -c calico-node -- birdcl -s /var/run/calico/bird.ctl show route export Global_192_0_2_1 | grep kube-lb0
+   kubectl -n calico-system exec <calico-node pod> -c calico-node -- birdcl -s /var/run/calico/bird6.ctl show route export Global_2001_db8__1 | grep kube-lb0
+   ```
+   ```
+   172.31.0.1/32      dev kube-lb0 [direct1 18:05:38] * (240)
+   fd00:2::1/128      dev kube-lb0 [direct1 18:05:38] * (240)
+   ```
+
+   The router learns each address from every node and spreads traffic across them ([ECMP](#ecmp-load-balancing)).
+
+{{% /steps %}}
+
+When a Service is deleted, the node agent removes its address from `kube-lb0` and Calico withdraws the route. Without the filter, Calico learns the routes but sends none of them.
+
+Without k8gobgp there is no BGPNodeStatus, `kubectl purelb bgp` has nothing to show, and the k8gobgp metrics are gone. `kubectl purelb validate` warns `Remote ServiceGroups exist but no BGPConfiguration is deployed` and names the other BGP speakers that can advertise them. That's expected here, but `--strict` fails on it.
 
 ## Complete BGPConfiguration CRD Reference
 

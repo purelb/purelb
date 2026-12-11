@@ -506,7 +506,9 @@ func runValidate(ctx context.Context, c *clients, format outputFormat, strict, l
 			}
 		}
 	} else if hasRemotePool {
-		checks = append(checks, checkResult{"FAIL", "Remote ServiceGroups exist but no BGPConfiguration is deployed"})
+		// Without k8gobgp the remote addresses are still placed on the
+		// dummy interface, and another BGP speaker can advertise them.
+		checks = append(checks, checkResult{"WARN", "Remote ServiceGroups exist but no BGPConfiguration is deployed: their addresses are advertised only if another BGP speaker (such as Calico's BGP, BIRD or FRR) exports them"})
 	}
 
 	// ========== Summary ==========

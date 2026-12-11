@@ -26,7 +26,7 @@ Option | iperf3 | Default
 -------|--------|--------
 `family=4` or `6` | `-4` / `-6` | either
 `port=` | `-p` | 5201
-`time=1..60` | `-t` | 10
+`time=1..3600` | `-t` | 10
 `parallel=1..16` | `-P` | 1
 `reverse=1` | `-R`: the server sends |
 `udp=1` | `-u` |
@@ -182,6 +182,63 @@ A pod on a node that doesn't hold the address (`Route: tunnel`) sends its
 traffic through a tunnel to the holder, and its throughput includes that
 hop: in the `all=1` run above, the pod on the holder (`direct`) ran at 3.43
 Gbits/sec against 1.19 for the tunneled one.
+
+## Watch the tunnel
+
+Every node has one Geneve device, `purelb-eg0`, not one per peer: it is
+flow-based (`external`), and eBPF picks the holder for each packet. SSH to the
+nodes to watch it. Without the plugin, find the holder and the pod nodes with:
+
+```sh
+kubectl get egress -n egress-iperf-test egress-iperf \
+  -o jsonpath='{range .status.addresses[*]}{.address} {.announcers}{"\n"}{end}'
+kubectl get pods -n egress-iperf-test -o wide
+```
+
+On any node:
+
+```sh
+ip -d link show purelb-eg0   # geneve external ... dstport 6082 (innerprotoinherit = L3 mode)
+ip -s link show purelb-eg0   # counters: TX grows on pod nodes, RX on the holder
+ip rule | grep 7700          # marked pod traffic goes to table 7700
+ip route show table 7700     # default dev purelb-eg0, with throws for cluster networks
+```
+
+The port is the LBNodeAgent's `spec.egress.tunnelPort` (6082 unless set).
+Send some traffic from a pod on node-4, for example
+`kubectl exec -n egress-iperf-test <pod> -- ping -c3 203.0.113.10`, and capture
+at each point. On node-4, the underlay carries the encapsulated packets to and
+from node-3:
+
+```
+$ sudo tcpdump -ni <underlay> udp port 6082
+IP 198.51.100.4.10294 > 198.51.100.3.6082: UDP, length 92
+IP 198.51.100.3.24895 > 198.51.100.4.6082: UDP, length 92
+```
+
+On node-3, `purelb-eg0` carries the inner packets. They already come from the
+egress address: node-4 rewrote the source before encapsulating them.
+
+```
+$ sudo tcpdump -ni purelb-eg0 icmp
+IP 192.0.2.203 > 203.0.113.10: ICMP echo request, id 12773, seq 0, length 64
+IP 203.0.113.10 > 192.0.2.203: ICMP echo reply, id 12773, seq 0, length 64
+```
+
+and `-i any` on node-3 shows both legs, in from the tunnel and out the uplink:
+
+```
+$ sudo tcpdump -ni any "icmp and host 203.0.113.10"
+purelb-eg0 In  IP 192.0.2.203 > 203.0.113.10: ICMP echo request
+<uplink>   Out IP 192.0.2.203 > 203.0.113.10: ICMP echo request
+<uplink>   In  IP 203.0.113.10 > 192.0.2.203: ICMP echo reply
+purelb-eg0 Out IP 203.0.113.10 > 192.0.2.203: ICMP echo reply
+```
+
+A pod on the holder itself (`Route: direct`) doesn't use the tunnel: capture
+on the uplink alone. In L3 mode the tunnel adds 36 bytes over IPv4 (56 over
+IPv6), which is why table 7700's route carries a lower MTU (1464 on a 1500
+underlay).
 
 ## Update the code
 

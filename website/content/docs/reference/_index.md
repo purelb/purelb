@@ -1,6 +1,6 @@
 ---
 title: "Reference"
-description: "Complete reference for PureLB's CRDs, annotations, metrics, Helm values, kubectl plugin and egress limits."
+description: "Complete reference for PureLB's CRDs, annotations, metrics, Helm values, kubectl plugin, egress limits and test apps."
 weight: 50
 ---
 
@@ -10,3 +10,4 @@ weight: 50
 * [Helm Values](helm-values) -- Every Helm chart value.
 * [kubectl Plugin Reference](kubectl-plugin-reference) -- Every subcommand, with its flags and output.
 * [Egress Guarantees and Limits](egress-limits) -- What egress guarantees, and its known limits.
+* [Test Applications](test-apps) -- The repository's test apps: what each checks, how to run it, and its endpoints.

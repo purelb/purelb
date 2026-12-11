@@ -125,21 +125,29 @@ annotations:
 
 ### Force Re-Evaluation
 
-PureLB evaluates a service once at creation time. If the network environment changes after allocation -- for example, nodes are added to new subnets, ServiceGroup pools are expanded, or multi-pool ranges are updated -- existing services won't automatically pick up the changes.
-
-The `re-evaluate` annotation triggers PureLB to reprocess the service as if it were newly created:
+PureLB keeps a Service's addresses once they are allocated. Changing a ServiceGroup's pools, or which ServiceGroup a Service names, doesn't move addresses the Service already has. The `re-evaluate` annotation asks the allocator to check them against the ServiceGroup's current pools:
 
 ```yaml
 annotations:
   purelb.io/re-evaluate: "true"
 ```
 
-This is a one-shot trigger -- PureLB deletes the annotation after processing. An address that no pool of the service's ServiceGroup contains any more is released and a new one allocated from the group's current pools, family by family; addresses still inside the pools are kept. The service may also gain addresses (e.g., from newly-available multi-pool ranges).
+It is one-shot: the allocator removes the annotation once it has processed the Service.
 
-Some addresses are never moved:
-- an address pinned with `purelb.io/addresses` (or `spec.loadBalancerIP`): change the pin instead;
-- an address from an external IPAM ServiceGroup, whose pools can't tell PureLB which addresses they hold;
-- a shared address moves for the re-evaluated service only, so re-evaluate every service that shares it.
+**What re-evaluate changes:**
+- An address that no pool of the Service's ServiceGroup contains any more is released, and a new address of that family is allocated from the group's current pools. That happens when the group's ranges changed, or when the Service's `purelb.io/service-group` now names another group. Each family is checked separately.
+- A [multi-pool]({{< relref "/docs/configuration/service-groups#multi-pool-allocation" >}}) Service gets an address in each range on a subnet that now has a node, where it has none yet. This also happens without re-evaluate, the next time the Service is processed: after any ServiceGroup or LBNodeAgent change, and at least every 10 minutes. Re-evaluate does it now.
+
+**What it leaves alone:**
+- An address still inside the group's pools, even if another range would now be chosen. Re-evaluate never swaps an address that is still valid.
+- A multi-pool address on a subnet with no nodes left, while the address is still in the pool.
+- An address pinned with `purelb.io/addresses` or `spec.loadBalancerIP`: change the pin instead.
+- An address from an external IPAM ServiceGroup, whose pools can't tell PureLB which addresses they hold.
+- Every address, when the ServiceGroup the Service names doesn't exist: the allocator logs that there is nowhere to move them.
+- Which node announces an address. Elections follow node changes on their own.
+- Other Services sharing the address. It moves for the re-evaluated Service only, so re-evaluate all of them together.
+
+The old address is released before the new one is allocated. If the group has no free address of that family, the Service is left without one, with an `AllocationFailed` event, and gets one when another Service is deleted or the pool grows. Anything that uses the old address, such as DNS records or firewall rules, needs the new one.
 
 `kubectl purelb services reevaluate` sets the annotation, re-evaluates the services sharing an address together, skips the ones that never move, and waits for the result:
 
@@ -155,13 +163,12 @@ shop/web  IPv4    192.0.2.201  198.51.100.1   moved
 shop/web  IPv6    2001:db8::2  2001:db8:1::2  moved
 ```
 
-See the [plugin reference]({{< relref "/docs/reference/kubectl-plugin-reference" >}}#services-reevaluate) for selecting by ServiceGroup.
+Add `--dry-run` to see what would change first. See the [plugin reference]({{< relref "/docs/reference/kubectl-plugin-reference" >}}#services-reevaluate) for selecting by ServiceGroup.
 
-**Common use cases:**
-- A ServiceGroup's pool or subnet changed and existing services need addresses from the new range.
-- The service's `purelb.io/service-group` annotation now names another group.
-- A new subnet was added to a `multiPool` ServiceGroup and existing services need addresses on the new subnet.
-- Node topology changed and you want election re-evaluation.
+**Use it when:**
+- a ServiceGroup's pool or subnet changed, and existing Services hold addresses outside the new ranges;
+- a Service's `purelb.io/service-group` annotation now names another group;
+- a multi-pool ServiceGroup gained a subnet, and you want existing Services to get addresses there now rather than at their next processing.
 
 ## Kubernetes Service Fields
 

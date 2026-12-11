@@ -131,8 +131,6 @@ Aggregation | Example Address | Address on Interface | Route Created
 
 For remote pools with BGP, `/32` (IPv4) or `/128` (IPv6) aggregation creates host routes, giving the finest control over route advertisement and withdrawal. This is required for `externalTrafficPolicy: Local` to work correctly with remote addresses.
 
-> [!NOTE]
-> Some BGP routers reject `/32` routes by default. If your upstream router filters these, use `/30` or configure the router to accept host routes.
 
 ## Multi-Pool Allocation
 

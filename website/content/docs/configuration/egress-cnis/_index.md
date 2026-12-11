@@ -91,7 +91,7 @@ To turn egress off, first remove `cni.configMap` from Cilium's values and wait f
 - On the eBPF dataplane, the selected pods' pools on a node must share `natOutgoing`. A node that can't translate reports `NATOutgoingRequired`.
 - On the eBPF dataplane Calico's own rules use two of the four mark bytes egress can take, and the `portmap` plugin's hostPort rules a third, so only the default `0x000000ff` may be free. If another rule then uses it, the node keeps it and reports `MarkConflict` (its log says no other byte is free).
 - Calico's IPv6 node-address autodetection must not pick PureLB's addresses: see [Calico node addresses](../../getting-started/prerequisites/#calico-node-addresses).
-- Calico's BGP and k8gobgp both want port 179. Either turn off Calico's BGP and use VXLAN, or don't use PureLB's BGP there (local pools only).
+- Calico's BGP and k8gobgp both want port 179. Either turn off Calico's BGP and use VXLAN, or install PureLB without BGP and let Calico's BGP advertise remote addresses ([Advertising with Calico's BGP]({{< relref "/docs/configuration/bgp#advertising-with-calicos-bgp" >}})).
 
 ## What the eBPF stage doesn't do
 
