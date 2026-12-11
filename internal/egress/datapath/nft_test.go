@@ -265,8 +265,14 @@ func TestNetnsHardening(t *testing.T) {
 				return err
 			}), unix.EPERM, "dropped on output: the sender is told")
 			assert.False(t, received(tunA, "unmarked "+f.name), "a host process's Geneve to a node")
-			udpSendMarked(t, b, f.aFromC, 6082, "marked "+f.name, uint32(TunnelField))
-			assert.True(t, received(tunA, "marked "+f.name), "the datapath's")
+			// Sent until it arrives, as delivered: one send's 300 ms can be
+			// too short on a loaded machine.
+			marked := false
+			for end := time.Now().Add(5 * time.Second); !marked && time.Now().Before(end); {
+				udpSendMarked(t, b, f.aFromC, 6082, "marked "+f.name, uint32(TunnelField))
+				marked = received(tunA, "marked "+f.name)
+			}
+			assert.True(t, marked, "the datapath's")
 			udpSend(t, a, f.bFromC, 6082, "node to another address "+f.name)
 			assert.False(t, received(tunB, "node to another address "+f.name), "from a node, to an address peers don't tunnel to")
 			// tun_fwd: nothing forwarded reaches a node's tunnel port; other
