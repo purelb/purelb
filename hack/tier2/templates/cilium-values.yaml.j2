@@ -24,9 +24,19 @@ ipv6NativeRoutingCIDR: {{ pod_cidrs[1] }}
 routingMode: tunnel
 tunnelProtocol: geneve
 {% endif %}
+{% if cilium_profile | default('legacy') == 'netkit' %}
+# netkit profile: eBPF host routing with netkit pod devices; Cilium replaces
+# kube-proxy, so build with kube_proxy_mode: none.
+kubeProxyReplacement: true
+bpf:
+  hostLegacyRouting: false
+  datapathMode: netkit
+  masquerade: true
+{% else %}
 kubeProxyReplacement: false
 bpf:
   hostLegacyRouting: true
+{% endif %}
 bgpControlPlane:
   enabled: false
 operator:
