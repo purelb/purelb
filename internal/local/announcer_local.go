@@ -136,6 +136,14 @@ type announcer struct {
 	// sync. Written only on the service-sync goroutine.
 	quietWithdrawn map[string]string
 
+	// slots holds the interface of each Service address this node
+	// announces locally and owns: added and, where DAD applies, past it.
+	// This node's entries in a Service's announcing-* annotations are
+	// rebuilt from it on every sync (reconcileSlots). Keyed like announced
+	// (renewalKey). Written only on the service-sync goroutine; WithdrawAll
+	// runs only after that goroutine has stopped.
+	slots map[string]string
+
 	// cfg is the current configuration snapshot. A nil pointer means we
 	// are not configured and must not announce; see SetConfig. Loaded
 	// exactly once per SetBalancer cycle and threaded down, so a config
@@ -315,9 +323,8 @@ func (a *announcer) egressHook() egresshook.Agent {
 }
 
 // withdrawQuietly withdraws lbIP for reason unless it already was, for the
-// same reason, since it was last announced (see quietWithdrawn), and drops
-// any slot that still names this node.
-func (a *announcer) withdrawQuietly(svc *v1.Service, nsName, reason string, lbIP net.IP) error {
+// same reason, since it was last announced (see quietWithdrawn).
+func (a *announcer) withdrawQuietly(nsName, reason string, lbIP net.IP) error {
 	key := renewalKey(nsName, lbIP.String())
 	var err error
 	if a.quietWithdrawn[key] != reason {
@@ -328,7 +335,6 @@ func (a *announcer) withdrawQuietly(svc *v1.Service, nsName, reason string, lbIP
 			a.quietWithdrawn[key] = reason
 		}
 	}
-	a.clearOwnAnnounceSlot(svc, lbIP)
 	return err
 }
 
@@ -447,6 +453,10 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 	nsName := svc.Namespace + "/" + svc.Name
 	l := log.With(a.logger, "service", nsName)
 
+	// Every exit, the early return included, leaves this node's
+	// announcing-* entries matching what it announces.
+	defer a.reconcileSlots(svc, nsName)
+
 	// Take the config snapshot ONCE for this whole cycle and thread it
 	// down. Re-reading a.cfg per dereference is what allowed a concurrent
 	// SetConfig to nil the spec out from under an in-flight announcement.
@@ -475,7 +485,7 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 		// dummy included, so remote addresses go too.
 		for _, ingress := range svc.Status.LoadBalancer.Ingress {
 			if lbIP := net.ParseIP(ingress.IP); lbIP != nil {
-				if err := a.withdrawQuietly(svc, nsName, reason, lbIP); err != nil {
+				if err := a.withdrawQuietly(nsName, reason, lbIP); err != nil {
 					retErr = err
 				}
 			}
@@ -498,7 +508,6 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 		if err := a.deleteAddress(nsName, "ingressRemoved", oldIP); err != nil {
 			retErr = err
 		}
-		a.clearOwnAnnounceSlot(svc, oldIP)
 		delete(a.quietWithdrawn, renewalKey(nsName, oldIP.String()))
 		a.egressHook().ServicePlacement(nsName, oldIP, nil)
 		dropped = append(dropped, oldIP)
@@ -536,7 +545,7 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 				logging.Info(l, "event", "addressGuardWithheld", "ip", lbIP,
 					"msg", "not announcing: the address guard could not write this address's rules")
 			}
-			if err := a.withdrawQuietly(svc, nsName, "addressGuardWithheld", lbIP); err != nil {
+			if err := a.withdrawQuietly(nsName, "addressGuardWithheld", lbIP); err != nil {
 				retErr = err
 			}
 			continue
@@ -577,7 +586,6 @@ func (a *announcer) SetBalancer(svc *v1.Service, epSlices []*discoveryv1.Endpoin
 			if err := a.deleteAddress(nsName, "noLocalInterface", lbIP); err != nil {
 				retErr = err
 			}
-			a.clearOwnAnnounceSlot(svc, lbIP)
 			logging.Info(l, "event", "noLocalInterface", "ip", lbIP,
 				"msg", "local pool IP has no matching local interface, not announcing")
 		}
@@ -745,18 +753,16 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 				a.myNode, lbIP, announceInt.Attrs().Name, left.Round(time.Second))
 		}
 		logging.Debug(l, "op", "setBalancer", "ip", lbIP, "service", nsName, "retryIn", left, "msg", "failed DAD: not announced until the retry")
-		a.clearOwnAnnounceSlot(svc, lbIP)
 		return a.deleteAddress(nsName, "dadFailed", lbIP)
 	}
 
 	if err := addNetworkWithOptions(lbIPNet, announceInt, opts); err != nil {
 		// We won but could not configure the address, so we are not
-		// announcing it: drop any slot that still names us, and say so
-		// on the Service. Clearing the slot alone left the event stream
+		// announcing it: drop our slot, and say so on the Service. Clearing the slot alone left the event stream
 		// claiming this node was announcing an address it had failed to
 		// add, and `kubectl describe svc` is where an operator looks
 		// first.
-		a.clearOwnAnnounceSlot(svc, lbIP)
+		delete(a.slots, renewalKey(nsName, lbIP.String()))
 		a.client.Errorf(svc, "AnnouncementFailed",
 			"Node %s could not announce %s on interface %s: %s",
 			a.myNode, lbIP, announceInt.Attrs().Name, err)
@@ -786,10 +792,13 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 	}
 	a.announcingLocal(svc, lbIP, announceInt)
 
-	// Claim this IP's slot in the announcing-<family> annotation. The IP is
-	// the slot key: whichever node wins the election for it owns the entry,
-	// so we overwrite any prior holder rather than appending.
-	a.claimAnnounceSlot(svc, announceInt.Attrs().Name, lbIP)
+	// Record this IP's slot: reconcileSlots writes it to the
+	// announcing-<family> annotation when SetBalancer returns. The IP is the
+	// slot key: whichever node wins the election for it owns the entry.
+	if a.slots == nil {
+		a.slots = map[string]string{}
+	}
+	a.slots[key] = announceInt.Attrs().Name
 
 	announcing.With(prometheus.Labels{
 		"service": nsName,
@@ -1007,6 +1016,7 @@ func (a *announcer) deleteAddress(nsName, reason string, svcAddr net.IP) error {
 
 	// This service is no longer announcing the address on this node.
 	a.announced.Delete(renewalKey(nsName, svcAddr.String()))
+	delete(a.slots, renewalKey(nsName, svcAddr.String()))
 	a.egressHook().ServiceAddress(nsName, svcAddr, false)
 
 	// If some *other* service is still announcing that address from this
@@ -1212,23 +1222,6 @@ func nodeHasHealthyEndpoint(slices []*discoveryv1.EndpointSlice, node string) bo
 	return false
 }
 
-// addrFamilyName returns whether lbIP is an IPV4 or IPV6 address.
-// The return value will be "IPv6" if the address is an IPV6 address,
-// "IPv4" if it's IPV4, or "unknown" if the family can't be determined.
-func addrFamilyName(lbIP net.IP) (lbIPFamily string) {
-	lbIPFamily = "-unknown"
-
-	if nil != lbIP.To16() {
-		lbIPFamily = "-IPv6"
-	}
-
-	if nil != lbIP.To4() {
-		lbIPFamily = "-IPv4"
-	}
-
-	return
-}
-
 // poolFor returns the name and AddressPool that contains lbIP.
 // It checks both local and remote ServiceGroups.
 // If error is not nil then no pool was found.
@@ -1311,23 +1304,12 @@ func (a *announcer) otherAnnouncerOf(addr net.IP) (string, bool) {
 	return other, other != ""
 }
 
-// netipOf converts a net.IP to a canonical (unmapped) netip.Addr. The second
-// return is false if the address is not valid.
-func netipOf(ip net.IP) (netip.Addr, bool) {
-	a, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return netip.Addr{}, false
-	}
-	return a.Unmap(), true
-}
-
-// announceKeepIPs returns the Service's current ingress addresses that share
-// lbIP's family -- the set of IPs that legitimately belong in lbIP's
+// announceKeepIPs returns the Service's current ingress addresses of one
+// family -- the set of IPs that legitimately belong in that family's
 // announcing-<family> annotation key. It is the sweep set for Reconcile: a
 // slot whose IP is not among these is for an address the Service no longer
 // has, and is dropped.
-func announceKeepIPs(svc *v1.Service, lbIP net.IP) []netip.Addr {
-	wantV4 := lbIP.To4() != nil
+func announceKeepIPs(svc *v1.Service, wantV4 bool) []netip.Addr {
 	var keep []netip.Addr
 	for _, ing := range svc.Status.LoadBalancer.Ingress {
 		a, err := netip.ParseAddr(ing.IP)
@@ -1342,64 +1324,44 @@ func announceKeepIPs(svc *v1.Service, lbIP net.IP) []netip.Addr {
 	return keep
 }
 
-// claimAnnounceSlot records this node as the announcer of lbIP in the
-// annotation, taking the slot from any previous holder and sweeping slots for
-// IPs the Service no longer has. Called only on the win path.
-func (a *announcer) claimAnnounceSlot(svc *v1.Service, iface string, lbIP net.IP) {
-	addr, ok := netipOf(lbIP)
-	if !ok {
-		return
-	}
-	key := purelbv2.AnnounceAnnotation + addrFamilyName(lbIP)
-	existing := purelbv2.ParseAnnouncements(svc.Annotations[key])
-
-	// If another node currently holds this IP's slot we are taking it from
-	// them -- surface that, since two nodes announcing one IP is split-brain
-	// the IP-keyed annotation would otherwise render as a clean handover.
-	for _, e := range existing {
-		if e.IP == addr && e.Node != a.myNode {
-			RecordAnnounceSlotSteal(e.Node, a.myNode)
-			a.client.Infof(svc, "AnnounceSlotSteal",
-				"Node %s took announcement of %s from node %s", a.myNode, lbIP, e.Node)
-			break
+// reconcileSlots rebuilds this node's entries in svc's announcing-*
+// annotations from slots: an entry for each of svc's addresses this node
+// announces, none for any other. Every SetBalancer exit runs it, so an entry
+// follows its address whatever path withdrew it, and a sync retried after a
+// lost write writes it again. A steady state recomputes the same canonical
+// value, so maybeUpdateService skips the write.
+//
+// An address this node holds takes its entry from any other node -- counted
+// as a steal, since two nodes announcing one IP is split-brain the IP-keyed
+// annotation would otherwise render as a clean handover -- and sweeps entries
+// for addresses svc no longer has, as the win path always did. Other nodes'
+// entries for live addresses are theirs.
+func (a *announcer) reconcileSlots(svc *v1.Service, nsName string) {
+	for _, v4 := range []bool{true, false} {
+		key := purelbv2.AnnounceAnnotation + "-IPv6"
+		if v4 {
+			key = purelbv2.AnnounceAnnotation + "-IPv4"
 		}
-	}
-
-	mine := purelbv2.Announcement{Node: a.myNode, Interface: iface, IP: addr}
-	a.setAnnounceAnnotation(svc, key, existing.Reconcile(mine, announceKeepIPs(svc, lbIP)))
-}
-
-// clearOwnAnnounceSlot removes this node's slot for lbIP from the annotation,
-// if present. Used where this node knows it is not announcing lbIP for a
-// stable reason (no matching local interface, no config) and so no other node
-// will necessarily overwrite the slot. It only ever removes this node's own
-// entry, so it cannot race another node's claim.
-func (a *announcer) clearOwnAnnounceSlot(svc *v1.Service, lbIP net.IP) {
-	if svc.Annotations == nil {
-		return
-	}
-	key := purelbv2.AnnounceAnnotation + addrFamilyName(lbIP)
-	if svc.Annotations[key] == "" {
-		return
-	}
-	addr, ok := netipOf(lbIP)
-	if !ok {
-		return
-	}
-	existing := purelbv2.ParseAnnouncements(svc.Annotations[key])
-	kept := make(purelbv2.Announcements, 0, len(existing))
-	changed := false
-	for _, e := range existing {
-		if e.IP == addr && e.Node == a.myNode {
-			changed = true
-			continue
+		keep := announceKeepIPs(svc, v4)
+		out := slices.DeleteFunc(purelbv2.ParseAnnouncements(svc.Annotations[key]),
+			func(e purelbv2.Announcement) bool { return e.Node == a.myNode })
+		for _, ip := range keep {
+			iface, ok := a.slots[renewalKey(nsName, ip.String())]
+			if !ok {
+				continue
+			}
+			for _, e := range out {
+				if e.IP == ip {
+					RecordAnnounceSlotSteal(e.Node, a.myNode)
+					a.client.Infof(svc, "AnnounceSlotSteal",
+						"Node %s took announcement of %s from node %s", a.myNode, ip, e.Node)
+					break
+				}
+			}
+			out = out.Reconcile(purelbv2.Announcement{Node: a.myNode, Interface: iface, IP: ip}, keep)
 		}
-		kept = append(kept, e)
+		a.setAnnounceAnnotation(svc, key, out)
 	}
-	if !changed {
-		return
-	}
-	a.setAnnounceAnnotation(svc, key, kept)
 }
 
 // setAnnounceAnnotation writes the encoded annotation value, deleting the key

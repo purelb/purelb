@@ -218,9 +218,9 @@ type eventRecorder struct {
 
 func (e *eventRecorder) ForceSync() { e.syncs.Add(1) }
 
-// While an address waits for its DAD retry, announceLocal withdraws it,
-// clears this node's slot and says so on the Service once; with DAD
-// skipped the backoff doesn't apply.
+// While an address waits for its DAD retry, announceLocal withdraws it
+// (so the sync's reconcileSlots clears this node's slot) and says so on
+// the Service once; with DAD skipped the backoff doesn't apply.
 func TestAnnounceLocalWithdrawsDuringDADBackoff(t *testing.T) {
 	const ip, slotKey = "2001:db8::13", "purelb.io/announcing-IPv6"
 	ev := &eventRecorder{}
@@ -238,6 +238,7 @@ func TestAnnounceLocalWithdrawsDuringDADBackoff(t *testing.T) {
 	cfg := a.cfg.Load()
 
 	require.NoError(t, a.announceLocal(cfg, svc, nil, link, lbIP, ipNet))
+	a.reconcileSlots(svc, "default/test-svc") // as SetBalancer's return does
 	assert.Empty(t, svc.Annotations[slotKey], "slot cleared")
 	key := renewalKey("default/test-svc", ip)
 	_, announced := a.announced.Load(key)
@@ -393,6 +394,7 @@ func TestAnnounceLocalClaimsOnlyAfterDAD(t *testing.T) {
 		lbIP := net.ParseIP(ip)
 		require.NoError(t, a.announceLocal(a.cfg.Load(), svc, nil, a1, lbIP,
 			net.IPNet{IP: lbIP, Mask: net.CIDRMask(64, 128)}))
+		a.reconcileSlots(svc, "default/dad-"+ip) // as SetBalancer's return does
 		t.Cleanup(func() { a.cancelRenewal("default/dad-"+ip, ip) })
 		return a, ev, svc
 	}
@@ -422,6 +424,7 @@ func TestAnnounceLocalClaimsOnlyAfterDAD(t *testing.T) {
 		lbIP := net.ParseIP(ip)
 		require.NoError(t, a.announceLocal(a.cfg.Load(), svc, nil, a1, lbIP,
 			net.IPNet{IP: lbIP, Mask: net.CIDRMask(64, 128)}))
+		a.reconcileSlots(svc, "default/dad-"+ip)
 		assert.Equal(t, "node-a,purelb-dsa,"+ip, svc.Annotations[slotKey])
 		assert.Equal(t, []string{"AnnouncingLocal"}, ev.reasons())
 		assert.Equal(t, 1.0, ptu.ToFloat64(announcing.WithLabelValues("default/dad-"+ip, "node-a", ip)))
