@@ -63,7 +63,7 @@ var (
 	configLoaded = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
-		Name:      "config_loaded_bool",
+		Name:      "config_loaded",
 		Help:      "1 if the PureLB configuration was successfully loaded at least once.",
 	})
 )
@@ -242,7 +242,10 @@ func localAddrs() (map[netip.Addr]bool, error) {
 // routing twice in one process.
 func serveMux(logger log.Logger, health *Client) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	// ContinueOnError: a collector that fails, or a duplicate series,
+	// drops what it affects instead of failing the whole scrape with a 500.
+	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer,
+		promhttp.HandlerFor(prometheus.DefaultGatherer, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})))
 	// Liveness failures are logged at Info: they are rare and a restart
 	// follows, so the reason belongs in the log the operator reads after
 	// it. Readiness can stay false for as long as the cause lasts, so it

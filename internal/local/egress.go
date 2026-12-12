@@ -62,7 +62,7 @@ func (a *announcer) PlaceEgress(key string, ip net.IP, p egresshook.EgressPlacem
 		if ip.To4() == nil {
 			opts.Deprecated = true // as a remote VIP: never a source
 		}
-		ipNet, err := addVirtualInt(ip, cfg.dummyInt, p.Subnet, p.Aggregation, opts)
+		ipNet, _, err := addVirtualInt(ip, cfg.dummyInt, p.Subnet, p.Aggregation, opts)
 		if err != nil {
 			return err
 		}
@@ -87,7 +87,7 @@ func (a *announcer) PlaceEgress(key string, ip net.IP, p egresshook.EgressPlacem
 		opts.Deprecated = true
 	}
 	opts.SkipDAD = p.SkipDAD
-	if err := addNetworkWithOptions(ipNet, link, opts); err != nil {
+	if _, err := addNetworkWithOptions(ipNet, link, opts); err != nil {
 		return err
 	}
 	a.announced.Store(renewalKey(key, ip.String()), struct{}{})

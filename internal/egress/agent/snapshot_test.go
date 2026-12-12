@@ -78,7 +78,7 @@ func TestSnapshotWriter(t *testing.T) {
 	w := newSnapshotWriter(log.NewNopLogger(), testNode, path, desired, entry)
 	snapshots.Store(w)
 	t.Cleanup(func() { snapshots.Store(nil) })
-	assert.Zero(t, testutil.ToFloat64(snapshotAge), "not written yet")
+	assert.Zero(t, testutil.CollectAndCount(snapshotAge{}), "not written yet: no series")
 	stop := make(chan struct{})
 	defer close(stop)
 	go w.run(stop)
@@ -121,8 +121,8 @@ func TestSnapshotWriter(t *testing.T) {
 	// Rewritten every refresh (a quarter of its 1 s bound) with nothing set.
 	first := read().Written
 	require.Eventually(t, func() bool { return read().Written.After(first) }, 3*time.Second, 20*time.Millisecond)
-	assert.Greater(t, testutil.ToFloat64(snapshotAge), 0.0)
-	assert.Less(t, testutil.ToFloat64(snapshotAge), 1.0)
+	assert.Greater(t, testutil.ToFloat64(snapshotAge{}), 0.0)
+	assert.Less(t, testutil.ToFloat64(snapshotAge{}), 1.0)
 
 	// A one-hour bound refreshes each minute: the same content set again
 	// isn't written, new content at once.

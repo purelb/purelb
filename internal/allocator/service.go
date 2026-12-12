@@ -303,7 +303,7 @@ func (c *controller) setBalancer(svc *v1.Service, _ []*discoveryv1.EndpointSlice
 	if err := c.ips.Allocate(st, svc); err != nil {
 		logging.Info(l, "op", "allocateIP", "error", err, "msg", "IP allocation failed")
 		c.client.Errorf(svc, "AllocationFailed", "Failed to allocate IP for %q: %s", nsName, err)
-		recordAllocationFailure(svc, err)
+		recordAllocationFailure(st, svc, err)
 
 		// Requeue only what retrying can fix. A pool that is exhausted, a
 		// namespace boundary, a sharing conflict or a malformed address will

@@ -15,10 +15,12 @@
 package addrguard
 
 import (
+	"errors"
 	"net/netip"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"purelb.io/internal/logging"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
 
@@ -245,5 +247,8 @@ func (c collector) Collect(ch chan<- prometheus.Metric) {
 	it6 := g.objs.AgVip6.Iterate()
 	for it6.Next(&k6, &per) {
 		emit(netip.AddrFrom16(k6), per)
+	}
+	if err := errors.Join(it4.Err(), it6.Err()); err != nil {
+		logging.Debug(g.logger, "op", "addressGuard", "error", err, "msg", "reading the per-address counters; this scrape's are partial")
 	}
 }

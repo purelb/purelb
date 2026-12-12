@@ -77,10 +77,12 @@ type fakeElector struct {
 	eligible  func(string) bool
 	preferred []string
 	steering  bool
+	quiet     bool
+	forgot    []string
 }
 
-func (f *fakeElector) WinnerAmong(key string, eligible func(string) bool, preferred []string) string {
-	f.eligible, f.preferred, f.steering = eligible, preferred, false
+func (f *fakeElector) WinnerAmong(key string, eligible func(string) bool, preferred []string, quiet bool) string {
+	f.eligible, f.preferred, f.steering, f.quiet = eligible, preferred, false, quiet
 	return "owner"
 }
 
@@ -88,6 +90,8 @@ func (f *fakeElector) SteeringWinner(key string, eligible func(string) bool, pre
 	f.eligible, f.preferred, f.steering = eligible, preferred, true
 	return "steer"
 }
+
+func (f *fakeElector) ForgetKey(key string) { f.forgot = append(f.forgot, key) }
 
 func (f *fakeElector) SteeringLive() []string  { return nil }
 func (f *fakeElector) SteeringReady() []string { return nil }
@@ -116,4 +120,11 @@ func TestOwnerLookups(t *testing.T) {
 	assert.Equal(t, "steer", a.steeringOwner(s, "10.0.0.9", g, nil, ""))
 	assert.True(t, e.steering)
 	assert.False(t, e.eligible("c"))
+
+	// A Redacted group's address is asked quietly: no per-address series
+	// names the node holding it.
+	assert.False(t, e.quiet)
+	g.Spec.Egress.Tenancy = &purelbv2.EgressTenancy{StatusDetail: "Redacted"}
+	a.localOwner(s, "10.0.0.9", g, nil)
+	assert.True(t, e.quiet)
 }

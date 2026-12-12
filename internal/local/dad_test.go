@@ -265,8 +265,9 @@ func TestDADOnTheKernel(t *testing.T) {
 	a1, b1 := dadVeth(t, "purelb-dada", "purelb-dadb")
 
 	owner := func(ip string) {
-		require.NoError(t, addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
-			AddressOptions{SkipDAD: true}))
+		_, err := addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
+			AddressOptions{SkipDAD: true})
+		require.NoError(t, err)
 	}
 	// watch adds ip with DAD and follows it, removing it at once (as
 	// netplan apply would) when remove is set. deleted is what a second
@@ -286,7 +287,8 @@ func TestDADOnTheKernel(t *testing.T) {
 		seen := addrDeletes(a1, net.ParseIP(ip), done)
 		require.NotNil(t, seen, "subscribed")
 		ipNet := net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}
-		require.NoError(t, addNetworkWithOptions(ipNet, a1, opts))
+		_, err := addNetworkWithOptions(ipNet, a1, opts)
+		require.NoError(t, err)
 		require.Equal(t, dadTentative, addrDADState(a1, net.ParseIP(ip)), "%s: tentative after the add", ip)
 		var sent atomic.Int32
 		a.watchDAD(a1, net.ParseIP(ip), key, func() { sent.Add(1) })
@@ -407,8 +409,9 @@ func TestAnnounceLocalClaimsOnlyAfterDAD(t *testing.T) {
 
 	t.Run("another host has it", func(t *testing.T) {
 		const ip = "2001:db8:dad::21"
-		require.NoError(t, addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
-			AddressOptions{SkipDAD: true}))
+		_, err := addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
+			AddressOptions{SkipDAD: true})
+		require.NoError(t, err)
 		a, ev, svc := claim(ip)
 		unclaimed(t, ev, svc, ip)
 		require.Eventually(t, func() bool { _, f := a.dadFailed.Load(ip); return f }, dadWait+time.Second,

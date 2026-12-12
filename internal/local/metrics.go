@@ -55,12 +55,13 @@ var (
 		Help:      "Total number of address renewal failures",
 	})
 
-	// addressAdditions counts addresses added to interfaces.
+	// addressAdditions counts addresses put on an interface. A sync of an
+	// address already there isn't counted.
 	addressAdditions = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "address_additions_total",
-		Help:      "Total number of addresses added to interfaces",
+		Help:      "Total number of addresses put on an interface",
 	})
 
 	// addressWithdrawals counts addresses taken off an interface. A
@@ -89,32 +90,35 @@ var (
 		Help:      "Total number of unsolicited IPv6 Neighbor Advertisement send errors",
 	})
 
-	// electionWins counts how many times this node won an election.
+	// electionWins counts local addresses this node won and started
+	// announcing; a sync of one it already announces isn't counted.
 	electionWins = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "election_wins_total",
-		Help:      "Total number of election wins on this node",
+		Help:      "Local addresses this node won the election for and started announcing",
 	})
 
-	// electionLosses counts how many times this node lost an election.
+	// electionLosses counts local addresses this node announced and lost to
+	// another node; a sync of one another node holds isn't counted.
 	electionLosses = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "election_losses_total",
-		Help:      "Total number of election losses on this node",
+		Help:      "Local addresses this node was announcing and lost the election for",
 	})
 
 	// announceSlotSteals counts how often this node took over an
-	// announcing-* slot that named a different node. A sustained non-zero
-	// rate means two nodes are contending to announce the same IP
-	// (split-brain), which the IP-keyed annotation would otherwise hide.
+	// announcing-* slot that named a different node (from). One at a
+	// handover is normal: the old winner hadn't cleared its entry yet. A
+	// sustained rate means two nodes both claim the same IP (split-brain),
+	// which the IP-keyed annotation would otherwise hide.
 	announceSlotSteals = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "announce_slot_steal_total",
-		Help:      "Times this node took an announcing-* slot from another node",
-	}, []string{"from", "to"})
+		Help:      "Times this node took an announcing-* slot from another node (from); one at a handover is normal, a sustained rate means two nodes claim the same address",
+	}, []string{"from"})
 
 	// dadFailures counts IPv6 addresses that failed duplicate address
 	// detection: another host on the link has the address.
@@ -191,8 +195,8 @@ func RecordElectionLoss() {
 	electionLosses.Inc()
 }
 
-// RecordAnnounceSlotSteal records that this node (to) took an announcing-*
-// slot previously held by another node (from).
-func RecordAnnounceSlotSteal(from, to string) {
-	announceSlotSteals.WithLabelValues(from, to).Inc()
+// RecordAnnounceSlotSteal records that this node took an announcing-* slot
+// previously held by another node (from).
+func RecordAnnounceSlotSteal(from string) {
+	announceSlotSteals.WithLabelValues(from).Inc()
 }

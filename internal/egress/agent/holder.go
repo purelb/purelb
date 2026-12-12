@@ -29,8 +29,10 @@ import (
 type Elector interface {
 	// WinnerAmong is the node that announces a local address: the
 	// election among eligible nodes with the address's subnet, preferring
-	// preferred, "" while this node's lease is unhealthy.
-	WinnerAmong(key string, eligible func(node string) bool, preferred []string) string
+	// preferred, "" while this node's lease is unhealthy. A quiet key
+	// records no metric; ForgetKey drops what the election remembers.
+	WinnerAmong(key string, eligible func(node string) bool, preferred []string, quiet bool) string
+	ForgetKey(key string)
 	// SteeringWinner is the same election as this pod node sees it,
 	// keeping the last good membership while its lease is unhealthy (D1).
 	SteeringWinner(key string, eligible func(node string) bool, preferred []string) string
@@ -82,9 +84,21 @@ func eligibility(nodes cache.Indexer, g *purelbv2.ServiceGroup) func(string) boo
 
 // localOwner is the node that announces local address addr of group g,
 // preferring preferred (§5.5: preferPodNodes' Active-slice holders, or a
-// PerPod address's pod node).
+// PerPod address's pod node). A Redacted group's address records no
+// per-address metric.
 func (a *Agent) localOwner(s *session, addr string, g *purelbv2.ServiceGroup, preferred []string) string {
-	return a.elect.WinnerAmong(addr, eligibility(s.nodes, g), preferred)
+	return a.elect.WinnerAmong(addr, eligibility(s.nodes, g), preferred, groupRedacted(g))
+}
+
+// forgetElected tells the election to forget the local addresses it was
+// asked about that aren't in now. Queue goroutine only.
+func (a *Agent) forgetElected(now map[string]bool) {
+	for k := range a.elected {
+		if !now[k] && a.elect != nil {
+			a.elect.ForgetKey(k)
+		}
+	}
+	a.elected = now
 }
 
 // steeringOwner is the node this pod node steers local address addr's

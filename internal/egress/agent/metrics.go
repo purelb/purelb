@@ -41,7 +41,7 @@ var (
 		[]string{"ip", "direction", "role"}, nil)
 	hardeningDropsDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "hardening_drops_total"),
-		"Packets the host hardening chains dropped, by chain: announce_in (a new connection to an egress address, or from the tunnel), out_src (the host sourcing an egress address), tun_fwd (a forwarded packet to a node's tunnel port), tun_in (a non-node to this node's tunnel port).",
+		"Packets the host hardening chains dropped, by chain: announce_in (a new connection to an egress address, or from the tunnel), out_src (the host sourcing an egress address), tun_fwd (a forwarded packet to a node's tunnel port), tun_out (a host process or hostNetwork pod sending to a node's tunnel port), tun_in (a non-node to this node's tunnel port).",
 		[]string{"chain", "family"}, nil)
 	peersDownDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "tunnel_peers_down"),

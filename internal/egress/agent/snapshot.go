@@ -39,20 +39,27 @@ const snapshotRefresh = time.Minute
 // snapshots is the running session's snapshot writer, for the age gauge.
 var snapshots atomic.Pointer[snapshotWriter]
 
-var snapshotAge = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-	Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "cni_snapshot_age_seconds",
-	Help: "Age of the CNI plugin's snapshot this agent last wrote; 0 before its first write, or with egress off.",
-}, func() float64 {
+var snapshotAgeDesc = prometheus.NewDesc(
+	prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "cni_snapshot_age_seconds"),
+	"Age of the CNI plugin's snapshot this agent last wrote; no series before its first write, or with egress off.",
+	nil, nil)
+
+// snapshotAge reports the snapshot's age only once there is one: a 0
+// before the first write read the same as a fresh snapshot.
+type snapshotAge struct{}
+
+func (snapshotAge) Describe(ch chan<- *prometheus.Desc) { ch <- snapshotAgeDesc }
+
+func (snapshotAge) Collect(ch chan<- prometheus.Metric) {
 	if w := snapshots.Load(); w != nil {
 		if t := w.written.Load(); t != 0 {
-			return time.Since(time.Unix(0, t)).Seconds()
+			ch <- prometheus.MustNewConstMetric(snapshotAgeDesc, prometheus.GaugeValue, time.Since(time.Unix(0, t)).Seconds())
 		}
 	}
-	return 0
-})
+}
 
 func init() {
-	prometheus.MustRegister(snapshotAge)
+	prometheus.MustRegister(snapshotAge{})
 }
 
 // snapshotWriter keeps the plugin's snapshot on disk from its own

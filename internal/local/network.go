@@ -199,20 +199,29 @@ func netlinkAddr(lbIPNet net.IPNet, opts AddressOptions) (*netlink.Addr, error) 
 	return addr, nil
 }
 
-// addNetworkWithOptions adds lbIPNet to link with the specified options.
+// addNetworkWithOptions adds lbIPNet to link with the specified options, or
+// refreshes them if it is already there. added reports whether it wasn't.
 // When ValidLft and PreferedLft are non-zero, the kernel will NOT set
 // IFA_F_PERMANENT on the address, which prevents CNI plugins like Flannel
 // from incorrectly selecting VIPs as node addresses.
-func addNetworkWithOptions(lbIPNet net.IPNet, link netlink.Link, opts AddressOptions) error {
+func addNetworkWithOptions(lbIPNet net.IPNet, link netlink.Link, opts AddressOptions) (added bool, err error) {
 	addr, err := netlinkAddr(lbIPNet, opts)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	if err := netlink.AddrReplace(link, addr); err != nil {
-		return fmt.Errorf("could not add %v to %v: %w", addr, link, err)
+	// AddrAdd fails with EEXIST on an address already there; AddrReplace
+	// then sets its options as before.
+	err = netlink.AddrAdd(link, addr)
+	if errors.Is(err, syscall.EEXIST) {
+		err = netlink.AddrReplace(link, addr)
+	} else {
+		added = err == nil
 	}
-	return nil
+	if err != nil {
+		return false, fmt.Errorf("could not add %v to %v: %w", addr, link, err)
+	}
+	return added, nil
 }
 
 // addDummyInterface creates a "dummy" interface whose name is
@@ -304,9 +313,11 @@ func deleteAddr(lbIP net.IP) (int, error) {
 	return removed, nil
 }
 
-func addVirtualInt(lbIP net.IP, link netlink.Link, subnet, aggregation string, opts AddressOptions) (net.IPNet, error) {
+// addVirtualInt adds lbIP to link with the pool's prefix (or aggregation).
+// added reports whether it wasn't already there.
+func addVirtualInt(lbIP net.IP, link netlink.Link, subnet, aggregation string, opts AddressOptions) (lbIPNet net.IPNet, added bool, err error) {
 
-	lbIPNet := net.IPNet{IP: lbIP}
+	lbIPNet = net.IPNet{IP: lbIP}
 
 	// Empty aggregation defaults to using the subnet's mask
 	if aggregation == "default" || aggregation == "" {
@@ -315,25 +326,25 @@ func addVirtualInt(lbIP net.IP, link netlink.Link, subnet, aggregation string, o
 		case (nl.FAMILY_V4):
 			_, poolipnet, err := net.ParseCIDR(subnet)
 			if err != nil {
-				return lbIPNet, err
+				return lbIPNet, false, err
 			}
 
 			lbIPNet.Mask = poolipnet.Mask
 
-			if err := addNetworkWithOptions(lbIPNet, link, opts); err != nil {
-				return lbIPNet, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
+			if added, err = addNetworkWithOptions(lbIPNet, link, opts); err != nil {
+				return lbIPNet, false, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
 			}
 
 		case (nl.FAMILY_V6):
 			_, poolipnet, err := net.ParseCIDR(subnet)
 			if err != nil {
-				return lbIPNet, err
+				return lbIPNet, false, err
 			}
 
 			lbIPNet.Mask = poolipnet.Mask
 
-			if err := addNetworkWithOptions(lbIPNet, link, opts); err != nil {
-				return lbIPNet, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
+			if added, err = addNetworkWithOptions(lbIPNet, link, opts); err != nil {
+				return lbIPNet, false, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
 			}
 		}
 
@@ -343,30 +354,30 @@ func addVirtualInt(lbIP net.IP, link netlink.Link, subnet, aggregation string, o
 		case (nl.FAMILY_V4):
 			_, poolaggr, err := net.ParseCIDR("0.0.0.0" + aggregation)
 			if err != nil {
-				return lbIPNet, err
+				return lbIPNet, false, err
 			}
 
 			lbIPNet.Mask = poolaggr.Mask
 
-			if err := addNetworkWithOptions(lbIPNet, link, opts); err != nil {
-				return lbIPNet, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
+			if added, err = addNetworkWithOptions(lbIPNet, link, opts); err != nil {
+				return lbIPNet, false, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
 			}
 
 		case (nl.FAMILY_V6):
 			_, poolaggr, err := net.ParseCIDR("::" + aggregation)
 			if err != nil {
-				return lbIPNet, err
+				return lbIPNet, false, err
 			}
 
 			lbIPNet.Mask = poolaggr.Mask
 
-			if err := addNetworkWithOptions(lbIPNet, link, opts); err != nil {
-				return lbIPNet, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
+			if added, err = addNetworkWithOptions(lbIPNet, link, opts); err != nil {
+				return lbIPNet, false, fmt.Errorf("could not add %v to %v: %w", lbIPNet, link, err)
 			}
 		}
 	}
 
-	return lbIPNet, nil
+	return lbIPNet, added, nil
 }
 
 // sendGARP sends a gratuitous ARP message for ip on ifi. This is

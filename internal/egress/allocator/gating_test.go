@@ -20,6 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	ptu "github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -214,6 +217,36 @@ func TestLagEviction(t *testing.T) {
 		{Endpoints: ep.Name, Address: ep.Spec.Address, Generation: ep.Generation}}})
 	g.reconcile(t, "egress/voice/sip")
 	assert.Empty(t, g.ep(t).Spec.ExcludedNodes, "rejoined")
+	assert.Equal(t, 0.0, ptu.ToFloat64(laggingNodes.WithLabelValues("egress/voice/sip")))
+
+	// The policy gone, its lagging_nodes series goes too: an alert on it
+	// would otherwise fire on until the allocator restarts.
+	laggingNodes.WithLabelValues("egress/voice/sip").Set(1)
+	require.NoError(t, g.purelb.PurelbV2().Egresses("voice").Delete(context.Background(), "sip", metav1.DeleteOptions{}))
+	g.settle(t)
+	g.reconcile(t, "egress/voice/sip")
+	for _, l := range seriesLabels(t, laggingNodes) {
+		assert.NotEqual(t, "egress/voice/sip", l["egress"], "a deleted policy's lagging_nodes series")
+	}
+}
+
+// seriesLabels returns the label sets of c's series.
+func seriesLabels(t *testing.T, c prometheus.Collector) []map[string]string {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 1000)
+	c.Collect(ch)
+	close(ch)
+	var out []map[string]string
+	for m := range ch {
+		var d dto.Metric
+		require.NoError(t, m.Write(&d))
+		l := map[string]string{}
+		for _, p := range d.Label {
+			l[p.GetName()] = p.GetValue()
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 // A claim takes the lowest reserve, Pending until the address's announcers

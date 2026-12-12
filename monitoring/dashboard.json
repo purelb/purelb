@@ -405,7 +405,7 @@
     {
       "type": "stat",
       "title": "Fullest pool",
-      "description": "The highest addresses in use / size of any pool. Orange at 80%, red at 90%; at 100% new Services get no address from it.",
+      "description": "The highest addresses in use / size of any pool's IPv4 or IPv6 range. Orange at 80%, red at 90%; at 100% new Services of that family get no address from it.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -417,7 +417,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(max by (pool) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"}) / max by (pool) (purelb_address_pool_size{pool=~\"$pool\"}))",
+          "expr": "max(max by (pool, family) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"}) / max by (pool, family) (purelb_address_pool_size{pool=~\"$pool\"}))",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -483,7 +483,7 @@
     {
       "type": "table",
       "title": "Pools",
-      "description": "Each allocator pool (ServiceGroup): size, addresses in use, free, and the share used. Size counts both families.",
+      "description": "Each allocator pool (ServiceGroup), per family: size, addresses in use, free, and the share used.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -495,7 +495,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (pool) (purelb_address_pool_size{pool=~\"$pool\"})",
+          "expr": "max by (pool, family) (purelb_address_pool_size{pool=~\"$pool\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -507,7 +507,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (pool) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"})",
+          "expr": "max by (pool, family) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -519,7 +519,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (pool) (purelb_address_pool_size{pool=~\"$pool\"}) - max by (pool) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"})",
+          "expr": "max by (pool, family) (purelb_address_pool_size{pool=~\"$pool\"}) - max by (pool, family) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -531,7 +531,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (pool) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"}) / max by (pool) (purelb_address_pool_size{pool=~\"$pool\"})",
+          "expr": "max by (pool, family) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"}) / max by (pool, family) (purelb_address_pool_size{pool=~\"$pool\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -587,6 +587,7 @@
             },
             "renameByName": {
               "pool": "Pool",
+              "family": "Family",
               "Value #A": "Size",
               "Value #B": "In use",
               "Value #C": "Free",
@@ -594,10 +595,11 @@
             },
             "indexByName": {
               "pool": 0,
-              "Value #A": 1,
-              "Value #B": 2,
-              "Value #C": 3,
-              "Value #D": 4
+              "family": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4,
+              "Value #D": 5
             }
           }
         }
@@ -613,7 +615,7 @@
     {
       "type": "timeseries",
       "title": "Addresses in use",
-      "description": "Addresses allocated from each pool over time.",
+      "description": "Addresses allocated from each pool over time, per family.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -625,8 +627,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (pool) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"})",
-          "legendFormat": "{{pool}}",
+          "expr": "max by (pool, family) (purelb_address_pool_addresses_in_use{pool=~\"$pool\"})",
+          "legendFormat": "{{pool}} {{family}}",
           "range": true,
           "instant": false
         }
@@ -666,7 +668,7 @@
     {
       "type": "timeseries",
       "title": "Rejected allocations",
-      "description": "Allocations the allocator refused, by pool and reason: `exhausted`, `port_conflict` or `sharing_key_conflict` (a shared address), `namespace_denied`, `unknown_pool`, `no_usable_pool`, `ambiguous_namespace_default`, or a multi-pool reason. A Service that names no pool is counted under `<none>`.",
+      "description": "Allocations the allocator refused, by pool and reason: `exhausted`, `port_conflict` or `sharing_key_conflict` (a shared address), `namespace_denied`, `unknown_pool`, `no_usable_pool`, `ambiguous_namespace_default`, `other`, or a multi-pool reason. A Service that names no pool is counted under `<none>`, one that names a pool that doesn't exist under `<unknown>`.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -810,7 +812,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "label_replace(label_replace(max by (service, ip, node) (purelb_lbnodeagent_announced{node=~\"$node\"} == 1), \"family\", \"IPv4\", \"ip\", \".*\"), \"family\", \"IPv6\", \"ip\", \".*:.*\")",
+          "expr": "label_replace(label_replace(max by (service, ip, node) (purelb_lbnodeagent_announced{node=~\"$node\"} == 1), \"family\", \"ipv4\", \"ip\", \".*\"), \"family\", \"ipv6\", \"ip\", \".*:.*\")",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -890,7 +892,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "count by (node, family) (label_replace(label_replace(max by (node, ip) (purelb_lbnodeagent_announced{node=~\"$node\"} == 1), \"family\", \"IPv4\", \"ip\", \".*\"), \"family\", \"IPv6\", \"ip\", \".*:.*\"))",
+          "expr": "count by (node, family) (label_replace(label_replace(max by (node, ip) (purelb_lbnodeagent_announced{node=~\"$node\"} == 1), \"family\", \"ipv4\", \"ip\", \".*\"), \"family\", \"ipv6\", \"ip\", \".*:.*\"))",
           "legendFormat": "{{node}} {{family}}",
           "range": true,
           "instant": false
@@ -1215,7 +1217,7 @@
     {
       "type": "timeseries",
       "title": "Announce slot steals",
-      "description": "A node took a Service's `announcing-*` annotation from another node (`from` \u2192 `to`). One after a failover is normal; a sustained rate means two nodes are announcing the same address.",
+      "description": "A node took a Service's `announcing-*` annotation from another node (`from` \u2192 the node). One after a failover is normal; a sustained rate means two nodes are announcing the same address.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1227,8 +1229,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "clamp_min(sum by (from, to) (purelb_lbnodeagent_announce_slot_steal_total) - sum by (from, to) (purelb_lbnodeagent_announce_slot_steal_total offset $__interval), 0)",
-          "legendFormat": "{{from}} \u2192 {{to}}",
+          "expr": "clamp_min(sum by (from, node) (purelb_lbnodeagent_announce_slot_steal_total) - sum by (from, node) (purelb_lbnodeagent_announce_slot_steal_total offset $__interval), 0)",
+          "legendFormat": "{{from}} \u2192 {{node}}",
           "range": true,
           "instant": false
         }
@@ -1497,7 +1499,7 @@
     {
       "type": "timeseries",
       "title": "Affinity fallbacks",
-      "description": "Addresses of Services opted into node affinity with no preferred node eligible, so they were elected by hash instead. Counted on the winner.",
+      "description": "Addresses of Services opted into node affinity that lost every preferred node, so they were elected by hash instead. Counted once when an address falls back, on the winner.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1509,8 +1511,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "clamp_min(sum by (key) (purelb_election_affinity_fallback_total{node=~\"$node\"}) - sum by (key) (purelb_election_affinity_fallback_total{node=~\"$node\"} offset $__interval), 0)",
-          "legendFormat": "{{key}}",
+          "expr": "clamp_min(sum by (ip) (purelb_election_affinity_fallback_total{node=~\"$node\"}) - sum by (ip) (purelb_election_affinity_fallback_total{node=~\"$node\"} offset $__interval), 0)",
+          "legendFormat": "{{ip}}",
           "range": true,
           "instant": false
         }

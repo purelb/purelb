@@ -177,6 +177,7 @@ func (a *Agent) teardown() error {
 	a.dropNft(st)
 	*st = dpState{pinRoot: st.pinRoot}
 	markConflict.Set(0)
+	natFlows.Set(0)
 	a.setForwardBlocked(st, nil)
 	a.pools.Store(nil)
 	if r := a.replies.Load(); r != nil {

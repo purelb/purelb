@@ -47,17 +47,29 @@ const cniUnseenWait = 2 * time.Second
 var (
 	cniRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "cni_requests_total",
-		Help: "CNI plugin requests the agent answered, by operation and result (ready, held, pass, error).",
+		Help: "CNI plugin requests the agent answered, by operation (ADD, DEL, CHECK, other) and result (ready, held, pass, error).",
 	}, []string{"op", "result"})
-	cniAddSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+	// cniAddSeconds is by result: a pass is answered at once, a selected
+	// pod waits for its slice, and one distribution hid the waits.
+	cniAddSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "cni_add_duration_seconds",
-		Help:    "How long the agent took to answer a CNI ADD: the wait for a selected pod's slice and classifier.",
-		Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 30},
-	})
+		Help:    "How long the agent took to answer a CNI ADD, by result: the wait for a selected pod's slice and classifier.",
+		Buckets: []float64{0.001, 0.0025, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 30},
+	}, []string{"result"})
+
+	cniOps     = []string{cnisock.OpAdd, cnisock.OpDel, cnisock.OpCheck, "other"}
+	cniResults = []string{cnisock.ResultReady, cnisock.ResultHeld, cnisock.ResultPass, "error"}
 )
 
 func init() {
 	prometheus.MustRegister(cniRequests, cniAddSeconds)
+	// At 0 from the start, so a first error is an increase alerts see.
+	for _, r := range cniResults {
+		cniAddSeconds.WithLabelValues(r)
+		for _, op := range cniOps {
+			cniRequests.WithLabelValues(op, r)
+		}
+	}
 }
 
 // cniSandbox is a pod sandbox as the plugin reported it: its ADD's
@@ -193,9 +205,15 @@ func (a *Agent) handleCNI(req cnisock.Request) cnisock.Response {
 
 // cniAdd records the sandbox and waits up to cniHold for its pod's
 // verdict (§8.1).
-func (a *Agent) cniAdd(req cnisock.Request, sb *cniSandbox) cnisock.Response {
+func (a *Agent) cniAdd(req cnisock.Request, sb *cniSandbox) (resp cnisock.Response) {
 	start := time.Now()
-	defer func() { cniAddSeconds.Observe(time.Since(start).Seconds()) }()
+	defer func() {
+		result := resp.Result
+		if resp.Error != "" {
+			result = "error"
+		}
+		cniAddSeconds.WithLabelValues(result).Observe(time.Since(start).Seconds())
+	}()
 	a.sandboxes.Store(req.ContainerID, sb)
 	if req.Namespace == metav1.NamespaceSystem || req.Namespace == a.namespace {
 		// Never held (D35); the agent attaches the pod once it knows it.
@@ -233,7 +251,11 @@ func (a *Agent) cniAnswer(req cnisock.Request, v *cniVerdict) cnisock.Response {
 	if v.err != "" {
 		result = "error"
 	}
-	cniRequests.WithLabelValues(req.Op, result).Inc()
+	op := req.Op
+	if !slices.Contains(cniOps[:3], op) {
+		op = "other" // the label stays bounded whatever the plugin sends
+	}
+	cniRequests.WithLabelValues(op, result).Inc()
 	kv := []interface{}{"op", "egressCNI", "node", a.node, "request", req.Op, "pod", req.Namespace + "/" + req.Name,
 		"sandbox", req.ContainerID, "result", result}
 	if v.err != "" {

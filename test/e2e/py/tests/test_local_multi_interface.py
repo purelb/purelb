@@ -858,7 +858,7 @@ def _fallbacks(agent_metrics, topo: topology.Topology, address: str) -> float:
     total = 0.0
     for node in topo.node_ips:
         try:
-            total += agent_metrics(node).counter(AFFINITY_FALLBACK, key=address)
+            total += agent_metrics(node).counter(AFFINITY_FALLBACK, ip=address)
         except Exception:  # noqa: BLE001 - an unreachable node contributes nothing
             continue
     return total

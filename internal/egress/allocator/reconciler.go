@@ -732,6 +732,8 @@ func (r *Reconciler) reconcile(ref egress.PolicyRef) error {
 	}
 	if !found {
 		r.retireOrphans(ref)
+		laggingNodes.DeleteLabelValues(ref.String()) // its alert stops with it
+		redactedPolicies.Delete(ref.String())
 		return nil
 	}
 	run := &run{p: p, conds: conditions{}}

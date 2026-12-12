@@ -20,6 +20,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -485,10 +486,20 @@ func (o *Owner) publish(status map[Key]Status, held map[int]bool) {
 	}
 	o.status.Store(&status)
 	o.held.Store(&held)
-	unsteered.Reset()
+	// Set what is, then delete only what no longer is: a Reset first left a
+	// moment in which a scrape saw no series at all.
+	want := map[[3]string]float64{}
 	for k, s := range status {
 		if s.Reason != "" {
-			unsteered.With(prometheus.Labels{"family": family(k.V6), "interface": s.Ifname, "reason": s.Reason}).Add(float64(s.VIPs))
+			want[[3]string{strings.ToLower(family(k.V6)), s.Ifname, s.Reason}] += float64(s.VIPs)
+		}
+	}
+	for l, n := range want {
+		unsteered.WithLabelValues(l[0], l[1], l[2]).Set(n)
+	}
+	for k, p := range prev {
+		if l := [3]string{strings.ToLower(family(k.V6)), p.Ifname, p.Reason}; p.Reason != "" && want[l] == 0 {
+			unsteered.DeleteLabelValues(l[0], l[1], l[2])
 		}
 	}
 	if changed && o.deps.Changed != nil {
@@ -509,7 +520,7 @@ var unsteered = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Namespace: purelbv2.MetricsNamespace,
 	Subsystem: "lbnodeagent",
 	Name:      "reply_unsteered",
-	Help:      "VIPs on an interface other than the default route's whose replies aren't steered back out of it, by reason (no_gateway, mark_conflict, write_error).",
+	Help:      "VIPs on an interface other than the default route's whose replies aren't steered back out of it, by family (ipv4, ipv6) and reason (no_gateway, mark_conflict, write_error).",
 }, []string{"family", "interface", "reason"})
 
 func init() {

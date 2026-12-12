@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
@@ -217,6 +218,24 @@ func TestServeMuxEndpoints(t *testing.T) {
 	code, body = get("/metrics")
 	assert.Equal(t, http.StatusOK, code)
 	assert.Contains(t, body, "purelb_", "the PureLB metrics are on the same listener")
+
+	// A collector that emits the same series twice costs that metric, not
+	// the whole scrape.
+	dup := dupCollector{prometheus.NewDesc("purelb_test_duplicate", "test", nil, nil)}
+	require.NoError(t, prometheus.Register(dup))
+	defer prometheus.Unregister(dup)
+	code, body = get("/metrics")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Contains(t, body, "purelb_k8s_client_config_loaded", "the other metrics are still served")
+}
+
+// dupCollector emits its one series twice.
+type dupCollector struct{ d *prometheus.Desc }
+
+func (c dupCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.d }
+func (c dupCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(c.d, prometheus.GaugeValue, 1)
+	ch <- prometheus.MustNewConstMetric(c.d, prometheus.GaugeValue, 1)
 }
 
 // TestServeMuxOverIPv6 proves the probe endpoints answer over IPv6, not

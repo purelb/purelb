@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -342,6 +344,17 @@ func TestCNISocket(t *testing.T) {
 	sbv, found := f.a.sandboxes.Load("c-a")
 	require.True(t, found)
 	assert.Equal(t, 17, sbv.(*cniSandbox).hostIfindex, "the host-side device ADD named")
+	// Its wait is in the ADD histogram as ready; an operation the agent
+	// doesn't know is counted as "other", never by what the plugin sent.
+	var h dto.Metric
+	require.NoError(t, cniAddSeconds.WithLabelValues(cnisock.ResultReady).(prometheus.Histogram).Write(&h))
+	assert.Positive(t, h.GetHistogram().GetSampleCount())
+	assert.Equal(t, len(cniResults), testutil.CollectAndCount(cniAddSeconds), "every result's histogram exists from the start")
+	otherOps := testutil.ToFloat64(cniRequests.WithLabelValues("other", "error"))
+	assert.NotEmpty(t, call(cnisock.Request{Op: "NOT-AN-OP", ContainerID: "c-x"}).Error)
+	assert.Equal(t, otherOps+1, testutil.ToFloat64(cniRequests.WithLabelValues("other", "error")))
+	assert.Zero(t, testutil.ToFloat64(cniRequests.WithLabelValues("NOT-AN-OP", "error")))
+	cniRequests.DeleteLabelValues("NOT-AN-OP", "error") // made by the check above
 
 	// The snapshot the plugin decides by without the agent (D35).
 	var snap cnisock.Snapshot
@@ -357,7 +370,7 @@ func TestCNISocket(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), snap.Written, 5*time.Second)
 	// The writer records its write and asks for the chain just after the
 	// file appears.
-	require.Eventually(t, func() bool { return testutil.ToFloat64(snapshotAge) > 0 }, 5*time.Second, 20*time.Millisecond,
+	require.Eventually(t, func() bool { return testutil.ToFloat64(snapshotAge{}) > 0 }, 5*time.Second, 20*time.Millisecond,
 		"the session's writer reports its age")
 	// With a snapshot written, purelb-cni is asked to chain the plugin.
 	var d cnisock.Desired
@@ -491,7 +504,7 @@ func TestCNISocket(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 	require.Eventually(t, func() bool { ns := f.nodeState(); return ns != nil && len(ns.Status.Claims) == 0 },
 		5*time.Second, 20*time.Millisecond)
-	assert.Zero(t, testutil.ToFloat64(snapshotAge), "egress off")
+	assert.Zero(t, testutil.CollectAndCount(snapshotAge{}), "egress off: no series")
 	assert.Zero(t, testutil.ToFloat64(cniUnrecorded), "egress off")
 	// The installer is asked to remove the plugin (D26); none answers
 	// here, so the snapshot stays, passing every pod.

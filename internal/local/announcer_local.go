@@ -712,8 +712,12 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 	}
 	if winner != a.myNode {
 		// We lost the election so we'll withdraw any announcement that
-		// we might have been making
-		RecordElectionLoss()
+		// we might have been making. A loss counts only when it takes the
+		// address from this node, not on every sync of an address another
+		// node holds.
+		if _, was := a.announced.Load(renewalKey(nsName, lbIP.String())); was {
+			RecordElectionLoss()
+		}
 		logging.Debug(l, "msg", "notWinner", "node", a.myNode, "winner", winner, "service", nsName, "memberCount", a.election.MemberCount())
 		return a.deleteAddress(nsName, "lostElection", lbIP)
 	}
@@ -721,11 +725,8 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 	// We won the election so we'll add the service address to our
 	// node's default interface so linux will respond to ARP
 	// requests for it.
-	// Winning the election is true as soon as it happens, so it is
-	// recorded here. Claiming to ANNOUNCE is not true until the address
-	// is on the interface, so that event is emitted after the add
-	// succeeds -- see below.
-	RecordElectionWin()
+	// A win is counted once the address is on the interface, and only
+	// when this node wasn't already announcing it -- see below.
 	logging.Info(l, "msg", "electionWon", "node", a.myNode, "service", nsName, "memberCount", a.election.MemberCount())
 
 	opts := getLocalAddressOptions(cfg)
@@ -756,7 +757,8 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 		return a.deleteAddress(nsName, "dadFailed", lbIP)
 	}
 
-	if err := addNetworkWithOptions(lbIPNet, announceInt, opts); err != nil {
+	added, err := addNetworkWithOptions(lbIPNet, announceInt, opts)
+	if err != nil {
 		// We won but could not configure the address, so we are not
 		// announcing it: drop our slot, and say so on the Service. Clearing the slot alone left the event stream
 		// claiming this node was announcing an address it had failed to
@@ -768,10 +770,14 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 			a.myNode, lbIP, announceInt.Attrs().Name, err)
 		return err
 	}
-	RecordAddressAddition()
+	if added {
+		RecordAddressAddition()
+	}
 	a.steer(lbIP, announceInt)
 	key := renewalKey(nsName, lbIP.String())
-	a.announced.Store(key, struct{}{})
+	if _, was := a.announced.LoadOrStore(key, struct{}{}); !was {
+		RecordElectionWin()
+	}
 	a.egressHook().ServiceAddress(nsName, lbIP, true)
 	a.scheduleRenewal(nsName, lbIPNet, announceInt, opts)
 
@@ -884,7 +890,7 @@ func (a *announcer) announceRemote(cfg *announcerConfig, svc *v1.Service, epSlic
 	if lbIP.To4() == nil {
 		opts.Deprecated = true
 	}
-	lbIPNet, err := addVirtualInt(lbIP, cfg.dummyInt, group.Subnet, group.Aggregation, opts)
+	lbIPNet, added, err := addVirtualInt(lbIP, cfg.dummyInt, group.Subnet, group.Aggregation, opts)
 	if err != nil {
 		// Report the failure on the Service. Returning the error alone
 		// logs it on the agent, but an operator reads `kubectl describe
@@ -905,7 +911,9 @@ func (a *announcer) announceRemote(cfg *announcerConfig, svc *v1.Service, epSlic
 	logging.Info(l, "msg", "announcingNonLocal", "node", a.myNode, "service", nsName, "interface", cfg.dummyInt.Attrs().Name, "group", groupName)
 	a.client.Infof(svc, "AnnouncingNonLocal", "Announcing %s from node %s interface %s", lbIP, a.myNode, cfg.dummyInt.Attrs().Name)
 
-	RecordAddressAddition()
+	if added {
+		RecordAddressAddition()
+	}
 	a.announced.Store(renewalKey(nsName, lbIP.String()), struct{}{})
 	a.egressHook().ServiceAddress(nsName, lbIP, true)
 	a.scheduleRenewal(nsName, lbIPNet, cfg.dummyInt, opts)
@@ -1355,7 +1363,7 @@ func (a *announcer) reconcileSlots(svc *v1.Service, nsName string) {
 			}
 			for _, e := range out {
 				if e.IP == ip {
-					RecordAnnounceSlotSteal(e.Node, a.myNode)
+					RecordAnnounceSlotSteal(e.Node)
 					a.client.Infof(svc, "AnnounceSlotSteal",
 						"Node %s took announcement of %s from node %s", a.myNode, ip, e.Node)
 					break
@@ -1436,7 +1444,7 @@ func (a *announcer) renewAddress(key string) {
 		return
 	}
 
-	if err := addNetworkWithOptions(renewal.ipNet, renewal.link, renewal.opts); err != nil {
+	if _, err := addNetworkWithOptions(renewal.ipNet, renewal.link, renewal.opts); err != nil {
 		RecordAddressRenewalError()
 		logging.Info(a.logger, "op", "renewAddress", "key", key, "error", err)
 		// Still reschedule - transient errors shouldn't stop renewal

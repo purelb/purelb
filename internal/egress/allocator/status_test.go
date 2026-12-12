@@ -610,13 +610,15 @@ func TestStatusCollector(t *testing.T) {
 	currentStatus.Store(&statusListers{egresses: listers.NewEgressLister(eIdx),
 		clusterEgresses: listers.NewClusterEgressLister(cIdx), nodeStates: listers.NewEgressNodeStateLister(nsIdx),
 		leases: lIdx, namespace: testNS})
+	// c's group is Redacted: its address is in no per-address series.
+	redactedPolicies.Store("clusteregress/c", true)
+	t.Cleanup(func() { redactedPolicies.Delete("clusteregress/c") })
 
 	require.NoError(t, ptu.CollectAndCompare(statusCollector{}, strings.NewReader(`
 # HELP purelb_egress_address_announcers Announcers of a policy's egress address (status.addresses); announcer names the node when there is exactly one.
 # TYPE purelb_egress_address_announcers gauge
-purelb_egress_address_announcers{announcer="a",egress="egress/x/e",family="IPv4",ip="192.0.2.10",placement="SingleAnnouncer",pool="p4"} 1
-purelb_egress_address_announcers{announcer="",egress="egress/x/e",family="IPv6",ip="2001:db8::10",placement="MultiAnnouncer",pool="p6"} 2
-purelb_egress_address_announcers{announcer="",egress="clusteregress/c",family="IPv6",ip="2001:db8::20",placement="SingleAnnouncer",pool="p6"} 0
+purelb_egress_address_announcers{announcer="a",egress="egress/x/e",family="ipv4",ip="192.0.2.10",placement="SingleAnnouncer",pool="p4"} 1
+purelb_egress_address_announcers{announcer="",egress="egress/x/e",family="ipv6",ip="2001:db8::10",placement="MultiAnnouncer",pool="p6"} 2
 # HELP purelb_egress_agents_down Nodes egress is programmed on (EgressNodeState status.programmed) whose agent's Lease has lapsed.
 # TYPE purelb_egress_agents_down gauge
 purelb_egress_agents_down 1

@@ -63,6 +63,9 @@ var (
 
 func init() {
 	prometheus.MustRegister(chainReattached, natInsertFailed, natFlows, natGCSkipped)
+	// At 0 from the start, so a first failure is an increase alerts see.
+	natInsertFailed.WithLabelValues("ipv4")
+	natInsertFailed.WithLabelValues("ipv6")
 }
 
 // linkIfindex is the device a tcx or netkit link is attached to, 0 when it is

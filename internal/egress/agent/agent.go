@@ -139,6 +139,9 @@ type Agent struct {
 	// address's holders. Queue goroutine only.
 	services   map[netip.Addr]map[string]bool
 	placements map[netip.Addr]map[string]egresshook.ServicePlacement
+	// elected are the local addresses asked of the election, forgotten
+	// there once they are gone. Queue goroutine only.
+	elected map[string]bool
 
 	// placer places dedicated addresses (the announcer). placed are the
 	// ones placed, shared the held shared ones (placed by their Service),

@@ -15,6 +15,7 @@
 package allocator
 
 import (
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -178,12 +179,15 @@ func policySeries(ch chan<- prometheus.Metric, ref egress.PolicyRef, st *purelbv
 	eachFalse(st.Conditions, func(c metav1.Condition) {
 		ch <- prometheus.MustNewConstMetric(policyConditionFalseDesc, prometheus.GaugeValue, 1, p, c.Type, c.Reason)
 	})
+	if _, hide := redactedPolicies.Load(p); hide {
+		return // a Redacted group's addresses are in no per-address metric
+	}
 	for _, a := range st.Addresses {
 		one := ""
 		if len(a.Announcers) == 1 {
 			one = a.Announcers[0]
 		}
 		ch <- prometheus.MustNewConstMetric(addressAnnouncersDesc, prometheus.GaugeValue, float64(len(a.Announcers)),
-			p, a.Address, a.Family, a.Pool, a.Placement, one)
+			p, a.Address, strings.ToLower(a.Family), a.Pool, a.Placement, one)
 	}
 }
