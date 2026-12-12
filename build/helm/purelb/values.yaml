@@ -115,13 +115,22 @@ Prometheus:
       ##       description: Redis&trade; instance {{ "{{ $labels.instance }}" }} is down
       rules: []
       ## Add PureLB's address guard alerts alongside any rules above (needs
-      ## enabled: true): a node standing down, VIPs left unfiltered,
-      ## interfaces the guard isn't attached to, VIP rules that couldn't be
-      ## written, and a restart pending after enabling or disabling it.
+      ## enabled: true): a node standing down (critical when every node
+      ## has), VIPs left unfiltered, interfaces the guard isn't attached to,
+      ## VIP rules that couldn't be written, and a restart pending after
+      ## enabling or disabling it.
       addressGuardAlerts: false
       ## Render PureLB's egress alerts (needs egress.enabled, and the allocator's
       ## metrics scraped too). Each alert names its runbook.
       egressAlerts: false
+      ## Render PureLB's load-balancing alerts: components down, pools
+      ## exhausted, Leases, BGP and BFD sessions, k8gobgp, GARP/NA errors,
+      ## duplicate addresses, LBNodeAgent selection, stale CRDs, addresses
+      ## announced by two nodes or by none, and addresses deleted under PureLB.
+      ## Needs the allocator's and k8gobgp's metrics scraped too, with the
+      ## node label the ServiceMonitors add, and kube-state-metrics for
+      ## PurelbDaemonSetUnavailable. Each alert names its runbook.
+      loadBalancingAlerts: false
 
   # k8gobgp sidecar: 7473 (k8gobgp_* controller metrics) and 7475 (gobgpd's
   # own bgp_* metrics). Requires gobgp.enabled and Prometheus Operator.

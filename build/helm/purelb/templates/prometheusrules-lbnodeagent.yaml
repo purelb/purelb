@@ -34,7 +34,8 @@ spec:
   {{- $rules := .Values.Prometheus.lbnodeagent.prometheusRules.rules }}
   {{- $guard := .Values.Prometheus.lbnodeagent.prometheusRules.addressGuardAlerts }}
   {{- $egress := .Values.Prometheus.lbnodeagent.prometheusRules.egressAlerts }}
-  {{- if or $rules $guard $egress }}
+  {{- $lb := .Values.Prometheus.lbnodeagent.prometheusRules.loadBalancingAlerts }}
+  {{- if or $rules $guard $egress $lb }}
   groups:
     {{- with $rules }}
     - name: purelb
@@ -59,6 +60,8 @@ spec:
               Only failurePolicy open announces unfiltered VIPs. A guard enabled
               after lbnodeagent started (restart_pending) is
               PurelbAddressGuardRestartRequired.
+            query: purelb_address_guard_unguarded_vips
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardunguardedvips
         - alert: PurelbAddressGuardStandingDown
           expr: purelb_address_guard_standing_down == 1
           for: 2m
@@ -72,6 +75,19 @@ spec:
               other nodes carry its addresses. If every node stands down, the
               addresses are unreachable. The node's Warning Events and
               guardStandingDown log say why.
+            query: purelb_address_guard_standing_down
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardstandingdown
+        - alert: PurelbAddressGuardAllStandingDown
+          expr: count(purelb_address_guard_standing_down == 1) == count(purelb_address_guard_standing_down)
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: Every PureLB node has stood down
+            description: >-
+              The address guard isn't working on any of the {{`{{ $value }}`}} nodes running it, and its failurePolicy is closed: no node announces local addresses.
+            query: purelb_address_guard_standing_down
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardallstandingdown
         - alert: PurelbAddressGuardAttachErrors
           expr: purelb_address_guard_unattached_interfaces == 1
           for: 5m
@@ -84,6 +100,8 @@ spec:
               {{`{{ $labels.instance }}`}}. Under failurePolicy open, VIP traffic arriving
               on that interface is not filtered; under closed, the node stands down
               (PurelbAddressGuardStandingDown). The guardAttachFailed log says why.
+            query: purelb_address_guard_unattached_interfaces
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardattacherrors
         - alert: PurelbAddressGuardFailedVIPs
           expr: purelb_address_guard_failed_vips > 0
           for: 5m
@@ -97,6 +115,8 @@ spec:
               withheld: not announced from this node, since they can't be filtered;
               incomplete: filtered by rules that don't match their Services yet,
               so a Service port may be dropped. The guardMapWriteFailed log names them.
+            query: purelb_address_guard_failed_vips
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardfailedvips
         - alert: PurelbAddressGuardRestartRequired
           expr: purelb_address_guard_restart_required == 1
           for: 15m
@@ -110,6 +130,8 @@ spec:
               enabled guard filters nothing, and a disabled one stays loaded,
               until lbnodeagent is restarted (kubectl -n {{ .Release.Namespace }} rollout
               restart daemonset/lbnodeagent).
+            query: purelb_address_guard_restart_required
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardrestartrequired
     {{- end }}
     {{- if $egress }}
     - name: purelb-egress
@@ -123,6 +145,7 @@ spec:
             summary: Egress addresses have no announcer
             description: >-
               {{`{{ $value }}`}} egress polic(ies) have an address no node with a live Lease announces, so traffic through it is not reaching the network. kubectl get egress -A shows the Announced condition.
+            query: purelb_egress_policy_condition_false{condition="Announced"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnoannouncer
         - alert: PurelbEgressSplitBrain
           expr: purelb_egress_policy_conditions_false{condition="Announced",reason="SplitBrain"} > 0
@@ -133,6 +156,7 @@ spec:
             summary: An egress address has two announcers
             description: >-
               {{`{{ $value }}`}} egress polic(ies) have a SingleAnnouncer address more than one node reports announcing. Replies may reach the wrong node.
+            query: purelb_egress_policy_condition_false{condition="Announced"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssplitbrain
         - alert: PurelbEgressNATInsertFailed
           expr: rate(purelb_egress_nat_insert_failed_total[5m]) > 0
@@ -143,26 +167,40 @@ spec:
             summary: The eBPF stage is out of NAT ports on {{`{{ $labels.instance }}`}}
             description: >-
               New {{`{{ $labels.family }}`}} flows from selected pods on {{`{{ $labels.instance }}`}} are dropped: their slice has no free port, or the NAT table is full.
+            query: rate(purelb_egress_nat_insert_failed_total[5m])
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
         - alert: PurelbEgressConntrackInsertFailed
           expr: rate(purelb_egress_conntrack_insert_failed_total[5m]) > 0
           for: 5m
           labels:
-            severity: critical
+            severity: warning
           annotations:
             summary: Conntrack refuses new connections on egress node {{`{{ $labels.instance }}`}}
             description: >-
               Conntrack on {{`{{ $labels.instance }}`}} refuses new connections, which is how a netfilter-stage slice with no free port fails. The counter is node-wide: check the agent's egressConntrack log lines.
-            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
+            query: rate(purelb_egress_conntrack_insert_failed_total[5m])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressconntrackinsertfailed
         - alert: PurelbEgressSliceExhaustion
-          expr: purelb_egress_slice_utilization_ratio >= 0.8
+          expr: purelb_egress_slice_utilization_ratio >= 0.8 < 0.95
           for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress address {{`{{ $labels.ip }}`}} is running out of slices
+            description: >-
+              {{`{{ $value | humanizePercentage }}`}} of {{`{{ $labels.ip }}`}}'s usable slices are active or draining. New pod nodes can't get one once none are free.
+            query: purelb_egress_slice_utilization_ratio
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssliceexhaustion
+        - alert: PurelbEgressSliceExhaustion
+          expr: purelb_egress_slice_utilization_ratio >= 0.95
+          for: 5m
           labels:
             severity: critical
           annotations:
             summary: Egress address {{`{{ $labels.ip }}`}} is running out of slices
             description: >-
               {{`{{ $value | humanizePercentage }}`}} of {{`{{ $labels.ip }}`}}'s usable slices are active or draining. New pod nodes can't get one once none are free.
+            query: purelb_egress_slice_utilization_ratio
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssliceexhaustion
         - alert: PurelbEgressChainMissing
           expr: purelb_egress_node_conditions_false{condition="DatapathCompatible",reason=~"ChainMissing|CNIChainMissing"} > 0
@@ -173,6 +211,7 @@ spec:
             summary: The egress CNI plugin isn't chained on some nodes
             description: >-
               {{`{{ $value }}`}} node(s) report {{`{{ $labels.reason }}`}}: new pods there start without egress's check. EgressNodeState conditions name the cause.
+            query: purelb_egress_node_condition_false{condition="DatapathCompatible"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresschainmissing
         - alert: PurelbEgressCNIAddFailing
           expr: rate(purelb_egress_cni_requests_total{op="ADD",result="error"}[5m]) > 0
@@ -183,6 +222,7 @@ spec:
             summary: Egress CNI ADDs are failing on {{`{{ $labels.instance }}`}}
             description: >-
               Pods on {{`{{ $labels.instance }}`}} can't start because the egress plugin's ADD fails. kubelet retries; the agent's log gives each error.
+            query: rate(purelb_egress_cni_requests_total{op="ADD"}[5m])
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscniaddfailing
         - alert: PurelbEgressCNIAddSlow
           expr: histogram_quantile(0.99, sum by (le) (rate(purelb_egress_cni_add_duration_seconds_bucket[5m]))) > 25
@@ -193,6 +233,7 @@ spec:
             summary: Egress CNI ADDs are near their hold limit
             description: >-
               The p99 wait for a selected pod's slice and classifier is {{`{{ $value | humanizeDuration }}`}}, against a 25 s hold. Pods will start without their slice or fail, as their failurePolicy says.
+            query: histogram_quantile(0.99, sum by (le, instance) (rate(purelb_egress_cni_add_duration_seconds_bucket[5m])))
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscniaddslow
         - alert: PurelbEgressDatapathFailed
           expr: purelb_egress_node_conditions_false{condition="DatapathReady",reason="ApplyFailed"} > 0
@@ -203,9 +244,10 @@ spec:
             summary: The egress datapath failed on some nodes
             description: >-
               {{`{{ $value }}`}} node(s) couldn't load or program the egress datapath and keep retrying. The EgressNodeState condition message and the agent's log give the error.
+            query: purelb_egress_node_condition_false{condition="DatapathReady"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressdatapathfailed
         - alert: PurelbEgressForgedDrops
-          expr: rate(purelb_egress_datapath_packets_total{action="drop",reason=~"forged_.+|not_announcer"}[5m]) > 0
+          expr: rate(purelb_egress_datapath_packets_total{action="drop",reason=~"forged_.+|not_announcer|tunnel_port"}[5m]) > 0
           for: 10m
           labels:
             severity: warning
@@ -213,6 +255,7 @@ spec:
             summary: Egress is dropping forged or misdirected packets on {{`{{ $labels.instance }}`}}
             description: >-
               {{`{{ $labels.instance }}`}} drops {{`{{ $labels.family }}`}} packets as {{`{{ $labels.reason }}`}}: something is sending to an egress address or the tunnel port that shouldn't, or the network routes replies to a node that isn't the announcer.
+            query: rate(purelb_egress_datapath_packets_total{action="drop"}[5m]) > 0
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforgeddrops
         - alert: PurelbEgressGenerationLag
           expr: purelb_egress_lagging_nodes > 0
@@ -223,6 +266,7 @@ spec:
             summary: Nodes are lagging on egress policy {{`{{ $labels.egress }}`}}
             description: >-
               {{`{{ $value }}`}} node(s) were evicted from {{`{{ $labels.egress }}`}}'s gating for not acking its slice table, and may serve a stale one until they catch up.
+            query: purelb_egress_lagging_nodes
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressgenerationlag
         - alert: PurelbEgressDADFailed
           expr: purelb_egress_node_address_faults{reason="DADFailed"} > 0
@@ -233,6 +277,7 @@ spec:
             summary: An egress address failed duplicate address detection
             description: >-
               {{`{{ $value }}`}} node report(s): another host on the link has the address. It isn't announced there; the node retries with backoff.
+            query: purelb_egress_node_address_faults
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressdadfailed
         - alert: PurelbEgressForwardBlocked
           expr: purelb_egress_forward_blocked == 1
@@ -243,6 +288,7 @@ spec:
             summary: Forwarded egress traffic is blocked on {{`{{ $labels.instance }}`}}
             description: >-
               New {{`{{ $labels.family }}`}} egress flows on {{`{{ $labels.instance }}`}} are marked but none reaches its SNAT: a forward filter (Docker, firewalld), rp_filter, or a NetworkPolicy denying every selected pod.
+            query: purelb_egress_forward_blocked == 1
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforwardblocked
         - alert: PurelbEgressAgentDown
           expr: purelb_egress_agents_down > 0
@@ -253,6 +299,7 @@ spec:
             summary: Egress is programmed on {{`{{ $value }}`}} node(s) whose agent is down
             description: >-
               {{`{{ $value }}`}} node(s) have egress programmed but their agent's Lease has lapsed: the node's datapath runs on as it was left, nothing updates it, and FailClosed pods there can't start.
+            query: purelb_egress_agents_down
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressagentdown
         - alert: PurelbEgressPodStageBypassed
           expr: purelb_egress_pod_stage_bypassed == 1
@@ -263,16 +310,18 @@ spec:
             summary: Selected pods' egress traffic leaves untranslated on {{`{{ $labels.instance }}`}}
             description: >-
               New {{`{{ $labels.family }}`}} flows of selected pods on {{`{{ $labels.instance }}`}} leave their devices but none reaches the eBPF pod stage: their traffic leaves from the pods' own addresses, FailClosed policies included.
+            query: purelb_egress_pod_stage_bypassed
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspodstagebypassed
         - alert: PurelbEgressTunnelPeerDown
-          expr: purelb_egress_tunnel_peers_down > 0
+          expr: purelb_egress_tunnel_peer_unreachable == 1
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: Egress tunnel peers aren't answering {{`{{ $labels.instance }}`}}
+            summary: Egress tunnel peer {{`{{ $labels.peer }}`}} isn't answering {{`{{ $labels.instance }}`}} ({{`{{ $labels.family }}`}})
             description: >-
-              {{`{{ $value }}`}} peer(s) don't answer {{`{{ $labels.instance }}`}}'s probes. kubectl purelb egress dump names them; a firewall on the tunnel port is the usual cause.
+              {{`{{ $labels.peer }}`}} doesn't answer {{`{{ $labels.instance }}`}}'s {{`{{ $labels.family }}`}} probes, so egress traffic between them is lost. A firewall on the tunnel port is the usual cause.
+            query: purelb_egress_tunnel_peer_unreachable
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresstunnelpeerdown
         - alert: PurelbEgressUnderlayUnencrypted
           expr: purelb_egress_node_conditions_false{condition="UnderlayEncrypted",reason="UnderlayUnencrypted"} > 0
@@ -283,6 +332,7 @@ spec:
             summary: Egress traffic bypasses node-to-node encryption
             description: >-
               {{`{{ $value }}`}} node(s) encrypt node-to-node traffic, but the egress tunnel doesn't pass through it.
+            query: purelb_egress_node_condition_false{condition="UnderlayEncrypted"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressunderlayunencrypted
         - alert: PurelbEgressCNISnapshotOld
           expr: purelb_egress_cni_snapshot_age_seconds > 1800
@@ -293,6 +343,7 @@ spec:
             summary: The egress CNI snapshot on {{`{{ $labels.instance }}`}} is going stale
             description: >-
               {{`{{ $labels.instance }}`}}'s agent last wrote the snapshot {{`{{ $value | humanizeDuration }}`}} ago. At its age bound (1 h by default) the plugin passes pods through unchecked.
+            query: purelb_egress_cni_snapshot_age_seconds
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscnisnapshotold
         - alert: PurelbEgressOrphanPins
           expr: purelb_egress_orphan_pins > 0
@@ -303,7 +354,346 @@ spec:
             summary: Egress objects are left pinned on {{`{{ $labels.instance }}`}}
             description: >-
               {{`{{ $value }}`}} object(s) are pinned after egress was turned off and removed from {{`{{ $labels.instance }}`}}. kubectl purelb egress cleanup removes them.
+            query: purelb_egress_orphan_pins
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressorphanpins
+        - alert: PurelbEgressPolicyNotReady
+          expr: purelb_egress_policy_conditions_false{condition!="Ready",reason!~"NoAnnouncer|SplitBrain"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress policies have {{`{{ $labels.condition }}`}} False ({{`{{ $labels.reason }}`}})
+            description: >-
+              {{`{{ $value }}`}} Egress or ClusterEgress polic(ies) have had condition {{`{{ $labels.condition }}`}} False as {{`{{ $labels.reason }}`}} for 10 minutes, so they don't work as written. The query names them; kubectl purelb egress inspect gives the condition's message.
+            query: purelb_egress_policy_condition_false{condition!="Ready"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspolicynotready
+        - alert: PurelbEgressNodeNotReady
+          expr: purelb_egress_node_conditions_false{reason!~"ChainMissing|CNIChainMissing|ApplyFailed|UnderlayUnencrypted|ForwardBlocked|PodStageBypassed|PeerUnreachable"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress nodes have {{`{{ $labels.condition }}`}} False ({{`{{ $labels.reason }}`}})
+            description: >-
+              {{`{{ $value }}`}} node(s) have had EgressNodeState condition {{`{{ $labels.condition }}`}} False as {{`{{ $labels.reason }}`}} for 10 minutes. The query names them; kubectl purelb egress nodes gives the condition's message.
+            query: purelb_egress_node_condition_false
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnodenotready
+        - alert: PurelbEgressSourceCheckDrops
+          expr: rate(purelb_egress_datapath_packets_total{action="drop",reason="source_check"}[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: A selected pod on {{`{{ $labels.instance }}`}} sends from an address that isn't its own
+            description: >-
+              The eBPF pod stage on {{`{{ $labels.instance }}`}} drops {{`{{ $labels.family }}`}} packets from a selected pod whose source isn't the pod's own address: spoofed, or from a second address the pod gave itself.
+            query: rate(purelb_egress_datapath_packets_total{reason="source_check"}[5m]) > 0
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssourcecheckdrops
+        - alert: PurelbEgressHardeningDrops
+          expr: rate(purelb_egress_hardening_drops_total{chain=~"out_src|tun_in|tun_out"}[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress host hardening drops {{`{{ $labels.chain }}`}} packets on {{`{{ $labels.instance }}`}}
+            description: >-
+              {{`{{ $labels.instance }}`}}'s {{`{{ $labels.chain }}`}} chain drops {{`{{ $labels.family }}`}} packets. out_src: the host sends from an egress address; tun_out: a host process or hostNetwork pod sends to a node's tunnel port; tun_in: something other than a node's underlay address reaches this node's tunnel port.
+            query: rate(purelb_egress_hardening_drops_total[5m]) > 0
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresshardeningdrops
+        - alert: PurelbEgressMTUProbeFailing
+          expr: increase(purelb_egress_tunnel_mtu_probe_failures_total[5m]) > 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Full-size {{`{{ $labels.family }}`}} tunnel packets from {{`{{ $labels.instance }}`}} are lost
+            description: >-
+              Probe after probe, {{`{{ $labels.instance }}`}}'s tunnel peers answer a small {{`{{ $labels.family }}`}} echo and not a full-size one: the path between the nodes carries less than the tunnel's packets need, so large egress packets are lost. The agent's log names the peers.
+            query: increase(purelb_egress_tunnel_mtu_probe_failures_total[5m])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressmtuprobefailing
+    {{- end }}
+    {{- if $lb }}
+    - name: purelb-load-balancing
+      rules:
+        - alert: PurelbAllocatorDown
+          expr: absent(up{container="allocator"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: The PureLB allocator is down
+            description: >-
+              No allocator is up to be scraped. New LoadBalancer Services get no address, and released addresses aren't returned to their pools. Addresses already given out keep working.
+            query: up{container="allocator"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelballocatordown
+        - alert: PurelbLBNodeAgentDown
+          expr: up{container="lbnodeagent"} == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: The PureLB agent on {{`{{ $labels.node }}`}} is down
+            description: >-
+              Prometheus can't scrape lbnodeagent on {{`{{ $labels.node }}`}}. Once its Lease lapses, other nodes take over its local addresses; its BGP routes go with its k8gobgp.
+            query: up{container="lbnodeagent"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelblbnodeagentdown
+        - alert: PurelbLBNodeAgentsAbsent
+          expr: absent(up{container="lbnodeagent"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: No PureLB agent is up
+            description: >-
+              No lbnodeagent is up to be scraped. Local addresses are announced by nobody once the Leases lapse.
+            query: up{container="lbnodeagent"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelblbnodeagentsabsent
+        - alert: PurelbDaemonSetUnavailable
+          expr: kube_daemonset_status_number_unavailable{daemonset=~"lbnodeagent|purelb-cni"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: '{{`{{ $value }}`}} {{`{{ $labels.daemonset }}`}} pod(s) are not available'
+            description: >-
+              {{`{{ $value }}`}} node(s) should run {{`{{ $labels.daemonset }}`}} and have no available pod of it: pending, crash-looping or failing its probes. A pod that never started has no metrics, so only this alert sees it.
+            query: kube_daemonset_status_number_unavailable{daemonset=~"lbnodeagent|purelb-cni"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbdaemonsetunavailable
+        - alert: PurelbK8gobgpDown
+          expr: up{container="k8gobgp"} == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: k8gobgp on {{`{{ $labels.node }}`}} is down
+            description: >-
+              Prometheus can't scrape k8gobgp ({{`{{ $labels.instance }}`}}) on {{`{{ $labels.node }}`}}. If gobgpd is down, the node advertises no routes.
+            query: up{container="k8gobgp"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpdown
+        - alert: PurelbPoolExhausted
+          expr: purelb_address_pool_addresses_in_use >= purelb_address_pool_size and purelb_address_pool_size > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Pool {{`{{ $labels.pool }}`}} has no free {{`{{ $labels.family }}`}} address
+            description: >-
+              Every {{`{{ $labels.family }}`}} address of pool {{`{{ $labels.pool }}`}} is in use. The next Service asking it for one gets none.
+            query: purelb_address_pool_addresses_in_use / purelb_address_pool_size
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbpoolexhausted
+        - alert: PurelbAllocationRejected
+          expr: increase(purelb_address_pool_allocation_rejected_total[10m]) > 0 or (purelb_address_pool_allocation_rejected_total > 0 unless purelb_address_pool_allocation_rejected_total offset 10m)
+          labels:
+            severity: warning
+          annotations:
+            summary: The allocator refused addresses from pool {{`{{ $labels.pool }}`}} ({{`{{ $labels.reason }}`}})
+            description: >-
+              In the last 10 minutes the allocator refused a Service an address from pool {{`{{ $labels.pool }}`}}: {{`{{ $labels.reason }}`}}. The Service waits without an address; its events say which.
+            query: increase(purelb_address_pool_allocation_rejected_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelballocationrejected
+        - alert: PurelbLeaseUnhealthy
+          expr: purelb_election_lease_healthy == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: The election Lease of {{`{{ $labels.node }}`}} isn't being renewed
+            description: >-
+              {{`{{ $labels.node }}`}} can't renew its election Lease, so the other nodes take over its local addresses.
+            query: purelb_election_lease_healthy
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbleaseunhealthy
+        - alert: PurelbNoHealthyLease
+          expr: max(purelb_election_lease_healthy) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: No PureLB node has a healthy election Lease
+            description: >-
+              Every agent reports its Lease unhealthy, so no node wins an election and local addresses go unannounced.
+            query: purelb_election_lease_healthy
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbnohealthylease
+        - alert: PurelbBGPSessionDown
+          expr: bgp_peer_state{session_state!="SESSION_STATE_ESTABLISHED",admin_state!="ADMIN_STATE_DOWN"} == 1
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: BGP session from {{`{{ $labels.node }}`}} to {{`{{ $labels.peer }}`}} is down
+            description: >-
+              {{`{{ $labels.node }}`}}'s session to {{`{{ $labels.peer }}`}} is {{`{{ $labels.session_state }}`}}: the peer gets no routes from this node.
+            query: bgp_peer_state
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbbgpsessiondown
+        - alert: PurelbBGPAllSessionsDown
+          expr: count(bgp_peer_state) > 0 unless count(bgp_peer_state{session_state="SESSION_STATE_ESTABLISHED"} == 1)
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: No PureLB BGP session is established
+            description: >-
+              None of the {{`{{ $value }}`}} BGP sessions is established, so no remote-pool address is advertised by any node.
+            query: bgp_peer_state
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbbgpallsessionsdown
+        - alert: PurelbBFDSessionDown
+          expr: bgp_peer_bfd_state{session_state!="BFD_SESSION_STATE_UP"} == 1 and on(instance, peer) bgp_peer_bfd_enabled == 1
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: BFD from {{`{{ $labels.node }}`}} to {{`{{ $labels.peer }}`}} is down
+            description: >-
+              The BFD session {{`{{ $labels.node }}`}} runs with {{`{{ $labels.peer }}`}} is {{`{{ $labels.session_state }}`}} (the peer says {{`{{ $labels.remote_session_state }}`}}), so BGP drops the session.
+            query: bgp_peer_bfd_state
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbbfdsessiondown
+        - alert: PurelbK8gobgpNotConfigured
+          expr: k8gobgp_configuration_ready == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: k8gobgp on {{`{{ $labels.node }}`}} hasn't applied BGPConfig {{`{{ $labels.name }}`}}
+            description: >-
+              k8gobgp on {{`{{ $labels.node }}`}} couldn't apply BGPConfig {{`{{ $labels.name }}`}}, so gobgpd runs without it. The k8gobgp container's log says why.
+            query: k8gobgp_configuration_ready
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpnotconfigured
+        - alert: PurelbK8gobgpDisconnected
+          expr: k8gobgp_gobgpd_connection_status == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: k8gobgp on {{`{{ $labels.node }}`}} can't reach gobgpd
+            description: >-
+              k8gobgp on {{`{{ $labels.node }}`}} has lost its connection to gobgpd, so configuration changes don't reach BGP.
+            query: k8gobgp_gobgpd_connection_status
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpdisconnected
+        - alert: PurelbK8gobgpApplyErrors
+          expr: increase(k8gobgp_peer_apply_errors_total[10m]) > 0 or (k8gobgp_peer_apply_errors_total > 0 unless k8gobgp_peer_apply_errors_total offset 10m)
+          labels:
+            severity: warning
+          annotations:
+            summary: k8gobgp on {{`{{ $labels.node }}`}} failed to {{`{{ $labels.op }}`}} peer {{`{{ $labels.key }}`}}
+            description: >-
+              In the last 10 minutes k8gobgp on {{`{{ $labels.node }}`}} failed to {{`{{ $labels.op }}`}} BGP peer {{`{{ $labels.key }}`}}. gobgpd refused it, so it has no session and no bgp_peer_state series: PurelbBGPSessionDown can't see it. The k8gobgp container's log has the error.
+            query: increase(k8gobgp_peer_apply_errors_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpapplyerrors
+        - alert: PurelbK8gobgpRestartRequired
+          expr: k8gobgp_global_restart_required == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: k8gobgp on {{`{{ $labels.node }}`}} needs a restart to apply a BGP change
+            description: >-
+              BGPConfig {{`{{ $labels.name }}`}}'s global {{`{{ $labels.field }}`}} differs from what gobgpd on {{`{{ $labels.node }}`}} runs. gobgpd takes it only at startup, so the node runs the old value until its lbnodeagent pod restarts.
+            query: k8gobgp_global_restart_required
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgprestartrequired
+        - alert: PurelbGARPErrors
+          expr: increase(purelb_lbnodeagent_garp_errors_total[10m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: '{{`{{ $labels.node }}`}} failed to send gratuitous ARP'
+            description: >-
+              {{`{{ $labels.node }}`}} failed to send {{`{{ $value | humanize }}`}} gratuitous ARP(s) in 10 minutes. Neighbours keep a moved IPv4 address's old MAC until their ARP cache times out.
+            query: increase(purelb_lbnodeagent_garp_errors_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbgarperrors
+        - alert: PurelbNAErrors
+          expr: increase(purelb_lbnodeagent_na_errors_total[10m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: '{{`{{ $labels.node }}`}} failed to send neighbor advertisements'
+            description: >-
+              {{`{{ $labels.node }}`}} failed to send {{`{{ $value | humanize }}`}} unsolicited neighbor advertisement(s) in 10 minutes. Neighbours keep a moved IPv6 address's old MAC until their neighbor cache times out.
+            query: increase(purelb_lbnodeagent_na_errors_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbnaerrors
+        - alert: PurelbAddressDADFailed
+          expr: increase(purelb_lbnodeagent_address_dad_failures_total[10m]) > 0 or (purelb_lbnodeagent_address_dad_failures_total > 0 unless purelb_lbnodeagent_address_dad_failures_total offset 10m)
+          labels:
+            severity: critical
+          annotations:
+            summary: Another host has {{`{{ $labels.ip }}`}} ({{`{{ $labels.node }}`}} found it)
+            description: >-
+              {{`{{ $labels.ip }}`}} failed duplicate address detection on {{`{{ $labels.node }}`}}: another host on the link has it. The node withdraws the address and retries; the Service is unreachable or reaches the other host until it's freed.
+            query: increase(purelb_lbnodeagent_address_dad_failures_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressdadfailed
+        - alert: PurelbAddressConflict
+          expr: increase(purelb_lbnodeagent_address_conflicts_total[10m]) > 0 or (purelb_lbnodeagent_address_conflicts_total > 0 unless purelb_lbnodeagent_address_conflicts_total offset 10m)
+          labels:
+            severity: critical
+          annotations:
+            summary: Another host has {{`{{ $labels.ip }}`}} ({{`{{ $labels.node }}`}} found it)
+            description: >-
+              Another host answered {{`{{ $labels.node }}`}}'s ARP probe for {{`{{ $labels.ip }}`}}: two hosts have the address, and clients reach whichever their ARP cache names.
+            query: increase(purelb_lbnodeagent_address_conflicts_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressconflict
+        - alert: PurelbSelectorInvalid
+          expr: purelb_lbnodeagent_selector_state{state=~"invalid|guardUnavailable"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: The LBNodeAgent configuration of {{`{{ $labels.node }}`}} is {{`{{ $labels.state }}`}}
+            description: >-
+              invalid: the node's LBNodeAgent configuration was rejected; guardUnavailable: it asks for the address guard and the guard can't run. The node's events and the agent's log say why.
+            query: purelb_lbnodeagent_selector_state == 1
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbselectorinvalid
+        - alert: PurelbNodeDeselected
+          expr: purelb_lbnodeagent_selector_state{state="deselected"} == 1
+          for: 15m
+          labels:
+            severity: info
+          annotations:
+            summary: No LBNodeAgent selects {{`{{ $labels.node }}`}}
+            description: >-
+              {{`{{ $labels.node }}`}} matches no LBNodeAgent's node selector, so it announces no addresses. Expected for nodes left out on purpose.
+            query: purelb_lbnodeagent_selector_state == 1
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbnodedeselected
+        - alert: PurelbCRDStale
+          expr: max by (crd) (purelb_crd_stale) == 1
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: The {{`{{ $labels.crd }}`}} CRD is from another PureLB release
+            description: >-
+              The installed {{`{{ $labels.crd }}`}} CRD isn't the one this release ships, so fields this release uses may be dropped by the API server.
+            query: purelb_crd_stale == 1
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbcrdstale
+        - alert: PurelbAddressSplitBrain
+          expr: count by (ip) (count by (ip, instance) (purelb_lbnodeagent_announced == 1)) > 1
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: '{{`{{ $labels.ip }}`}} is announced by {{`{{ $value }}`}} nodes'
+            description: >-
+              {{`{{ $value }}`}} nodes announce local address {{`{{ $labels.ip }}`}} at once: clients reach whichever node their ARP or neighbor cache names, and connections break when it changes.
+            query: purelb_lbnodeagent_announced
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddresssplitbrain
+        - alert: PurelbAddressNotAnnounced
+          expr: purelb_allocator_address_info{pool_type="local"} unless on(ip) (purelb_lbnodeagent_announced == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: No node announces {{`{{ $labels.ip }}`}} ({{`{{ $labels.service }}`}})
+            description: >-
+              {{`{{ $labels.service }}`}} has local address {{`{{ $labels.ip }}`}} from pool {{`{{ $labels.pool }}`}}, and no node announces it: the Service is unreachable on it.
+            query: purelb_allocator_address_info{pool_type="local"} unless on(ip) purelb_lbnodeagent_announced
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressnotannounced
+        - alert: PurelbAddressReadded
+          expr: increase(purelb_lbnodeagent_address_readded_total[10m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Something on {{`{{ $labels.node }}`}} deletes PureLB's addresses
+            description: >-
+              Something other than PureLB deleted {{`{{ $value | humanize }}`}} address(es) {{`{{ $labels.node }}`}} announces in 10 minutes, and PureLB added them back. Connections to them break each time.
+            query: increase(purelb_lbnodeagent_address_readded_total[1h])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressreadded
     {{- end }}
   {{- end }}
 

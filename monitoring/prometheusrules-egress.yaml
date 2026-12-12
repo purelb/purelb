@@ -24,6 +24,7 @@ spec:
             summary: Egress addresses have no announcer
             description: >-
               {{ $value }} egress polic(ies) have an address no node with a live Lease announces, so traffic through it is not reaching the network. kubectl get egress -A shows the Announced condition.
+            query: purelb_egress_policy_condition_false{condition="Announced"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnoannouncer
         - alert: PurelbEgressSplitBrain
           expr: purelb_egress_policy_conditions_false{condition="Announced",reason="SplitBrain"} > 0
@@ -34,6 +35,7 @@ spec:
             summary: An egress address has two announcers
             description: >-
               {{ $value }} egress polic(ies) have a SingleAnnouncer address more than one node reports announcing. Replies may reach the wrong node.
+            query: purelb_egress_policy_condition_false{condition="Announced"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssplitbrain
         - alert: PurelbEgressNATInsertFailed
           expr: rate(purelb_egress_nat_insert_failed_total[5m]) > 0
@@ -44,26 +46,40 @@ spec:
             summary: The eBPF stage is out of NAT ports on {{ $labels.instance }}
             description: >-
               New {{ $labels.family }} flows from selected pods on {{ $labels.instance }} are dropped: their slice has no free port, or the NAT table is full.
+            query: rate(purelb_egress_nat_insert_failed_total[5m])
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
         - alert: PurelbEgressConntrackInsertFailed
           expr: rate(purelb_egress_conntrack_insert_failed_total[5m]) > 0
           for: 5m
           labels:
-            severity: critical
+            severity: warning
           annotations:
             summary: Conntrack refuses new connections on egress node {{ $labels.instance }}
             description: >-
               Conntrack on {{ $labels.instance }} refuses new connections, which is how a netfilter-stage slice with no free port fails. The counter is node-wide: check the agent's egressConntrack log lines.
-            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
+            query: rate(purelb_egress_conntrack_insert_failed_total[5m])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressconntrackinsertfailed
         - alert: PurelbEgressSliceExhaustion
-          expr: purelb_egress_slice_utilization_ratio >= 0.8
+          expr: purelb_egress_slice_utilization_ratio >= 0.8 < 0.95
           for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress address {{ $labels.ip }} is running out of slices
+            description: >-
+              {{ $value | humanizePercentage }} of {{ $labels.ip }}'s usable slices are active or draining. New pod nodes can't get one once none are free.
+            query: purelb_egress_slice_utilization_ratio
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssliceexhaustion
+        - alert: PurelbEgressSliceExhaustion
+          expr: purelb_egress_slice_utilization_ratio >= 0.95
+          for: 5m
           labels:
             severity: critical
           annotations:
             summary: Egress address {{ $labels.ip }} is running out of slices
             description: >-
               {{ $value | humanizePercentage }} of {{ $labels.ip }}'s usable slices are active or draining. New pod nodes can't get one once none are free.
+            query: purelb_egress_slice_utilization_ratio
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssliceexhaustion
         - alert: PurelbEgressChainMissing
           expr: purelb_egress_node_conditions_false{condition="DatapathCompatible",reason=~"ChainMissing|CNIChainMissing"} > 0
@@ -74,6 +90,7 @@ spec:
             summary: The egress CNI plugin isn't chained on some nodes
             description: >-
               {{ $value }} node(s) report {{ $labels.reason }}: new pods there start without egress's check. EgressNodeState conditions name the cause.
+            query: purelb_egress_node_condition_false{condition="DatapathCompatible"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresschainmissing
         - alert: PurelbEgressCNIAddFailing
           expr: rate(purelb_egress_cni_requests_total{op="ADD",result="error"}[5m]) > 0
@@ -84,6 +101,7 @@ spec:
             summary: Egress CNI ADDs are failing on {{ $labels.instance }}
             description: >-
               Pods on {{ $labels.instance }} can't start because the egress plugin's ADD fails. kubelet retries; the agent's log gives each error.
+            query: rate(purelb_egress_cni_requests_total{op="ADD"}[5m])
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscniaddfailing
         - alert: PurelbEgressCNIAddSlow
           expr: histogram_quantile(0.99, sum by (le) (rate(purelb_egress_cni_add_duration_seconds_bucket[5m]))) > 25
@@ -94,6 +112,7 @@ spec:
             summary: Egress CNI ADDs are near their hold limit
             description: >-
               The p99 wait for a selected pod's slice and classifier is {{ $value | humanizeDuration }}, against a 25 s hold. Pods will start without their slice or fail, as their failurePolicy says.
+            query: histogram_quantile(0.99, sum by (le, instance) (rate(purelb_egress_cni_add_duration_seconds_bucket[5m])))
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscniaddslow
         - alert: PurelbEgressDatapathFailed
           expr: purelb_egress_node_conditions_false{condition="DatapathReady",reason="ApplyFailed"} > 0
@@ -104,9 +123,10 @@ spec:
             summary: The egress datapath failed on some nodes
             description: >-
               {{ $value }} node(s) couldn't load or program the egress datapath and keep retrying. The EgressNodeState condition message and the agent's log give the error.
+            query: purelb_egress_node_condition_false{condition="DatapathReady"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressdatapathfailed
         - alert: PurelbEgressForgedDrops
-          expr: rate(purelb_egress_datapath_packets_total{action="drop",reason=~"forged_.+|not_announcer"}[5m]) > 0
+          expr: rate(purelb_egress_datapath_packets_total{action="drop",reason=~"forged_.+|not_announcer|tunnel_port"}[5m]) > 0
           for: 10m
           labels:
             severity: warning
@@ -114,6 +134,7 @@ spec:
             summary: Egress is dropping forged or misdirected packets on {{ $labels.instance }}
             description: >-
               {{ $labels.instance }} drops {{ $labels.family }} packets as {{ $labels.reason }}: something is sending to an egress address or the tunnel port that shouldn't, or the network routes replies to a node that isn't the announcer.
+            query: rate(purelb_egress_datapath_packets_total{action="drop"}[5m]) > 0
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforgeddrops
         - alert: PurelbEgressGenerationLag
           expr: purelb_egress_lagging_nodes > 0
@@ -124,6 +145,7 @@ spec:
             summary: Nodes are lagging on egress policy {{ $labels.egress }}
             description: >-
               {{ $value }} node(s) were evicted from {{ $labels.egress }}'s gating for not acking its slice table, and may serve a stale one until they catch up.
+            query: purelb_egress_lagging_nodes
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressgenerationlag
         - alert: PurelbEgressDADFailed
           expr: purelb_egress_node_address_faults{reason="DADFailed"} > 0
@@ -134,6 +156,7 @@ spec:
             summary: An egress address failed duplicate address detection
             description: >-
               {{ $value }} node report(s): another host on the link has the address. It isn't announced there; the node retries with backoff.
+            query: purelb_egress_node_address_faults
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressdadfailed
         - alert: PurelbEgressForwardBlocked
           expr: purelb_egress_forward_blocked == 1
@@ -144,6 +167,7 @@ spec:
             summary: Forwarded egress traffic is blocked on {{ $labels.instance }}
             description: >-
               New {{ $labels.family }} egress flows on {{ $labels.instance }} are marked but none reaches its SNAT: a forward filter (Docker, firewalld), rp_filter, or a NetworkPolicy denying every selected pod.
+            query: purelb_egress_forward_blocked == 1
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforwardblocked
         - alert: PurelbEgressAgentDown
           expr: purelb_egress_agents_down > 0
@@ -154,6 +178,7 @@ spec:
             summary: Egress is programmed on {{ $value }} node(s) whose agent is down
             description: >-
               {{ $value }} node(s) have egress programmed but their agent's Lease has lapsed: the node's datapath runs on as it was left, nothing updates it, and FailClosed pods there can't start.
+            query: purelb_egress_agents_down
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressagentdown
         - alert: PurelbEgressPodStageBypassed
           expr: purelb_egress_pod_stage_bypassed == 1
@@ -164,16 +189,18 @@ spec:
             summary: Selected pods' egress traffic leaves untranslated on {{ $labels.instance }}
             description: >-
               New {{ $labels.family }} flows of selected pods on {{ $labels.instance }} leave their devices but none reaches the eBPF pod stage: their traffic leaves from the pods' own addresses, FailClosed policies included.
+            query: purelb_egress_pod_stage_bypassed
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspodstagebypassed
         - alert: PurelbEgressTunnelPeerDown
-          expr: purelb_egress_tunnel_peers_down > 0
+          expr: purelb_egress_tunnel_peer_unreachable == 1
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: Egress tunnel peers aren't answering {{ $labels.instance }}
+            summary: Egress tunnel peer {{ $labels.peer }} isn't answering {{ $labels.instance }} ({{ $labels.family }})
             description: >-
-              {{ $value }} peer(s) don't answer {{ $labels.instance }}'s probes. kubectl purelb egress dump names them; a firewall on the tunnel port is the usual cause.
+              {{ $labels.peer }} doesn't answer {{ $labels.instance }}'s {{ $labels.family }} probes, so egress traffic between them is lost. A firewall on the tunnel port is the usual cause.
+            query: purelb_egress_tunnel_peer_unreachable
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresstunnelpeerdown
         - alert: PurelbEgressUnderlayUnencrypted
           expr: purelb_egress_node_conditions_false{condition="UnderlayEncrypted",reason="UnderlayUnencrypted"} > 0
@@ -184,6 +211,7 @@ spec:
             summary: Egress traffic bypasses node-to-node encryption
             description: >-
               {{ $value }} node(s) encrypt node-to-node traffic, but the egress tunnel doesn't pass through it.
+            query: purelb_egress_node_condition_false{condition="UnderlayEncrypted"}
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressunderlayunencrypted
         - alert: PurelbEgressCNISnapshotOld
           expr: purelb_egress_cni_snapshot_age_seconds > 1800
@@ -194,6 +222,7 @@ spec:
             summary: The egress CNI snapshot on {{ $labels.instance }} is going stale
             description: >-
               {{ $labels.instance }}'s agent last wrote the snapshot {{ $value | humanizeDuration }} ago. At its age bound (1 h by default) the plugin passes pods through unchecked.
+            query: purelb_egress_cni_snapshot_age_seconds
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscnisnapshotold
         - alert: PurelbEgressOrphanPins
           expr: purelb_egress_orphan_pins > 0
@@ -204,4 +233,60 @@ spec:
             summary: Egress objects are left pinned on {{ $labels.instance }}
             description: >-
               {{ $value }} object(s) are pinned after egress was turned off and removed from {{ $labels.instance }}. kubectl purelb egress cleanup removes them.
+            query: purelb_egress_orphan_pins
             runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressorphanpins
+        - alert: PurelbEgressPolicyNotReady
+          expr: purelb_egress_policy_conditions_false{condition!="Ready",reason!~"NoAnnouncer|SplitBrain"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress policies have {{ $labels.condition }} False ({{ $labels.reason }})
+            description: >-
+              {{ $value }} Egress or ClusterEgress polic(ies) have had condition {{ $labels.condition }} False as {{ $labels.reason }} for 10 minutes, so they don't work as written. The query names them; kubectl purelb egress inspect gives the condition's message.
+            query: purelb_egress_policy_condition_false{condition!="Ready"}
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspolicynotready
+        - alert: PurelbEgressNodeNotReady
+          expr: purelb_egress_node_conditions_false{reason!~"ChainMissing|CNIChainMissing|ApplyFailed|UnderlayUnencrypted|ForwardBlocked|PodStageBypassed|PeerUnreachable"} > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress nodes have {{ $labels.condition }} False ({{ $labels.reason }})
+            description: >-
+              {{ $value }} node(s) have had EgressNodeState condition {{ $labels.condition }} False as {{ $labels.reason }} for 10 minutes. The query names them; kubectl purelb egress nodes gives the condition's message.
+            query: purelb_egress_node_condition_false
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnodenotready
+        - alert: PurelbEgressSourceCheckDrops
+          expr: rate(purelb_egress_datapath_packets_total{action="drop",reason="source_check"}[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: A selected pod on {{ $labels.instance }} sends from an address that isn't its own
+            description: >-
+              The eBPF pod stage on {{ $labels.instance }} drops {{ $labels.family }} packets from a selected pod whose source isn't the pod's own address: spoofed, or from a second address the pod gave itself.
+            query: rate(purelb_egress_datapath_packets_total{reason="source_check"}[5m]) > 0
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssourcecheckdrops
+        - alert: PurelbEgressHardeningDrops
+          expr: rate(purelb_egress_hardening_drops_total{chain=~"out_src|tun_in|tun_out"}[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Egress host hardening drops {{ $labels.chain }} packets on {{ $labels.instance }}
+            description: >-
+              {{ $labels.instance }}'s {{ $labels.chain }} chain drops {{ $labels.family }} packets. out_src: the host sends from an egress address; tun_out: a host process or hostNetwork pod sends to a node's tunnel port; tun_in: something other than a node's underlay address reaches this node's tunnel port.
+            query: rate(purelb_egress_hardening_drops_total[5m]) > 0
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresshardeningdrops
+        - alert: PurelbEgressMTUProbeFailing
+          expr: increase(purelb_egress_tunnel_mtu_probe_failures_total[5m]) > 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Full-size {{ $labels.family }} tunnel packets from {{ $labels.instance }} are lost
+            description: >-
+              Probe after probe, {{ $labels.instance }}'s tunnel peers answer a small {{ $labels.family }} echo and not a full-size one: the path between the nodes carries less than the tunnel's packets need, so large egress packets are lost. The agent's log names the peers.
+            query: increase(purelb_egress_tunnel_mtu_probe_failures_total[5m])
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressmtuprobefailing

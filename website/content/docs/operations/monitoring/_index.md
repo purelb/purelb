@@ -54,9 +54,27 @@ relabelings:
 honorLabels: true
 ```
 
-### PrometheusRules
+## Alerts
 
-Example alert for pool exhaustion:
+PureLB ships three alert sets as PrometheusRules. Turn them on in the chart alongside your own rules:
+
+```yaml
+Prometheus:
+  lbnodeagent:
+    prometheusRules:
+      enabled: true
+      loadBalancingAlerts: true
+      addressGuardAlerts: true
+      egressAlerts: true
+```
+
+Without Helm, apply `monitoring/prometheusrules-load-balancing.yaml`, `monitoring/prometheusrules-address-guard.yaml` and `monitoring/prometheusrules-egress.yaml` from the repository.
+
+They need the allocator's, the agents' and k8gobgp's metrics scraped, each agent series labelled with its node (the chart's ServiceMonitors add `node`), and kube-state-metrics for `PurelbDaemonSetUnavailable`. Each alert carries a `runbook_url` to its runbook below and a `query` annotation: the PromQL that shows the detail behind it, such as which policy or node a count is made of. Every alert has a promtool unit test in `monitoring/*.test.yaml`.
+
+Each runbook has the same form: what the alert means, **Verify** (the query to run), **Inspect** (the `kubectl purelb` command that shows the cause), **Fix**.
+
+Your own rules go under `rules`:
 
 ```yaml
 Prometheus:
@@ -73,152 +91,462 @@ Prometheus:
           summary: "Pool {{ $labels.pool }} is over 90% utilized"
 ```
 
-The address guard ships its own alerts:
+### Load-balancing alerts
 
-* `PurelbAddressGuardStandingDown`: a fail-closed node's guard isn't working, so the node announces no addresses (2 minutes).
-* `PurelbAddressGuardUnguardedVIPs`: under `failurePolicy: open`, some VIPs on a node are not being filtered because the program isn't running or their rules couldn't be written (5 minutes). A guard enabled after `lbnodeagent` started is `PurelbAddressGuardRestartRequired` instead.
-* `PurelbAddressGuardAttachErrors`: the guard isn't attached to an interface it should be on (5 minutes).
-* `PurelbAddressGuardFailedVIPs`: under `failurePolicy: closed`, some VIPs' rules couldn't be written, so they aren't announced from that node or a Service port is blocked (5 minutes).
-* `PurelbAddressGuardRestartRequired`: the guard was enabled or disabled after `lbnodeagent` started, and the agents haven't been restarted for 15 minutes: an enabled guard filters nothing until they are.
+#### PurelbAllocatorDown
 
-Turn them on alongside your own rules:
+Severity: critical. No allocator is up to be scraped for 5 minutes. New LoadBalancer Services get no address and released addresses don't go back to their pools; addresses already given out keep working.
 
-```yaml
-Prometheus:
-  lbnodeagent:
-    prometheusRules:
-      enabled: true
-      addressGuardAlerts: true
-```
+- **Verify:** `up{container="allocator"}`
+- **Inspect:** `kubectl purelb status`, then `kubectl -n purelb-system get pods -l app.kubernetes.io/component=allocator` and its log (`--previous` after a crash).
+- **Fix:** Fix what stops the pod (image pull, scheduling, crash). If the pod runs, check the scrape: the allocator's ServiceMonitor or PodMonitor and its port 7472.
 
-Without Helm, apply `monitoring/prometheusrules-address-guard.yaml` from the repository.
+#### PurelbLBNodeAgentDown
 
-## Egress Alerts
+Severity: warning. One node's lbnodeagent can't be scraped for 5 minutes. When its Lease lapses the other nodes take over its local addresses; its k8gobgp stops advertising with it.
 
-Turn on PureLB's egress alerts alongside your own rules. They need both the allocator's and the agents' metrics scraped:
+- **Verify:** `up{container="lbnodeagent"}`
+- **Inspect:** `kubectl purelb election` shows whether the node's Lease is still renewed; `kubectl -n purelb-system get pods -o wide` and the pod's log.
+- **Fix:** Restart a wedged agent with `kubectl purelb agent restart --node <node>`. If the agent runs and the Lease is healthy, the scrape is what fails: port 7472 on the node (host firewall, NetworkPolicy).
 
-```yaml
-Prometheus:
-  lbnodeagent:
-    prometheusRules:
-      enabled: true
-      egressAlerts: true
-```
+#### PurelbLBNodeAgentsAbsent
 
-Without Helm, apply `monitoring/prometheusrules-egress.yaml` from the repository. Each alert links to its runbook here.
+Severity: critical. No lbnodeagent is up to be scraped for 5 minutes. Local addresses lose their announcers once the Leases lapse.
 
-### PurelbEgressNoAnnouncer
+- **Verify:** `up{container="lbnodeagent"}`
+- **Inspect:** `kubectl purelb status`; `kubectl -n purelb-system get ds lbnodeagent`.
+- **Fix:** As for `PurelbLBNodeAgentDown`, on every node. A DaemonSet with no pods points at its node selector or a failed upgrade.
+
+#### PurelbDaemonSetUnavailable
+
+Severity: warning. Nodes that should run `lbnodeagent` or `purelb-cni` have had no available pod of it for 10 minutes: pending, crash-looping or failing probes. A pod that never started has no metrics, so this alert, from kube-state-metrics, is the only one that sees it.
+
+- **Verify:** `kube_daemonset_status_number_unavailable{daemonset=~"lbnodeagent|purelb-cni"}`
+- **Inspect:** `kubectl -n purelb-system get pods -o wide`, then `kubectl -n purelb-system describe pod <pod>` for the pod's events.
+- **Fix:** Fix what the events name: image pull, scheduling, resources, a crash.
+
+#### PurelbK8gobgpDown
+
+Severity: warning. A node's k8gobgp container can't be scraped for 5 minutes. If gobgpd is down, the node advertises no routes.
+
+- **Verify:** `up{container="k8gobgp"}`
+- **Inspect:** `kubectl purelb bgp sessions --node <node>`; the pod's `k8gobgp` container log.
+- **Fix:** Restart the node's agent pod: `kubectl purelb agent restart --node <node>`.
+
+#### PurelbPoolExhausted
+
+Severity: warning. Every address of one family in a pool has been in use for 5 minutes. The next Service asking the pool for that family gets none. Families are counted apart, so a full IPv4 range shows even beside a large IPv6 one.
+
+- **Verify:** `purelb_address_pool_addresses_in_use / purelb_address_pool_size`
+- **Inspect:** `kubectl purelb pools --show-services`.
+- **Fix:** Add a range of that family to the ServiceGroup, or free addresses by deleting Services you no longer need.
+
+#### PurelbAllocationRejected
+
+Severity: warning. The allocator refused a Service an address in the last 10 minutes, for the alert's `reason`: `exhausted`, `port_conflict`, `sharing_key_conflict`, `multipool_refused`, `unknown_pool` and others (see [Allocator Metrics]({{< relref "/docs/reference/metrics" >}})). The Service waits with no address.
+
+- **Verify:** `increase(purelb_address_pool_allocation_rejected_total[1h])`
+- **Inspect:** `kubectl purelb services --problems`; `kubectl get events -A --field-selector reason=AllocationFailed`.
+- **Fix:** `exhausted`: see `PurelbPoolExhausted`. `port_conflict` or `sharing_key_conflict`: Services sharing an address need the same `purelb.io/allow-shared-ip` key and distinct ports. `unknown_pool`: the Service names a ServiceGroup that doesn't exist.
+
+#### PurelbLeaseUnhealthy
+
+Severity: warning. A node hasn't renewed its election Lease for 2 minutes, so the other nodes take over its local addresses.
+
+- **Verify:** `purelb_election_lease_healthy`
+- **Inspect:** `kubectl purelb election --node <node>`.
+- **Fix:** The agent can't write its Lease: its log has the error. Its addresses move to other nodes meanwhile.
+
+#### PurelbNoHealthyLease
+
+Severity: critical. Every agent has reported its Lease unhealthy for 2 minutes, so no node wins an election and local addresses go unannounced.
+
+- **Verify:** `purelb_election_lease_healthy`
+- **Inspect:** `kubectl purelb election`; `kubectl get lease -n purelb-system`.
+- **Fix:** The agents can't write their Leases: their logs have the error, usually the API server unreachable.
+
+#### PurelbBGPSessionDown
+
+Severity: warning. A node's BGP session to a peer has been out of Established for 2 minutes while not shut down on purpose. That peer gets no routes from the node.
+
+- **Verify:** `bgp_peer_state`
+- **Inspect:** `kubectl purelb bgp sessions --node <node>`.
+- **Fix:** Check the peer's side (its configuration, the session's state there), the network between them, and BGPConfig's neighbor settings. `kubectl purelb bgp reset --node <node> --neighbor <peer>` restarts the session once the cause is fixed.
+
+#### PurelbBGPAllSessionsDown
+
+Severity: critical. No BGP session on any node has been Established for 2 minutes, so no remote-pool address is advertised.
+
+- **Verify:** `bgp_peer_state`
+- **Inspect:** `kubectl purelb bgp sessions`.
+- **Fix:** Something common to all nodes: the router, the BGPConfig, or the network to the router. `kubectl purelb validate` checks the BGPConfig against the pools.
+
+#### PurelbBFDSessionDown
+
+Severity: warning. BFD, enabled for a peer, has been down for a minute on a node. BGP drops the session with it.
+
+- **Verify:** `bgp_peer_bfd_state`
+- **Inspect:** `kubectl purelb bgp sessions --node <node>`.
+- **Fix:** Check the peer's BFD settings match (timers, multihop), and that BFD's UDP port (3784, or 4784 multihop) passes between them.
+
+#### PurelbK8gobgpNotConfigured
+
+Severity: warning. k8gobgp on a node hasn't applied its BGPConfig for 10 minutes, so gobgpd runs without it.
+
+- **Verify:** `k8gobgp_configuration_ready`
+- **Inspect:** `kubectl purelb validate`; the `k8gobgp` container's log on the node.
+- **Fix:** Fix the BGPConfig error the log names.
+
+#### PurelbK8gobgpDisconnected
+
+Severity: warning. k8gobgp on a node has lost its connection to gobgpd for 2 minutes, so configuration changes don't reach BGP.
+
+- **Verify:** `k8gobgp_gobgpd_connection_status`
+- **Inspect:** The `k8gobgp` container's log on the node.
+- **Fix:** Restart the node's agent pod: `kubectl purelb agent restart --node <node>`.
+
+#### PurelbK8gobgpApplyErrors
+
+Severity: warning. In the last 10 minutes gobgpd refused a peer or peer group k8gobgp gave it (`key`, `op`). A refused peer has no session and no `bgp_peer_state` series, so `PurelbBGPSessionDown` can't see it.
+
+- **Verify:** `increase(k8gobgp_peer_apply_errors_total[1h])`
+- **Inspect:** `kubectl purelb bgp sessions --node <node>` shows the peer missing; the `k8gobgp` container's log has gobgpd's error.
+- **Fix:** Correct the neighbor in the BGPConfig.
+
+#### PurelbK8gobgpRestartRequired
+
+Severity: warning. A BGPConfig global setting (`field`) has differed from what gobgpd runs for 15 minutes. gobgpd takes it only at startup.
+
+- **Verify:** `k8gobgp_global_restart_required`
+- **Inspect:** `kubectl purelb bgp sessions`.
+- **Fix:** Restart the agents, one node at a time: `kubectl purelb agent restart --node <node>`.
+
+#### PurelbGARPErrors
+
+Severity: warning. A node failed to send gratuitous ARP in the last 10 minutes. Neighbours keep a moved IPv4 address's old MAC until their ARP cache times out.
+
+- **Verify:** `increase(purelb_lbnodeagent_garp_errors_total[1h])`
+- **Inspect:** The agent's log has the error; `ip link` on the node shows the interface.
+- **Fix:** Usually an interface that went down or away. Check the LBNodeAgent's interface settings.
+
+#### PurelbNAErrors
+
+Severity: warning. A node failed to send unsolicited neighbor advertisements in the last 10 minutes. Neighbours keep a moved IPv6 address's old MAC until their neighbor cache times out.
+
+- **Verify:** `increase(purelb_lbnodeagent_na_errors_total[1h])`
+- **Inspect:** The agent's log has the error; `ip link` on the node shows the interface.
+- **Fix:** As for `PurelbGARPErrors`.
+
+#### PurelbAddressDADFailed
+
+Severity: critical. An IPv6 address failed duplicate address detection on a node: another host on the link has it. The node withdraws the address and raises a `DADFailed` event on the Service; it retries with backoff.
+
+- **Verify:** `increase(purelb_lbnodeagent_address_dad_failures_total[1h])`
+- **Inspect:** `kubectl purelb inspect <namespace/service>`; `ip -6 neigh` on the node to find the other host.
+- **Fix:** Remove the address from the other host, or take it out of the pool.
+
+#### PurelbAddressConflict
+
+Severity: critical. Another host answered a node's ARP probe for an IPv4 address it had just added, and still did 5 s later: two hosts have it. The node keeps announcing it.
+
+- **Verify:** `increase(purelb_lbnodeagent_address_conflicts_total[1h])`
+- **Inspect:** `kubectl purelb inspect <namespace/service>`; `ip -4 neigh` on the node to find the other host's MAC.
+- **Fix:** Remove the address from the other host, or take it out of the pool.
+
+#### PurelbSelectorInvalid
+
+Severity: warning. A node's LBNodeAgent configuration has been `invalid` (rejected) or `guardUnavailable` (it asks for the address guard, which can't run there) for 5 minutes.
+
+- **Verify:** `purelb_lbnodeagent_selector_state == 1`
+- **Inspect:** `kubectl purelb validate`; `kubectl purelb guard --node <node>` for `guardUnavailable`.
+- **Fix:** Fix the LBNodeAgent the node's events and the agent's log name.
+
+#### PurelbNodeDeselected
+
+Severity: info. Severity info: no LBNodeAgent has selected a node for 15 minutes, so it announces nothing. Expected for nodes left out on purpose.
+
+- **Verify:** `purelb_lbnodeagent_selector_state == 1`
+- **Inspect:** `kubectl get lbnodeagents -A -o yaml` for the node selectors.
+- **Fix:** None if it is meant. Otherwise widen a selector.
+
+#### PurelbCRDStale
+
+Severity: warning. An installed CRD has been from another PureLB release for 30 minutes, so fields this release uses may be dropped by the API server.
+
+- **Verify:** `purelb_crd_stale == 1`
+- **Inspect:** `kubectl get crd -o custom-columns=NAME:.metadata.name,RELEASE:.metadata.annotations.purelb\.io/crd-version | grep purelb`.
+- **Fix:** Apply the release's `install-crds-<version>.yaml`.
+
+#### PurelbAddressSplitBrain
+
+Severity: critical. Two or more nodes have announced one local address for a minute. Clients reach whichever node their ARP or neighbor cache names, and connections break when it changes.
+
+- **Verify:** `purelb_lbnodeagent_announced`
+- **Inspect:** `kubectl purelb services --ip <address>`; `kubectl purelb election`.
+- **Fix:** Usually nodes that see different Leases: a partitioned node keeps its address until it sees the others. Fix the partition, or restart the stale node's agent.
+
+#### PurelbAddressNotAnnounced
+
+Severity: critical. A Service has had a local-pool address for 5 minutes that no node announces, so the Service is unreachable on it.
+
+- **Verify:** `purelb_allocator_address_info{pool_type="local"} unless on(ip) purelb_lbnodeagent_announced`
+- **Inspect:** `kubectl purelb inspect <namespace/service>` shows the election's candidates; `kubectl purelb election`.
+- **Fix:** No node is a candidate: no healthy node has the address's subnet on a selected interface, or every candidate has stood down. Check the LBNodeAgents' interfaces and `PurelbAddressGuardStandingDown`.
+
+#### PurelbAddressReadded
+
+Severity: warning. Something other than PureLB deleted addresses a node announces in the last 10 minutes; PureLB added them back at once. Connections to them break each time.
+
+- **Verify:** `increase(purelb_lbnodeagent_address_readded_total[1h])`
+- **Inspect:** The agent logs each address it re-adds.
+- **Fix:** Find what deletes addresses on the node: a network manager (NetworkManager, systemd-networkd), cloud-init, or a script. Tell it to leave PureLB's addresses alone.
+
+### Address guard alerts
+
+#### PurelbAddressGuardStandingDown
+
+Severity: warning. The guard on a node is configured `failurePolicy: closed` and hasn't worked for 2 minutes, so the node has stood down: other nodes carry its addresses.
+
+- **Verify:** `purelb_address_guard_standing_down`
+- **Inspect:** `kubectl purelb guard --node <node>`; the node's Warning events and the agent's `guardStandingDown` log.
+- **Fix:** Fix what the guard reports: a kernel older than 6.6, the BPF capability missing, an attach failure.
+
+#### PurelbAddressGuardAllStandingDown
+
+Severity: critical. Every node running the guard has stood down for 2 minutes, so no node announces local addresses.
+
+- **Verify:** `purelb_address_guard_standing_down`
+- **Inspect:** `kubectl purelb guard`.
+- **Fix:** Usually a cluster-wide cause: a kernel or capability change. To restore service at once, set the LBNodeAgent's `failurePolicy: open` and fix the guard after.
+
+#### PurelbAddressGuardUnguardedVIPs
+
+Severity: warning. Under `failurePolicy: open`, VIPs on a node have not been filtered for 5 minutes: `not_loaded` (the program isn't running) or `map_write_failed` (rules couldn't be written). Host services are reachable on them. A guard enabled after the agent started is `PurelbAddressGuardRestartRequired` instead.
+
+- **Verify:** `purelb_address_guard_unguarded_vips`
+- **Inspect:** `kubectl purelb guard --node <node>`.
+- **Fix:** `not_loaded`: a kernel older than 6.6 or the BPF capability missing. `map_write_failed`: see `PurelbAddressGuardFailedVIPs`.
+
+#### PurelbAddressGuardAttachErrors
+
+Severity: warning. The guard hasn't been attached to an interface it should be on for 5 minutes. Under `open`, VIP traffic on it is unfiltered; under `closed`, the node stands down.
+
+- **Verify:** `purelb_address_guard_unattached_interfaces`
+- **Inspect:** `kubectl purelb guard --node <node>`; the agent's `guardAttachFailed` log.
+- **Fix:** Fix the error the log names.
+
+#### PurelbAddressGuardFailedVIPs
+
+Severity: warning. Under `failurePolicy: closed`, VIP rules couldn't be written for 5 minutes. `withheld`: not announced from this node; `incomplete`: filtered by rules that don't match their Services yet, so a port may be dropped.
+
+- **Verify:** `purelb_address_guard_failed_vips`
+- **Inspect:** `kubectl purelb guard --node <node>`; the `guardMapWriteFailed` log names the VIPs.
+- **Fix:** A map is full or the node is out of memory: the log says which.
+
+#### PurelbAddressGuardRestartRequired
+
+Severity: warning. The guard was enabled or disabled after the agents started, and they haven't been restarted for 15 minutes. The program loads only at startup: an enabled guard filters nothing until then.
+
+- **Verify:** `purelb_address_guard_restart_required`
+- **Inspect:** `kubectl purelb guard`.
+- **Fix:** `kubectl purelb agent restart --all`, or `kubectl -n purelb-system rollout restart daemonset/lbnodeagent` on a manifest install.
+
+### Egress alerts
+
+#### PurelbEgressNoAnnouncer
 
 Severity: critical. A policy's address has no node with a live Lease announcing it, so traffic through it doesn't reach the network.
 
-`kubectl get egress -A` shows `Announced=False NoAnnouncer`. Check that `announcerNodeSelector` selects egress-capable nodes with live Leases (`kubectl purelb election`), and for a remote pool that those nodes peer. `kubectl purelb egress dump` shows each node's conditions.
+- **Verify:** `purelb_egress_policy_condition_false{condition="Announced"}`
+- **Inspect:** `kubectl get egress -A` shows `Announced=False NoAnnouncer`; `kubectl purelb egress inspect <policy>`.
+- **Fix:** Check that `announcerNodeSelector` selects egress-capable nodes with live Leases (`kubectl purelb election`), and for a remote pool that those nodes peer.
 
-### PurelbEgressSplitBrain
+#### PurelbEgressSplitBrain
 
 Severity: critical. Two nodes report announcing a SingleAnnouncer address, for at least two lease durations, so replies may reach the wrong node.
 
-Look at each announcer's Lease and connectivity: `kubectl purelb election`. A partitioned node keeps its address until it sees the Lease. Fix the partition, or stop the agent on the stale node.
+- **Verify:** `purelb_egress_policy_condition_false{condition="Announced"}`
+- **Inspect:** `kubectl purelb egress inspect <policy>`; `kubectl purelb election`.
+- **Fix:** A partitioned node keeps its address until it sees the Lease. Fix the partition, or stop the agent on the stale node.
 
-### PurelbEgressNATInsertFailed
+#### PurelbEgressNATInsertFailed
 
-Severity: critical. On the eBPF stage, new flows from selected pods are dropped because their slice has no free port or the NAT table (65,536 entries, 32,768 flows) is full. On the netfilter stage, `PurelbEgressConntrackInsertFailed` fires instead: conntrack refused new connections, which is how a slice with no free port fails there. That counter is the kernel's, for the whole node, so another conntrack user can move it too; the agent logs `egressConntrack` each time it rises.
+Severity: critical. On the eBPF stage, new flows from selected pods are dropped because their slice has no free port or the NAT table (65,536 entries, 32,768 flows) is full. An answered UDP flow holds its port for 120 s, so a 4,096-port slice fills above about 30 new flows a second.
 
-An answered UDP flow holds its port for 120 s, so a 4,096-port slice fills above about 30 new flows a second. Raise `ports.sliceSize`, or use more addresses.
+- **Verify:** `rate(purelb_egress_nat_insert_failed_total[5m])`
+- **Inspect:** `kubectl purelb egress inspect <policy>` for the slices; `kubectl purelb egress dump --node <node>`.
+- **Fix:** Raise `ports.sliceSize`, or use more addresses.
 
-### PurelbEgressSliceExhaustion
+#### PurelbEgressConntrackInsertFailed
 
-Severity: critical. An address has 80% or more of its usable slices active or draining. Once none are free, new pod nodes can't get one.
+Severity: warning. On the netfilter stage, conntrack refused new connections, which is how a slice with no free port fails there. The counter is the kernel's, for the whole node, so another conntrack user can move it too; the agent logs `egressConntrack` each time it rises.
 
-Check `kubectl get egress -A -o yaml` for `capacity`. Use a smaller `sliceSize`, add an address, or wait for draining slices (5 minutes at most).
+- **Verify:** `rate(purelb_egress_conntrack_insert_failed_total[5m])`
+- **Inspect:** The agent's `egressConntrack` log lines; `kubectl purelb egress inspect <policy>`.
+- **Fix:** As for `PurelbEgressNATInsertFailed` when the log blames egress; otherwise raise `nf_conntrack_max`.
 
-### PurelbEgressChainMissing
+#### PurelbEgressSliceExhaustion
+
+Severity: warning, critical. An address has 80% (warning) or 95% (critical) of its usable slices active or draining. Once none are free, new pod nodes can't get one.
+
+- **Verify:** `purelb_egress_slice_utilization_ratio`
+- **Inspect:** `kubectl purelb egress inspect <policy>` shows the capacity.
+- **Fix:** Use a smaller `sliceSize`, add an address, or wait for draining slices (5 minutes at most).
+
+#### PurelbEgressChainMissing
 
 Severity: critical. The egress CNI plugin isn't in a node's CNI chain, so new pods there start without egress's check.
 
-`kubectl purelb egress dump` gives the cause. `ChainMissing`: is `purelb-cni` running there? `CNIChainMissing`: the CNI owns its config (Cilium: add the plugin through `cni.configMap`, see [Egress]({{< relref "/docs/configuration/egress-policies" >}})), or its primary file is a single-plugin `.conf`.
+- **Verify:** `purelb_egress_node_condition_false{condition="DatapathCompatible"}`
+- **Inspect:** `kubectl purelb egress nodes` gives the cause.
+- **Fix:** `ChainMissing`: is `purelb-cni` running there? `CNIChainMissing`: the CNI owns its config (Cilium: add the plugin through `cni.configMap`, see [Egress]({{< relref "/docs/configuration/egress-policies" >}})), or its primary file is a single-plugin `.conf`.
 
-### PurelbEgressCNIAddFailing
+#### PurelbEgressCNIAddFailing
 
 Severity: critical. Pods can't start on a node because the plugin's ADD fails. kubelet retries.
 
-The agent logs each error (`op=egressCNI`). A FailClosed pod's ADD fails on purpose until its stage and slot are in place, so look for a node whose agent is down or `DatapathReady=False`.
+- **Verify:** `rate(purelb_egress_cni_requests_total{op="ADD"}[5m])`
+- **Inspect:** The agent logs each error (`op=egressCNI`); `kubectl purelb egress nodes`.
+- **Fix:** A FailClosed pod's ADD fails on purpose until its stage and slot are in place, so look for a node whose agent is down or `DatapathReady=False`.
 
-### PurelbEgressCNIAddSlow
+#### PurelbEgressCNIAddSlow
 
 Severity: critical. The p99 wait for a selected pod's slice and classifier is above the 25 s hold. Pods then start without their slice, or fail, as their `failurePolicy` says.
 
-Usually the allocator or API server is overloaded by a large rollout. Check the allocator's logs and `purelb_egress_lagging_nodes`.
+- **Verify:** `histogram_quantile(0.99, sum by (le, instance) (rate(purelb_egress_cni_add_duration_seconds_bucket[5m])))`
+- **Inspect:** `kubectl purelb egress inspect <policy>`; the allocator's log and `purelb_egress_lagging_nodes`.
+- **Fix:** Usually the allocator or API server is overloaded by a large rollout. When the slices are Active and the wait is on the node, see how the node tags its pods. A new pod is tagged by a pod pass (`purelb_egress_pods_tagged_total{by="pod"}`) unless something owes a full apply first:
+  - `purelb_egress_cni_add_waited_full_total` rising: ADDs are waiting behind full applies. `purelb_egress_datapath_full_causes_total` says why they ran (`routes` or `links` rising with each pod points at the node's route or link events; `fallback` or `search` at pods the pod pass couldn't tag), and `purelb_egress_datapath_run_duration_seconds{kind="full"}` how long they take.
+  - `purelb_egress_pod_pass_fallbacks_total{reason="device"}` rising: the CNI result or the pod's namespace names a device without the pod's address, and each such pod waits for a full apply's search.
+  - `purelb_egress_pod_repairs_total{what="entry"}` or `{what="link"}` above 0: a full apply found a pod pass's work undone or wrong; the agent logs the devices at Info (`op=egressPods`, `a full apply repaired pod devices a pod pass had tagged`).
 
-When the slices are Active and the wait is on the node, see how the node tags its pods. A new pod is tagged by a pod pass (`purelb_egress_pods_tagged_total{by="pod"}`) unless something owes a full apply first:
-- `purelb_egress_cni_add_waited_full_total` rising: ADDs are waiting behind full applies. `purelb_egress_datapath_full_causes_total` says why they ran (`routes` or `links` rising with each pod points at the node's route or link events; `fallback` or `search` at pods the pod pass couldn't tag), and `purelb_egress_datapath_run_duration_seconds{kind="full"}` how long they take.
-- `purelb_egress_pod_pass_fallbacks_total{reason="device"}` rising: the CNI result or the pod's namespace names a device without the pod's address, and each such pod waits for a full apply's search.
-- `purelb_egress_pod_repairs_total{what="entry"}` or `{what="link"}` above 0: a full apply found a pod pass's work undone or wrong; the agent logs the devices at Info (`op=egressPods`, `a full apply repaired pod devices a pod pass had tagged`).
-
-### PurelbEgressDatapathFailed
+#### PurelbEgressDatapathFailed
 
 Severity: critical. A node couldn't load or program the egress datapath, and keeps retrying.
 
-`kubectl purelb egress dump --node <node>` shows the condition message; the agent's log (`op=egressDatapath`) has the error. Check the kernel with `kubectl purelb validate --live`.
+- **Verify:** `purelb_egress_node_condition_false{condition="DatapathReady"}`
+- **Inspect:** `kubectl purelb egress nodes` shows the condition message; the agent's log (`op=egressDatapath`) has the error.
+- **Fix:** Check the kernel with `kubectl purelb validate --live`.
 
-### PurelbEgressForgedDrops
+#### PurelbEgressForgedDrops
 
-Severity: warning. A node is dropping packets as `forged_*` or `not_announcer`.
+Severity: warning. A node is dropping packets as `forged_*`, `not_announcer` or `tunnel_port`.
 
-`forged_tunnel`: something other than a node sends to the tunnel port. `forged_inner`: a node sends outside its slice. `not_announcer`: the network routes replies to a node that doesn't hold the address, so check your routes and, for a local pool, ARP or NDP caches.
+- **Verify:** `rate(purelb_egress_datapath_packets_total{action="drop"}[5m]) > 0`
+- **Inspect:** `kubectl purelb egress dump --node <node>`.
+- **Fix:** `forged_tunnel` or `tunnel_port`: something other than a node sends to the tunnel port. `forged_inner`: a node sends outside its slice. `not_announcer`: the network routes replies to a node that doesn't hold the address, so check your routes and, for a local pool, ARP or NDP caches.
 
-### PurelbEgressGenerationLag
+#### PurelbEgressSourceCheckDrops
+
+Severity: warning. The eBPF pod stage drops packets from a selected pod whose source isn't the pod's own address: spoofed, or from a second address the pod gave itself.
+
+- **Verify:** `rate(purelb_egress_datapath_packets_total{reason="source_check"}[5m]) > 0`
+- **Inspect:** `kubectl purelb egress trace <namespace/pod>` for each pod on the node.
+- **Fix:** Find the pod and why it sends from another address. The drop is egress enforcing the pod's own address.
+
+#### PurelbEgressHardeningDrops
+
+Severity: warning. A node's host hardening chains drop packets: `out_src` (the host sends from an egress address), `tun_out` (a host process or hostNetwork pod sends to a node's tunnel port), `tun_in` (something other than a node's underlay address reaches this node's tunnel port).
+
+- **Verify:** `rate(purelb_egress_hardening_drops_total[5m]) > 0`
+- **Inspect:** `kubectl purelb egress dump --node <node>`.
+- **Fix:** Find the sender. `tun_in` from outside the cluster is a probe or an attack on the tunnel port: block it upstream.
+
+#### PurelbEgressGenerationLag
 
 Severity: warning. Nodes were evicted from a policy's gating because they didn't ack its slice table. They can serve a stale one until they catch up.
 
-Look for an overloaded or partitioned agent. It rejoins by itself once it reports the address again.
+- **Verify:** `purelb_egress_lagging_nodes`
+- **Inspect:** `kubectl purelb egress inspect <policy>`; `kubectl purelb egress nodes`.
+- **Fix:** Look for an overloaded or partitioned agent. It rejoins by itself once it reports the address again.
 
-### PurelbEgressDADFailed
+#### PurelbEgressDADFailed
 
 Severity: warning. Another host on the link has an egress address, so it isn't announced from that node. The node retries with backoff.
 
-Find the other host: `ip -6 neigh` on the link. Take the address out of the pool, or remove it from that host.
+- **Verify:** `purelb_egress_node_address_faults`
+- **Inspect:** `kubectl purelb egress nodes`; `ip -6 neigh` on the node.
+- **Fix:** Take the address out of the pool, or remove it from that host.
 
-### PurelbEgressForwardBlocked
+#### PurelbEgressForwardBlocked
 
-Severity: warning. Selected pods' new flows are marked but none reaches its SNAT: a forward filter (Docker, firewalld), `rp_filter`, or a NetworkPolicy denying every selected pod.
+Severity: warning. Selected pods' new flows to an address are marked but none reaches its SNAT: a forward filter (Docker, firewalld), `rp_filter`, or a NetworkPolicy denying every selected pod.
 
-PureLB never edits other firewalls. Allow forwarded traffic from pods, or fix the policy.
+- **Verify:** `purelb_egress_forward_blocked == 1`
+- **Inspect:** `kubectl purelb egress nodes` shows `ForwardPath=False ForwardBlocked` and the addresses.
+- **Fix:** PureLB never edits other firewalls. Allow forwarded traffic from pods, or fix the policy.
 
-### PurelbEgressAgentDown
+#### PurelbEgressAgentDown
 
 Severity: critical. A node has egress programmed (its EgressNodeState's `status.programmed`) but its agent's Lease has lapsed for 2 minutes: the agent is down, or the node is. The allocator reports this, since the node's own metrics are gone with its agent. The node's datapath keeps running as it was left, but nothing updates it, and pods a FailClosed policy selects can't start there.
 
-`kubectl -n purelb-system get pods -o wide` shows the agent on that node. Check its restarts and logs (`kubectl -n purelb-system logs <pod> -c lbnodeagent --previous`), and the node's own state.
+- **Verify:** `purelb_egress_agents_down`
+- **Inspect:** `kubectl -n purelb-system get pods -o wide`; the agent's log (`kubectl -n purelb-system logs <pod> -c lbnodeagent --previous`).
+- **Fix:** Bring the agent or the node back. `kubectl purelb egress cleanup --node <node>` removes egress from a node whose agent won't return.
 
-### PurelbEgressPodStageBypassed
+#### PurelbEgressPodStageBypassed
 
 Severity: critical. On a node running the eBPF pod stage, selected pods' new flows leave their devices but none reaches the stage, so their traffic leaves from the pods' own addresses, under `FailClosed` policies too. The node reports `ForwardPath=False PodStageBypassed`.
 
-The CNI sends the pods' traffic out by a path the stage isn't on: a device it doesn't attach to, or a CNI that translated the traffic first (Calico eBPF with `natOutgoing`). `kubectl purelb egress dump --node <node>` shows the stage and its links; `kubectl purelb validate --live` checks the chain order.
+- **Verify:** `purelb_egress_pod_stage_bypassed`
+- **Inspect:** `kubectl purelb egress dump --node <node>` shows the stage and its links; `kubectl purelb validate --live` checks the chain order.
+- **Fix:** The CNI sends the pods' traffic out by a path the stage isn't on: a device it doesn't attach to, or a CNI that translated the traffic first (Calico eBPF with `natOutgoing`). Change that CNI setting.
 
-### PurelbEgressTunnelPeerDown
+#### PurelbEgressTunnelPeerDown
 
-Severity: warning. Tunnel peers aren't answering a node's probes.
+Severity: warning. A tunnel peer hasn't answered a node's probes in one family for 5 minutes, so egress traffic between them is lost.
 
-`kubectl purelb egress dump --node <node>` names them in `TunnelPeersReachable`. Open the tunnel port (`tunnelPort`, UDP) between nodes. If no peer answers, the condition is `ForwardPath=False TunnelPortBlocked`.
+- **Verify:** `purelb_egress_tunnel_peer_unreachable`
+- **Inspect:** `kubectl purelb egress nodes` names the peers under `PeersReachable`.
+- **Fix:** Open the tunnel port (`tunnelPort`, UDP) between the nodes. If no peer answers, the node also reports `ForwardPath=False TunnelPortBlocked`.
 
-### PurelbEgressUnderlayUnencrypted
+#### PurelbEgressMTUProbeFailing
+
+Severity: warning. Probe after probe, a node's tunnel peers answer a small echo and not a full-size one: the path between the nodes carries less than the tunnel's packets need, so large egress packets are lost. A single failed round can be a lost packet, so the alert needs more than ten failures in 5 minutes, held 10 minutes.
+
+- **Verify:** `increase(purelb_egress_tunnel_mtu_probe_failures_total[5m])`
+- **Inspect:** The agent logs each peer once at Info when it starts failing, and again when it answers.
+- **Fix:** Make the path between the nodes carry the nodes' interface MTU, or lower that MTU to what the path carries.
+
+#### PurelbEgressUnderlayUnencrypted
 
 Severity: warning. The node encrypts node-to-node traffic (WireGuard, IPsec), but the egress tunnel doesn't pass through it, so tunnelled pod traffic crosses the underlay unencrypted.
 
-Accept it knowingly, or keep selected pods on nodes holding their address so their traffic goes direct.
+- **Verify:** `purelb_egress_node_condition_false{condition="UnderlayEncrypted"}`
+- **Inspect:** `kubectl purelb egress nodes`.
+- **Fix:** Accept it knowingly, or keep selected pods on nodes holding their address so their traffic goes direct.
 
-### PurelbEgressCNISnapshotOld
+#### PurelbEgressPolicyNotReady
+
+Severity: warning. An Egress or ClusterEgress has had a condition False for 10 minutes that no other alert covers, for example `Contained=False ServiceGroupNotFound` when it names a ServiceGroup that doesn't exist. It doesn't work as written.
+
+- **Verify:** `purelb_egress_policy_condition_false{condition!="Ready"}`
+- **Inspect:** `kubectl purelb egress inspect <policy>` gives the condition's message.
+- **Fix:** Fix what the message names.
+
+#### PurelbEgressNodeNotReady
+
+Severity: warning. A node's EgressNodeState has had a condition False for 10 minutes that no other alert covers, for example `ForwardPath=False TunnelPortBlocked`.
+
+- **Verify:** `purelb_egress_node_condition_false`
+- **Inspect:** `kubectl purelb egress nodes` gives the condition's message.
+- **Fix:** Fix what the message names.
+
+#### PurelbEgressCNISnapshotOld
 
 Severity: warning. A node's agent hasn't written the CNI snapshot for over 30 minutes. At its age bound (1 h by default) the plugin passes pods through unchecked.
 
-The agent is down or can't write `/var/lib/purelb`. Check the agent's pod and log.
+- **Verify:** `purelb_egress_cni_snapshot_age_seconds`
+- **Inspect:** `kubectl -n purelb-system get pods -o wide` and the agent's log.
+- **Fix:** The agent is down or can't write `/var/lib/purelb`.
 
-### PurelbEgressOrphanPins
+#### PurelbEgressOrphanPins
 
 Severity: warning. Objects are still pinned after egress was turned off and removed from a node.
 
-`kubectl purelb egress cleanup --node <node>` removes them.
+- **Verify:** `purelb_egress_orphan_pins`
+- **Inspect:** `kubectl purelb egress dump --node <node>`.
+- **Fix:** `kubectl purelb egress cleanup --node <node>` removes them.
 
 ## Useful PromQL Queries
 
