@@ -117,6 +117,16 @@ var (
 		Name:      "sidecar_rpc_duration_seconds",
 		Help:      "External-IPAM sidecar RPC latency by socket and method.",
 	}, []string{"socket", "method"})
+
+	// addressInfo is 1 for each address a Service has from PureLB, so an
+	// alert can join it with the node agents' announced and see an
+	// address announced twice, or by no node.
+	addressInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: "allocator",
+		Name:      "address_info",
+		Help:      "1 for each address (ip) a Service (service) has from PureLB, with its pool and pool_type (local, remote). pool is <unknown> when no configured pool has the address.",
+	}, []string{"ip", "service", "pool", "pool_type"})
 )
 
 func init() {
@@ -130,6 +140,7 @@ func init() {
 	prometheus.MustRegister(sgStatusWritesTotal)
 	prometheus.MustRegister(sidecarRPCTotal)
 	prometheus.MustRegister(sidecarRPCDuration)
+	prometheus.MustRegister(addressInfo)
 }
 
 // sizes are a pool's address counts per family label.

@@ -16,8 +16,13 @@
 package allocator
 
 import (
+	"maps"
+	"net"
+	"slices"
+	"strings"
 	"sync/atomic"
 
+	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 
@@ -51,6 +56,9 @@ type controller struct {
 	groupURL         *string
 	logger           log.Logger
 	isDefault        atomic.Bool
+	// addresses holds each Service's address_info series, as last
+	// published. Work-queue goroutine only.
+	addresses map[string][]prometheus.Labels
 }
 
 // NewController configures a new controller. If error is non-nil then
@@ -90,6 +98,7 @@ func (c *controller) DeleteBalancer(name, pool string) k8s.SyncState {
 		return k8s.SyncStateError
 	}
 	c.ips.forget(name)
+	c.publishAddresses(name, nil)
 
 	logging.Debug(c.logger, "op", "deleteBalancer", "msg", "service deleted successfully")
 	return k8s.SyncStateReprocessAll
@@ -158,4 +167,56 @@ func (c *controller) MarkSynced() {
 func (c *controller) Shutdown() {
 	logging.Info(c.logger, "op", "shutdown")
 	c.ips.closeAllSidecarConns()
+}
+
+// publishAddresses makes name's address_info series those of svc, the
+// Service as the informer cache has it: every address of a LoadBalancer
+// Service PureLB allocated, with the pool that has it. nil drops them.
+func (c *controller) publishAddresses(name string, svc *v1.Service) {
+	var want []prometheus.Labels
+	if svc != nil && svc.Spec.Type == v1.ServiceTypeLoadBalancer && svc.Annotations[purelbv2.BrandAnnotation] == purelbv2.Brand {
+		pools := c.ips.Pools()
+		var named []string
+		for _, n := range strings.Split(svc.Annotations[purelbv2.PoolAnnotation], ",") {
+			named = append(named, strings.TrimSpace(n))
+		}
+		for _, in := range svc.Status.LoadBalancer.Ingress {
+			ip := net.ParseIP(in.IP)
+			if ip == nil {
+				continue
+			}
+			pool, poolType := "<unknown>", svc.Annotations[purelbv2.PoolTypeAnnotation]
+			if p := poolHolding(pools, named, ip); p != nil {
+				pool, poolType = p.String(), p.PoolType()
+			}
+			want = append(want, prometheus.Labels{"ip": ip.String(), "service": name, "pool": pool, "pool_type": poolType})
+		}
+	}
+	for _, old := range c.addresses[name] {
+		if !slices.ContainsFunc(want, func(l prometheus.Labels) bool { return maps.Equal(l, old) }) {
+			addressInfo.Delete(old)
+		}
+	}
+	for _, l := range want {
+		addressInfo.With(l).Set(1)
+	}
+	if len(want) == 0 {
+		delete(c.addresses, name)
+		return
+	}
+	if c.addresses == nil {
+		c.addresses = map[string][]prometheus.Labels{}
+	}
+	c.addresses[name] = want
+}
+
+// poolHolding is the pool that has ip: one the Service's pool annotation
+// names if one does (pools may overlap), else any.
+func poolHolding(pools map[string]Pool, named []string, ip net.IP) Pool {
+	for _, n := range named {
+		if p, ok := pools[n]; ok && p.Contains(ip) {
+			return p
+		}
+	}
+	return poolFor(pools, ip)
 }

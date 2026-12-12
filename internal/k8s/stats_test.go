@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
@@ -435,4 +437,24 @@ func TestCloseConnections(t *testing.T) {
 	}
 	assert.Less(t, time.Since(start), 5*time.Second, "at once, not at the 10 s deadline")
 	assert.Equal(t, int32(4), hung.Load(), "each request dialled again")
+}
+
+// A named work queue reports through the metrics provider set in init, and
+// build_info names the Go release.
+func TestQueueAndBuildMetrics(t *testing.T) {
+	q := workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-queue"})
+	defer q.ShutDown()
+	q.Add("a")
+	q.Add("b")
+	assert.Equal(t, 2.0, testutil.ToFloat64(wqAdds.WithLabelValues("test-queue")))
+	assert.Equal(t, 2.0, testutil.ToFloat64(wqDepth.WithLabelValues("test-queue")))
+	item, _ := q.Get()
+	q.AddRateLimited(item)
+	q.Done(item)
+	assert.Equal(t, 1.0, testutil.ToFloat64(wqRetries.WithLabelValues("test-queue")))
+
+	assert.Equal(t, 1, testutil.CollectAndCount(buildInfo))
+	assert.Equal(t, 1.0, testutil.ToFloat64(buildInfo.WithLabelValues("", "", runtime.Version())),
+		"a test binary has no release or commit")
 }

@@ -15,6 +15,8 @@
 package local
 
 import (
+	"net"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
@@ -122,12 +124,40 @@ var (
 
 	// dadFailures counts IPv6 addresses that failed duplicate address
 	// detection: another host on the link has the address.
-	dadFailures = prometheus.NewCounter(prometheus.CounterOpts{
+	dadFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "address_dad_failures_total",
-		Help:      "IPv6 addresses that failed duplicate address detection (another host on the link has the address)",
+		Help:      "Times an IPv6 address (ip) failed duplicate address detection: another host on the link has it. IPv4 conflicts are address_conflicts_total",
+	}, []string{"ip"})
+
+	// addressConflicts counts IPv4 addresses another host on the link
+	// claimed after this node added them (probeConflict).
+	addressConflicts = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "address_conflicts_total",
+		Help:      "Times another host on the link answered an ARP probe for an IPv4 address (ip) this node had just added, and still did 5 s later: two hosts have the address. IPv6 conflicts are address_dad_failures_total",
+	}, []string{"ip"})
+
+	// addressReadded counts addresses this node announces that something
+	// else deleted, which the node then added again.
+	addressReadded = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "address_readded_total",
+		Help:      "Addresses this node announces that something other than PureLB deleted (ip addr del, a network manager, a link going down), and that PureLB added again at once",
 	})
+
+	// remoteAddresses counts the remote-pool addresses on this node's
+	// dummy interface, by family. Every node announces every remote
+	// address, so it is a count rather than a series per address.
+	remoteAddresses = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "remote_addresses",
+		Help:      "Remote-pool addresses this node has on its dummy interface for routing to announce, by family (ipv4, ipv6). Local-pool addresses are in announced",
+	}, []string{"family"})
 )
 
 func init() {
@@ -143,6 +173,19 @@ func init() {
 	prometheus.MustRegister(electionLosses)
 	prometheus.MustRegister(announceSlotSteals)
 	prometheus.MustRegister(dadFailures)
+	prometheus.MustRegister(addressConflicts)
+	prometheus.MustRegister(addressReadded)
+	prometheus.MustRegister(remoteAddresses)
+	remoteAddresses.WithLabelValues("ipv4")
+	remoteAddresses.WithLabelValues("ipv6")
+}
+
+// family is ip's family label: ipv4 or ipv6.
+func family(ip net.IP) string {
+	if ip.To4() != nil {
+		return "ipv4"
+	}
+	return "ipv6"
 }
 
 // RecordGARPSent increments the GARP sent counter.

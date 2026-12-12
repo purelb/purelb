@@ -107,6 +107,16 @@ var (
 		Name:      "link_changes_total",
 		Help:      "Link state changes that reached this node's lease after their hold-down",
 	}, []string{"interface", "state"})
+	// linkTransitions counts every state change of a link the election
+	// scans, as the link reports it: before the hold-down, so a flapping
+	// link shows here even when none of its flaps reaches the Lease.
+	// Labels: interface, state ("up" or "down")
+	linkTransitions = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "link_transitions_total",
+		Help:      "State changes of a link the election uses, as the link reports them, before the hold-down. Many here and few in link_changes_total is a flapping link.",
+	}, []string{"interface", "state"})
 )
 
 func init() {
@@ -119,6 +129,7 @@ func init() {
 	prometheus.MustRegister(localSubnetCount)
 	prometheus.MustRegister(affinityFallbacks)
 	prometheus.MustRegister(linkChanges)
+	prometheus.MustRegister(linkTransitions)
 }
 
 // RecordLeaseHealthy sets the lease health metric.

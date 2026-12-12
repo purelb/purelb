@@ -142,6 +142,36 @@ func TestLinkDamperWatch(t *testing.T) {
 	ch <- netlink.LinkUpdate{Link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "veth1234"}}}
 	close(ch)
 
-	td.watch(make(chan struct{}), ch)
+	td.watch(make(chan struct{}), ch, map[string]bool{})
 	assert.Equal(t, 1, td.renews)
+}
+
+// Every reported state change of a scanned link is a transition, counted
+// before any hold-down; repeats of a state, a link's first update and
+// links the election doesn't scan aren't.
+func TestLinkTransitions(t *testing.T) {
+	td := newTestDamper()
+	td.setScanned([]string{"eth9"})
+	update := func(name string, state netlink.LinkOperState) netlink.LinkUpdate {
+		return netlink.LinkUpdate{Link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, OperState: state}}}
+	}
+	down0 := ptu.ToFloat64(linkTransitions.WithLabelValues("eth9", "down"))
+	up0 := ptu.ToFloat64(linkTransitions.WithLabelValues("eth9", "up"))
+	ch := make(chan netlink.LinkUpdate, 8)
+	for _, u := range []netlink.LinkUpdate{
+		update("eth9", netlink.OperUp),   // first: sets the state
+		update("eth9", netlink.OperUp),   // no change
+		update("eth9", netlink.OperDown), // down
+		update("veth1", netlink.OperDown),
+		update("eth9", netlink.OperUp),   // up
+		update("eth9", netlink.OperDown), // down
+	} {
+		ch <- u
+	}
+	close(ch)
+	td.watch(make(chan struct{}), ch, map[string]bool{})
+	assert.Equal(t, down0+2, ptu.ToFloat64(linkTransitions.WithLabelValues("eth9", "down")))
+	assert.Equal(t, up0+1, ptu.ToFloat64(linkTransitions.WithLabelValues("eth9", "up")))
+	assert.Zero(t, ptu.ToFloat64(linkTransitions.WithLabelValues("veth1", "down")))
+	linkTransitions.DeleteLabelValues("veth1", "down") // made by the check above
 }

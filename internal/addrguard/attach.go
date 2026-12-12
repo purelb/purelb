@@ -437,6 +437,7 @@ func (a *attacher) lose(idx int, at *attachment) {
 		"msg", "something else detached the address guard; attaching it again")
 	a.warn("AddressGuardDetached", "on node %s, something detached the address guard from %s (%s); it is being attached again",
 		a.g.myNode, at.name, at.hook)
+	detachedTotal.Inc()
 	a.release(at)
 	attachedVec.DeleteLabelValues(at.name, at.hook)
 	a.forgetChain(idx, at.name)

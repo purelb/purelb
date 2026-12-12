@@ -225,7 +225,7 @@ func (a *announcer) failDAD(ip net.IP) {
 		b = min(v.(dadRetry).backoff*2, dadRetryMax)
 	}
 	a.dadFailed.Store(ip.String(), dadRetry{backoff: b, until: time.Now().Add(b)})
-	dadFailures.Inc()
+	dadFailures.WithLabelValues(ip.String()).Inc()
 	logging.Info(a.logger, "op", "dad", "ip", ip, "retry", b,
 		"msg", "duplicate address detection failed: another host on the link has this address")
 	a.forceSync()

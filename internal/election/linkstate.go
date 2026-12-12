@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"purelb.io/internal/logging"
 )
@@ -175,6 +176,7 @@ const linkResubscribeDelay = 5 * time.Second
 // renewal. Other links, such as pod veths, are ignored. It returns when
 // stop closes.
 func (d *LinkDamper) Watch(stop <-chan struct{}) {
+	seen := map[string]bool{} // each link's last state, as reported
 	for {
 		ch := make(chan netlink.LinkUpdate, 64)
 		done := make(chan struct{})
@@ -187,7 +189,7 @@ func (d *LinkDamper) Watch(stop <-chan struct{}) {
 			logging.Info(d.logger, "op", "linkWatch", "error", err,
 				"msg", "link changes reach the lease only at periodic renewals until the retry succeeds")
 		} else {
-			d.watch(stop, ch)
+			d.watch(stop, ch, seen)
 			close(done)
 			// netlink's receive goroutine sends without watching done, so
 			// drain until it closes the channel.
@@ -203,8 +205,9 @@ func (d *LinkDamper) Watch(stop <-chan struct{}) {
 }
 
 // watch handles updates until stop closes or netlink ends the
-// subscription.
-func (d *LinkDamper) watch(stop <-chan struct{}, ch <-chan netlink.LinkUpdate) {
+// subscription. seen holds each scanned link's last reported state: a
+// change from it is a transition. A link's first update only sets it.
+func (d *LinkDamper) watch(stop <-chan struct{}, ch <-chan netlink.LinkUpdate, seen map[string]bool) {
 	for {
 		select {
 		case <-stop:
@@ -213,9 +216,21 @@ func (d *LinkDamper) watch(stop <-chan struct{}, ch <-chan netlink.LinkUpdate) {
 			if !ok {
 				return
 			}
-			if d.isScanned(u.Attrs().Name) {
-				d.renewNow()
+			name := u.Attrs().Name
+			if !d.isScanned(name) {
+				continue
 			}
+			up := operUp(u.Attrs().OperState) && u.Header.Type != unix.RTM_DELLINK
+			if was, known := seen[name]; known && was != up {
+				state := "down"
+				if up {
+					state = "up"
+				}
+				linkTransitions.WithLabelValues(name, state).Inc()
+				logging.Debug(d.logger, "op", "linkState", "interface", name, "state", state, "msg", "link reports a change")
+			}
+			seen[name] = up
+			d.renewNow()
 		}
 	}
 }

@@ -144,3 +144,45 @@ func TestRejectedUnknownPool(t *testing.T) {
 	// A known pool's counters exist before its first rejection.
 	assert.Contains(t, series(t, allocationRejected), map[string]string{"pool": "known", "reason": "exhausted"})
 }
+
+// address_info has a series per address a Service has from PureLB, both
+// families, from the Service as the informer has it, and none once the
+// Service goes. An address no pool has is <unknown>; a Service PureLB
+// didn't allocate has none.
+func TestAddressInfo(t *testing.T) {
+	c := newGroupsController(t, localGroup("info", "192.168.7.30/31", "fd00:7::30/127"))
+	infoOf := func(svc string) []map[string]string {
+		var got []map[string]string
+		for _, l := range series(t, addressInfo) {
+			if l["service"] == svc {
+				got = append(got, l)
+			}
+		}
+		return got
+	}
+	for _, tc := range []struct {
+		name string
+		fam  v1.IPFamily
+		ip   string
+	}{{"info4", v1.IPv4Protocol, "192.168.7.30"}, {"info6", v1.IPv6Protocol, "fd00:7::30"}} {
+		svc := groupSvc(tc.name, "info", tc.fam)
+		require.Equal(t, k8s.SyncStateSuccess, c.SetBalancer(svc, nil))
+		assert.Empty(t, infoOf("test/"+tc.name), "not until the informer has the address")
+		require.Equal(t, k8s.SyncStateSuccess, c.SetBalancer(svc, nil)) // the update comes back
+		assert.Equal(t, []map[string]string{{"ip": tc.ip, "service": "test/" + tc.name, "pool": "info", "pool_type": "local"}},
+			infoOf("test/"+tc.name))
+		require.Equal(t, k8s.SyncStateReprocessAll, c.DeleteBalancer("test/"+tc.name, "info"))
+		assert.Empty(t, infoOf("test/"+tc.name), "gone with the Service")
+	}
+
+	stray := groupSvc("stray", "info", v1.IPv4Protocol)
+	stray.Annotations[purelbv2.BrandAnnotation] = purelbv2.Brand
+	stray.Annotations[purelbv2.PoolTypeAnnotation] = "remote"
+	stray.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "198.51.100.40"}}
+	c.publishAddresses("test/stray", stray)
+	assert.Equal(t, []map[string]string{{"ip": "198.51.100.40", "service": "test/stray", "pool": "<unknown>", "pool_type": "remote"}},
+		infoOf("test/stray"))
+	delete(stray.Annotations, purelbv2.BrandAnnotation)
+	c.publishAddresses("test/stray", stray)
+	assert.Empty(t, infoOf("test/stray"), "not PureLB's")
+}

@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -66,6 +67,14 @@ var (
 		Name:      "config_loaded",
 		Help:      "1 if the PureLB configuration was successfully loaded at least once.",
 	})
+
+	// buildInfo is always 1; its labels say what this binary is, so a
+	// dashboard or alert can tell which nodes run which release.
+	buildInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Name:      "build_info",
+		Help:      "Always 1. release is the image tag the binary was built as, commit its git commit, goversion the Go release that built it.",
+	}, []string{"release", "commit", "goversion"})
 )
 
 func init() {
@@ -73,6 +82,8 @@ func init() {
 	prometheus.MustRegister(updateErrors)
 	prometheus.MustRegister(configLoaded)
 	prometheus.MustRegister(crdStale)
+	prometheus.MustRegister(buildInfo)
+	buildInfo.WithLabelValues(logging.Release(), logging.Commit(), runtime.Version()).Set(1)
 }
 
 // metricsAddr joins host and port into a listen address. An IPv6 host

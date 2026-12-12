@@ -114,6 +114,9 @@ func (c *controller) isMultiPoolService(st *allocatorState, svc *v1.Service) boo
 // goes (ServiceWritten makes the record).
 func (c *controller) SetBalancer(svc *v1.Service, eps []*discoveryv1.EndpointSlice) k8s.SyncState {
 	c.ips.confirm(svc.Namespace+"/"+svc.Name, ingressAddresses(svc))
+	// Before setBalancer changes svc: the series follow what the API
+	// server has, and a change this sync writes comes back as an update.
+	c.publishAddresses(svc.Namespace+"/"+svc.Name, svc)
 	return c.setBalancer(svc, eps)
 }
 

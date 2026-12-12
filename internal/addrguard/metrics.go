@@ -55,6 +55,13 @@ var (
 		Help:      "Times the address guard could attach no hook to an interface, leaving VIP traffic arriving there unfiltered.",
 	}, []string{"interface"})
 
+	detachedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "detached_externally_total",
+		Help:      "Times something other than PureLB detached the address guard from an interface. The guard attaches itself again at once; until then VIP traffic arriving there is not filtered. The log and the AddressGuardDetached event name the interface.",
+	})
+
 	chainPositionVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
@@ -106,7 +113,7 @@ var (
 )
 
 func init() {
-	prometheus.MustRegister(attachedVec, unattachedVec, reconcileDeferred, attachErrors, chainPositionVec, loadedGauge)
+	prometheus.MustRegister(attachedVec, unattachedVec, reconcileDeferred, attachErrors, detachedTotal, chainPositionVec, loadedGauge)
 }
 
 var reasonNames = [reasonMax]string{

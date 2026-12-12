@@ -66,7 +66,7 @@ func (a *announcer) PlaceEgress(key string, ip net.IP, p egresshook.EgressPlacem
 		if err != nil {
 			return err
 		}
-		a.announced.Store(renewalKey(key, ip.String()), struct{}{})
+		a.announced.Store(renewalKey(key, ip.String()), egressPlaced{})
 		a.scheduleRenewal(key, ipNet, cfg.dummyInt, opts)
 		logging.Info(a.logger, "op", "placeEgress", "key", key, "ip", ip, "interface", cfg.dummyInt.Attrs().Name,
 			"prefix", ipNet.String())
@@ -90,7 +90,7 @@ func (a *announcer) PlaceEgress(key string, ip net.IP, p egresshook.EgressPlacem
 	if _, err := addNetworkWithOptions(ipNet, link, opts); err != nil {
 		return err
 	}
-	a.announced.Store(renewalKey(key, ip.String()), struct{}{})
+	a.announced.Store(renewalKey(key, ip.String()), egressPlaced{})
 	a.scheduleRenewal(key, ipNet, link, opts)
 	logging.Info(a.logger, "op", "placeEgress", "key", key, "ip", ip, "interface", link.Attrs().Name)
 	still := func() (bool, string) { return true, "" }

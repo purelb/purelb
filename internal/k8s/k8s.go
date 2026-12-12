@@ -422,10 +422,11 @@ func New(cfg *Config) (*Client, error) {
 	eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: typedcorev1.New(clientset.CoreV1().RESTClient()).Events("")})
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: cfg.ProcessName})
 
-	queue := workqueue.NewTypedRateLimitingQueue[queueItem](workqueue.DefaultTypedControllerRateLimiter[queueItem]())
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[queueItem](),
+		workqueue.TypedRateLimitingQueueConfig[queueItem]{Name: "Services"})
 
 	c := &Client{
-		priority:        workqueue.NewTypedDelayingQueue[string](),
+		priority:        workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "Priority"}),
 		priorityLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
 		logger:          cfg.Logger,
 		client:          clientset,
