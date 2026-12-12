@@ -33,14 +33,14 @@ Prometheus:
       extraLabels: {}
 
       ## Endpoints to scrape. The default scrapes the metrics Service (needs
-      ## Metrics.enabled) and labels each series with the pod's node, which
-      ## the Grafana dashboards group by. Setting endpoints replaces it.
+      ## Metrics.enabled). honorLabels keeps the metrics' own labels (node,
+      ## service, namespace) instead of renaming them exported_*. The
+      ## allocator's series are not about the node it runs on, so it gets no
+      ## node label. Setting endpoints replaces the default.
       ## ref: https://github.com/prometheus-operator/prometheus-operator/blob/master/Documentation/design.md#servicemonitor
       endpoints:
       - port: metrics
-        relabelings:
-        - sourceLabels: [__meta_kubernetes_pod_node_name]
-          targetLabel: node
+        honorLabels: true
     prometheusRules:
       ## Toggle the prometheusRules to true if you have Prometheus Operator installed and configured
       ##
@@ -83,10 +83,13 @@ Prometheus:
 
       ## Endpoints to scrape. The default scrapes the metrics Service (needs
       ## Metrics.enabled) and labels each series with the pod's node, which
-      ## the Grafana dashboards group by. Setting endpoints replaces it.
+      ## the Grafana dashboards group by. honorLabels keeps the metrics' own
+      ## labels (service, node) instead of renaming them exported_*. Setting
+      ## endpoints replaces the default.
       ## ref: https://github.com/prometheus-operator/prometheus-operator/blob/master/Documentation/design.md#servicemonitor
       endpoints:
       - port: metrics
+        honorLabels: true
         relabelings:
         - sourceLabels: [__meta_kubernetes_pod_node_name]
           targetLabel: node

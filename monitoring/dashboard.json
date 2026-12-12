@@ -583,8 +583,7 @@
               "endpoint": true,
               "pod": true,
               "service": false,
-              "prometheus": true,
-              "exported_node": true
+              "prometheus": true
             },
             "renameByName": {
               "pool": "Pool",
@@ -811,7 +810,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "label_replace(label_replace(max by (service, ip, node) (label_replace(purelb_lbnodeagent_announced{node=~\"$node\"} == 1, \"service\", \"$1\", \"exported_service\", \"(.+)\")), \"family\", \"IPv4\", \"ip\", \".*\"), \"family\", \"IPv6\", \"ip\", \".*:.*\")",
+          "expr": "label_replace(label_replace(max by (service, ip, node) (purelb_lbnodeagent_announced{node=~\"$node\"} == 1), \"family\", \"IPv4\", \"ip\", \".*\"), \"family\", \"IPv6\", \"ip\", \".*:.*\")",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -851,7 +850,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "Value": true
             },
             "renameByName": {
@@ -1655,7 +1653,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "Value #A": true
             },
             "renameByName": {
@@ -2146,8 +2143,7 @@
               "endpoint": true,
               "pod": true,
               "service": false,
-              "prometheus": true,
-              "exported_node": true
+              "prometheus": true
             },
             "renameByName": {
               "node": "Node",
@@ -2528,7 +2524,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "Value": true
             },
             "renameByName": {
@@ -2605,7 +2600,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "Value": true
             },
             "renameByName": {

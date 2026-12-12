@@ -52,10 +52,10 @@ spec:
     path: /metrics
     scrapeTimeout: 30s
     targetPort: 7472
-    # The Grafana dashboards group by node.
-    relabelings:
-    - sourceLabels: [__meta_kubernetes_pod_node_name]
-      targetLabel: node
+    # Keep the metrics' own labels (node, service, namespace) rather than
+    # renaming them exported_*. The allocator's series are not about the node
+    # it runs on, so it gets no node label.
+    honorLabels: true
   jobLabel: purelb
   namespaceSelector:
     matchNames:
@@ -79,7 +79,9 @@ spec:
     path: /metrics
     scrapeTimeout: 30s
     targetPort: 7472
-    # The Grafana dashboards group by node.
+    # Keep the metrics' own labels (service, node) rather than renaming them
+    # exported_*. The Grafana dashboards group by node.
+    honorLabels: true
     relabelings:
     - sourceLabels: [__meta_kubernetes_pod_node_name]
       targetLabel: node

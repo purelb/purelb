@@ -42,12 +42,16 @@ The `gobgp` ServiceMonitor scrapes the BGP sidecar (`k8gobgp_*` and `bgp_*` metr
 
 Or apply the ServiceMonitor manifests directly from the repository's `monitoring/service-monitors.yaml`.
 
-Each ServiceMonitor labels every series with the `node` its pod runs on. The [Grafana dashboards](#grafana-dashboards) group by that label, so if you write your own scrape configuration, copy its relabeling:
+The lbnodeagent ServiceMonitor labels every series with the `node` its pod runs on. The [Grafana dashboards](#grafana-dashboards) group by that label. Both ServiceMonitors set `honorLabels`, so a metric's own `node`, `service` or `namespace` label is kept rather than renamed `exported_node` and so on. The allocator's series describe Services, pools and Egresses, not the node the allocator runs on, so it gets no `node` label. If you write your own scrape configuration, copy both:
 
 ```yaml
+# lbnodeagent
+honorLabels: true
 relabelings:
 - sourceLabels: [__meta_kubernetes_pod_node_name]
   targetLabel: node
+# allocator
+honorLabels: true
 ```
 
 ### PrometheusRules

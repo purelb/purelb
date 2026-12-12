@@ -903,7 +903,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "family": true
             },
             "renameByName": {
@@ -1024,7 +1023,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "Value": true
             },
             "renameByName": {
@@ -1063,7 +1061,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node, condition, reason) (label_replace(purelb_egress_node_condition_false, \"node\", \"$1\", \"exported_node\", \"(.+)\"))",
+          "expr": "max by (node, condition, reason) (purelb_egress_node_condition_false)",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1103,7 +1101,6 @@
               "pod": true,
               "service": false,
               "prometheus": true,
-              "exported_node": true,
               "Value": true
             },
             "renameByName": {
@@ -1181,8 +1178,7 @@
               "endpoint": true,
               "pod": true,
               "service": false,
-              "prometheus": true,
-              "exported_node": true
+              "prometheus": true
             },
             "renameByName": {
               "reason": "Reason",
