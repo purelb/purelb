@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -67,6 +68,20 @@ func TestNetnsMTUProbe(t *testing.T) {
 		require.NoError(t, netlink.AddrAdd(pv0, addr))
 	}
 	p4, p6 := netip.MustParseAddr("10.9.0.2"), netip.MustParseAddr("fd09::2")
+	// Probe once the pair carries traffic both ways. The kernel starts a
+	// device's transmit queue some time after it reports the link running,
+	// and drops what the device sends before then: the peer's reply to the
+	// first ARP request, which ARP repeats only after the probe's 1 s wait.
+	// The queue is the device's, so one answered IPv4 echo readies IPv6 too.
+	// Polled on this goroutine, whose thread is in the test's netns.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		res, err := probeMTU([]netip.Addr{p4}, mtuWait)
+		require.NoError(t, err)
+		if res[p4].small {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "the veth pair never carried an echo")
+	}
 	// node-c answers nothing: the tunnel probes' to report, never an MTU
 	// failure.
 	targets := map[netip.Addr]probeTarget{p4: {node: "node-b"}, p6: {node: "node-b"},
