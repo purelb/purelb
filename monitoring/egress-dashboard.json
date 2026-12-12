@@ -116,7 +116,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (condition, reason) (purelb_egress_policy_conditions_false)) or vector(0)",
+          "expr": "sum(max by (condition, reason) (purelb_egress_policy_conditions_false)) or on() 0 * count(purelb_egress_agents_down)",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -125,7 +125,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -177,7 +190,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (condition, reason) (purelb_egress_node_conditions_false)) or vector(0)",
+          "expr": "sum(max by (condition, reason) (purelb_egress_node_conditions_false)) or on() 0 * count(purelb_egress_agents_down)",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -186,7 +199,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -238,7 +264,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max(purelb_egress_agents_down) or vector(0)",
+          "expr": "max(purelb_egress_agents_down)",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -247,7 +273,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -299,7 +338,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (egress) (purelb_egress_lagging_nodes)) or vector(0)",
+          "expr": "sum(max by (egress) (purelb_egress_lagging_nodes)) or on() 0 * count(purelb_egress_agents_down)",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -308,7 +347,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -348,7 +400,7 @@
     {
       "type": "stat",
       "title": "Tunnel peers down",
-      "description": "Tunnel peers not answering this node's probes: traffic that must reach the node holding an address through the tunnel can't. `kubectl purelb egress dump` names them.",
+      "description": "Tunnel peers not answering this node's probes, one per peer address: traffic that must reach the node holding an address through the tunnel can't. **Datapath faults** names them.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -360,7 +412,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (node) (purelb_egress_tunnel_peers_down{node=~\"$node\"})) or vector(0)",
+          "expr": "sum(max by (node) (purelb_egress_tunnel_peers_down{node=~\"$node\"}))",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -369,7 +421,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -409,7 +474,7 @@
     {
       "type": "stat",
       "title": "Forward blocked",
-      "description": "Node/family pairs where pods' new egress flows are marked but none reaches SNAT: something on the node blocks forwarding.",
+      "description": "Node/address pairs where the node's pods' new flows to an egress address are marked but none reaches SNAT: something on the node blocks forwarding. **Datapath faults** names them.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -421,7 +486,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (node, family) (purelb_egress_forward_blocked{node=~\"$node\"})) or vector(0)",
+          "expr": "sum(max by (node, ip) (purelb_egress_forward_blocked{node=~\"$node\"})) or on() 0 * count(purelb_egress_tunnel_peers_down)",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -430,7 +495,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -482,7 +560,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (node, family) (purelb_egress_pod_stage_bypassed{node=~\"$node\"})) or vector(0)",
+          "expr": "sum(max by (node, family) (purelb_egress_pod_stage_bypassed{node=~\"$node\"})) or on() 0 * count(purelb_egress_tunnel_peers_down)",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -491,7 +569,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -543,7 +634,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(max by (node) (purelb_egress_mark_conflict{node=~\"$node\"})) or vector(0)",
+          "expr": "sum(max by (node) (purelb_egress_mark_conflict{node=~\"$node\"}))",
           "legendFormat": "",
           "range": false,
           "instant": true
@@ -552,7 +643,20 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "0",
+          "noValue": "No data",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "No data",
+                  "color": "#8e8e8e",
+                  "index": 0
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -590,14 +694,131 @@
       }
     },
     {
-      "type": "row",
-      "title": "Addresses",
-      "collapsed": false,
-      "panels": [],
+      "type": "table",
+      "title": "Firing alerts",
+      "description": "PureLB's alerts firing now, load balancing and egress alike (the PrometheusRules in `monitoring/`, or the Helm chart's). **About**: the labels that say what an alert is about (pool, family, reason, address, peer, CRD, policy, condition, interface). Each alert's runbook is in the PureLB monitoring docs under its name.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (alertname, severity, node, detail) (label_join(ALERTS{alertstate=\"firing\", alertname=~\"Purelb.*\"}, \"detail\", \" \", \"pool\", \"family\", \"reason\", \"ip\", \"peer\", \"crd\", \"egress\", \"condition\", \"interface\"))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "none firing",
+          "custom": {
+            "align": "auto",
+            "minWidth": 50
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Alert"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 300
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Severity"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Node"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "instance": true,
+              "job": true,
+              "namespace": true,
+              "container": true,
+              "endpoint": true,
+              "pod": true,
+              "service": false,
+              "prometheus": true,
+              "Value": true
+            },
+            "renameByName": {
+              "alertname": "Alert",
+              "severity": "Severity",
+              "node": "Node",
+              "detail": "About"
+            },
+            "indexByName": {
+              "alertname": 0,
+              "severity": 1,
+              "node": 2,
+              "detail": 3
+            }
+          }
+        }
+      ],
       "id": 10,
       "gridPos": {
         "x": 0,
         "y": 9,
+        "w": 24,
+        "h": 6
+      }
+    },
+    {
+      "type": "row",
+      "title": "Addresses",
+      "collapsed": false,
+      "panels": [],
+      "id": 11,
+      "gridPos": {
+        "x": 0,
+        "y": 15,
         "w": 24,
         "h": 1
       }
@@ -934,10 +1155,10 @@
           }
         }
       ],
-      "id": 11,
+      "id": 12,
       "gridPos": {
         "x": 0,
-        "y": 10,
+        "y": 16,
         "w": 24,
         "h": 9
       }
@@ -947,10 +1168,10 @@
       "title": "Conditions",
       "collapsed": false,
       "panels": [],
-      "id": 12,
+      "id": 13,
       "gridPos": {
         "x": 0,
-        "y": 19,
+        "y": 25,
         "w": 24,
         "h": 1
       }
@@ -1038,10 +1259,10 @@
           }
         }
       ],
-      "id": 13,
+      "id": 14,
       "gridPos": {
         "x": 0,
-        "y": 20,
+        "y": 26,
         "w": 12,
         "h": 7
       }
@@ -1116,10 +1337,10 @@
           }
         }
       ],
-      "id": 14,
+      "id": 15,
       "gridPos": {
         "x": 12,
-        "y": 20,
+        "y": 26,
         "w": 12,
         "h": 7
       }
@@ -1191,10 +1412,10 @@
           }
         }
       ],
-      "id": 15,
+      "id": 16,
       "gridPos": {
         "x": 0,
-        "y": 27,
+        "y": 33,
         "w": 8,
         "h": 6
       }
@@ -1202,7 +1423,7 @@
     {
       "type": "timeseries",
       "title": "Datapath faults",
-      "description": "History of the node faults in Status: forward blocked, pod stage bypassed, tunnel peers down, mark conflict. Shows when each started and stopped; empty while all is well.",
+      "description": "History of the node faults in Status, with what each is about: forward blocked (per address), pod stage bypassed (per family), each unreachable tunnel peer (per family), mark conflict. Shows when each started and stopped; empty while all is well.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1214,8 +1435,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node, family) (purelb_egress_forward_blocked{node=~\"$node\"}) > 0",
-          "legendFormat": "{{node}} {{family}} forward blocked",
+          "expr": "max by (node, ip) (purelb_egress_forward_blocked{node=~\"$node\"}) > 0",
+          "legendFormat": "{{node}} {{ip}} forward blocked",
           "range": true,
           "instant": false
         },
@@ -1236,8 +1457,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (node) (purelb_egress_tunnel_peers_down{node=~\"$node\"}) > 0",
-          "legendFormat": "{{node}} tunnel peers down",
+          "expr": "max by (node, peer, family) (purelb_egress_tunnel_peer_unreachable{node=~\"$node\"}) > 0",
+          "legendFormat": "{{node}} \u2192 {{peer}} {{family}} unreachable",
           "range": true,
           "instant": false
         },
@@ -1278,10 +1499,10 @@
           "sort": "desc"
         }
       },
-      "id": 16,
+      "id": 17,
       "gridPos": {
         "x": 8,
-        "y": 27,
+        "y": 33,
         "w": 16,
         "h": 6
       }
@@ -1291,10 +1512,10 @@
       "title": "Traffic",
       "collapsed": false,
       "panels": [],
-      "id": 17,
+      "id": 18,
       "gridPos": {
         "x": 0,
-        "y": 33,
+        "y": 39,
         "w": 24,
         "h": 1
       }
@@ -1344,10 +1565,10 @@
           "sort": "desc"
         }
       },
-      "id": 18,
+      "id": 19,
       "gridPos": {
         "x": 0,
-        "y": 34,
+        "y": 40,
         "w": 12,
         "h": 8
       }
@@ -1397,10 +1618,10 @@
           "sort": "desc"
         }
       },
-      "id": 19,
+      "id": 20,
       "gridPos": {
         "x": 12,
-        "y": 34,
+        "y": 40,
         "w": 12,
         "h": 8
       }
@@ -1410,10 +1631,10 @@
       "title": "Slices",
       "collapsed": false,
       "panels": [],
-      "id": 20,
+      "id": 21,
       "gridPos": {
         "x": 0,
-        "y": 42,
+        "y": 48,
         "w": 24,
         "h": 1
       }
@@ -1463,10 +1684,10 @@
           "sort": "desc"
         }
       },
-      "id": 21,
+      "id": 22,
       "gridPos": {
         "x": 0,
-        "y": 43,
+        "y": 49,
         "w": 12,
         "h": 7
       }
@@ -1519,10 +1740,10 @@
           "sort": "desc"
         }
       },
-      "id": 22,
+      "id": 23,
       "gridPos": {
         "x": 12,
-        "y": 43,
+        "y": 49,
         "w": 12,
         "h": 7
       }
@@ -1584,10 +1805,10 @@
           "sort": "desc"
         }
       },
-      "id": 23,
+      "id": 24,
       "gridPos": {
         "x": 0,
-        "y": 50,
+        "y": 56,
         "w": 12,
         "h": 7
       }
@@ -1638,10 +1859,10 @@
           "sort": "desc"
         }
       },
-      "id": 24,
+      "id": 25,
       "gridPos": {
         "x": 12,
-        "y": 50,
+        "y": 56,
         "w": 12,
         "h": 7
       }
@@ -1651,10 +1872,10 @@
       "title": "Datapath",
       "collapsed": false,
       "panels": [],
-      "id": 25,
+      "id": 26,
       "gridPos": {
         "x": 0,
-        "y": 57,
+        "y": 63,
         "w": 24,
         "h": 1
       }
@@ -1705,10 +1926,10 @@
           "sort": "desc"
         }
       },
-      "id": 26,
+      "id": 27,
       "gridPos": {
         "x": 0,
-        "y": 58,
+        "y": 64,
         "w": 12,
         "h": 7
       }
@@ -1758,10 +1979,10 @@
           "sort": "desc"
         }
       },
-      "id": 27,
+      "id": 28,
       "gridPos": {
         "x": 12,
-        "y": 58,
+        "y": 64,
         "w": 12,
         "h": 7
       }
@@ -1769,7 +1990,7 @@
     {
       "type": "timeseries",
       "title": "Hardening drops",
-      "description": "Packets the host hardening chains dropped, by chain: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_in` (a non-node to the tunnel port).",
+      "description": "Packets the host hardening chains dropped, by chain: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_out` (a host process or hostNetwork pod sending to a node's tunnel port), `tun_in` (a non-node, or an address other than its underlay address, at the tunnel port).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1812,10 +2033,10 @@
           "sort": "desc"
         }
       },
-      "id": 28,
+      "id": 29,
       "gridPos": {
         "x": 0,
-        "y": 65,
+        "y": 71,
         "w": 12,
         "h": 7
       }
@@ -1866,10 +2087,10 @@
           "sort": "desc"
         }
       },
-      "id": 29,
+      "id": 30,
       "gridPos": {
         "x": 12,
-        "y": 65,
+        "y": 71,
         "w": 12,
         "h": 7
       }
@@ -1931,10 +2152,10 @@
           "sort": "desc"
         }
       },
-      "id": 30,
+      "id": 31,
       "gridPos": {
         "x": 0,
-        "y": 72,
+        "y": 78,
         "w": 12,
         "h": 7
       }
@@ -1996,12 +2217,66 @@
           "sort": "desc"
         }
       },
-      "id": 31,
+      "id": 32,
       "gridPos": {
         "x": 12,
-        "y": 72,
+        "y": 78,
         "w": 12,
         "h": 7
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Tunnel MTU probe failures",
+      "description": "Tunnel probes whose small echo was answered but whose full-size echo (don't-fragment set) wasn't, by node and family, every 10 s. Failing probe after probe, the path to a peer drops packets as large as the route carries: an MTU black hole, which stalls large transfers through the tunnel. Drawn only when non-zero.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "clamp_min(sum by (node, family) (purelb_egress_tunnel_mtu_probe_failures_total{node=~\"$node\"}) - sum by (node, family) (purelb_egress_tunnel_mtu_probe_failures_total{node=~\"$node\"} offset $__interval), 0) > 0",
+          "legendFormat": "{{node}} {{family}}",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "lineWidth": 1,
+            "showPoints": "auto",
+            "spanNulls": false
+          },
+          "noValue": "0"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 33,
+      "gridPos": {
+        "x": 0,
+        "y": 85,
+        "w": 24,
+        "h": 6
       }
     },
     {
@@ -2009,10 +2284,10 @@
       "title": "NAT and conntrack",
       "collapsed": false,
       "panels": [],
-      "id": 32,
+      "id": 34,
       "gridPos": {
         "x": 0,
-        "y": 79,
+        "y": 91,
         "w": 24,
         "h": 1
       }
@@ -2062,10 +2337,10 @@
           "sort": "desc"
         }
       },
-      "id": 33,
+      "id": 35,
       "gridPos": {
         "x": 0,
-        "y": 80,
+        "y": 92,
         "w": 12,
         "h": 7
       }
@@ -2138,10 +2413,10 @@
           "sort": "desc"
         }
       },
-      "id": 34,
+      "id": 36,
       "gridPos": {
         "x": 12,
-        "y": 80,
+        "y": 92,
         "w": 12,
         "h": 7
       }
@@ -2151,10 +2426,10 @@
       "title": "CNI",
       "collapsed": false,
       "panels": [],
-      "id": 35,
+      "id": 37,
       "gridPos": {
         "x": 0,
-        "y": 87,
+        "y": 99,
         "w": 24,
         "h": 1
       }
@@ -2162,7 +2437,7 @@
     {
       "type": "timeseries",
       "title": "CNI ADD latency",
-      "description": "p50 and p99 time purelb-cni's ADD waits for the new pod's egress state: egress's cost to pod start.",
+      "description": "p50 and p99 time purelb-cni's ADD waits for the new pod's egress state, by result (`ready`, `held`, `pass`, `error`): egress's cost to pod start.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2174,8 +2449,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(purelb_egress_cni_add_duration_seconds_bucket{node=~\"$node\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, result) (rate(purelb_egress_cni_add_duration_seconds_bucket{node=~\"$node\"}[$__rate_interval])))",
+          "legendFormat": "{{result}} p50",
           "range": true,
           "instant": false
         },
@@ -2185,8 +2460,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(purelb_egress_cni_add_duration_seconds_bucket{node=~\"$node\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, result) (rate(purelb_egress_cni_add_duration_seconds_bucket{node=~\"$node\"}[$__rate_interval])))",
+          "legendFormat": "{{result}} p99",
           "range": true,
           "instant": false
         }
@@ -2216,10 +2491,10 @@
           "sort": "desc"
         }
       },
-      "id": 36,
+      "id": 38,
       "gridPos": {
         "x": 0,
-        "y": 88,
+        "y": 100,
         "w": 12,
         "h": 7
       }
@@ -2227,7 +2502,7 @@
     {
       "type": "timeseries",
       "title": "CNI requests",
-      "description": "Requests the agent answered for purelb-cni, by operation (ADD, DEL, PROBE) and result (`ready`, `held`, `pass`, `error`).",
+      "description": "Requests the agent answered for purelb-cni, by operation (`ADD`, `DEL`, `CHECK`, `other`) and result (`ready`, `held`, `pass`, `error`).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2270,10 +2545,10 @@
           "sort": "desc"
         }
       },
-      "id": 37,
+      "id": 39,
       "gridPos": {
         "x": 12,
-        "y": 88,
+        "y": 100,
         "w": 12,
         "h": 7
       }
@@ -2335,10 +2610,10 @@
           "sort": "desc"
         }
       },
-      "id": 38,
+      "id": 40,
       "gridPos": {
         "x": 0,
-        "y": 95,
+        "y": 107,
         "w": 8,
         "h": 7
       }
@@ -2388,10 +2663,10 @@
           "sort": "desc"
         }
       },
-      "id": 39,
+      "id": 41,
       "gridPos": {
         "x": 8,
-        "y": 95,
+        "y": 107,
         "w": 8,
         "h": 7
       }
@@ -2441,10 +2716,10 @@
           "sort": "desc"
         }
       },
-      "id": 40,
+      "id": 42,
       "gridPos": {
         "x": 16,
-        "y": 95,
+        "y": 107,
         "w": 8,
         "h": 7
       }

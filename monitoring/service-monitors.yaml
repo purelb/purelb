@@ -93,3 +93,69 @@ spec:
     matchLabels:
       app: purelb
       component: lbnodeagent
+---
+# The k8gobgp sidecar's metrics: 7473 is the k8gobgp controller (k8gobgp_*),
+# 7475 is gobgpd (bgp_*). Headless, and kept when the agent isn't ready: a
+# node whose lease went unhealthy still reports why.
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: purelb
+    component: k8gobgp
+  name: k8gobgp-metrics
+  namespace: purelb-system
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+  - name: metrics
+    port: 7473
+    protocol: TCP
+    targetPort: 7473
+  - name: gobgp-metrics
+    port: 7475
+    protocol: TCP
+    targetPort: 7475
+  selector:
+    app: purelb
+    component: lbnodeagent
+  type: ClusterIP
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    prometheus: default
+  name: purelb-k8gobgp
+  namespace: purelb-system
+spec:
+  endpoints:
+  - port: metrics
+    path: /metrics
+    interval: 30s
+    relabelings:
+    - sourceLabels: [__meta_kubernetes_pod_node_name]
+      targetLabel: node
+  - port: gobgp-metrics
+    path: /metrics
+    # gobgpd caches its collector for 15s; scraping faster replays the cache.
+    interval: 30s
+    relabelings:
+    - sourceLabels: [__meta_kubernetes_pod_node_name]
+      targetLabel: node
+    # gobgpd emits ~35 series per peer with no cap; this keep-list (the Helm
+    # chart's default) keeps ~14. Remove it to keep everything.
+    metricRelabelings:
+    - sourceLabels: [__name__]
+      action: keep
+      regex: '(bgp_peer_(state|type|asn|local_asn|established_timestamp_seconds|flop_count|out_queue_count|password_set|bfd_.*)|bgp_(received|sent)_notification_total|bgp_routes_.*|bgp_(bfd|netlink)_.*|bgp_build_info|bgp_message_handling_.*|fsm_loop_mgmt_op_lock_wait_seconds.*|go_(goroutines|threads|memstats_alloc_bytes)|process_(cpu_seconds_total|resident_memory_bytes|open_fds))'
+  jobLabel: purelb
+  namespaceSelector:
+    matchNames:
+    - purelb-system
+  selector:
+    matchLabels:
+      app: purelb
+      component: k8gobgp
