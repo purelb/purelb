@@ -17,6 +17,7 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +41,8 @@ var (
 	})
 	forwardBlocked = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "forward_blocked",
-		Help: "1 while the node's pods' new egress flows are marked but none reaches its SNAT (ForwardBlocked), else 0.",
-	}, []string{"family"})
+		Help: "1 while the node's pods' new flows to the address are marked but none reaches its SNAT (ForwardBlocked), else 0. One series per address the node's pods use, on the netfilter pod stage; a Redacted group's addresses share one series per family with no ip.",
+	}, []string{"ip", "family"})
 	// podStageBypassed is the eBPF stage's own report: selected pods'
 	// traffic leaves without reaching it, so untranslated. Not
 	// forward_blocked, whose alert blames forward filters.
@@ -110,6 +111,33 @@ func stepForward(w *fwdWindow, table uint64, now time.Time, f datapath.SlotFlows
 		return true
 	}
 	return false
+}
+
+// fwdKey is what ForwardBlocked judges (D25): on the netfilter stage an
+// address, or a family's Redacted addresses together (redacted, no ip); on
+// the eBPF stage a family (no ip). family is "ipv4" or "ipv6".
+type fwdKey struct {
+	ip, family string
+	redacted   bool
+}
+
+// String names k in logs and the ForwardPath condition.
+func (k fwdKey) String() string {
+	fam := strings.Replace(k.family, "ip", "IP", 1)
+	switch {
+	case k.ip != "":
+		return k.ip
+	case k.redacted:
+		return "Redacted " + fam + " addresses"
+	}
+	return fam
+}
+
+func fwdFamily(addr netip.Addr) string {
+	if addr.Is6() {
+		return "ipv6"
+	}
+	return "ipv4"
 }
 
 // fieldName is the markField naming the byte at shift.
@@ -352,14 +380,16 @@ func (a *Agent) resetMoved(st *dpState) {
 	st.movedFrom = nil
 }
 
-// syncForward samples the slots' flow counters (D25): a family whose new
-// flows were marked, none translated, for forwardWindows windows in a row
-// is reported ForwardBlocked; a window with one translated, or none
-// marked, clears it. Slots routed to prohibit are left out: theirs are
-// dropped by design. Datapath goroutine only.
-func (a *Agent) syncForward(st *dpState) {
+// syncForward samples the slots' flow counters (D25): an address whose
+// new flows were marked, none translated, for forwardWindows windows in a
+// row is reported ForwardBlocked; a window with one translated, or none
+// marked, clears it. The slots of an address are summed; a Redacted
+// group's addresses are judged together, per family. Slots routed to
+// prohibit are left out: theirs are dropped by design. Datapath goroutine
+// only.
+func (a *Agent) syncForward(st *dpState, redacted map[netip.Addr]bool) {
 	if st.table == nil || st.table.Pods == nil {
-		st.fwd = [2]fwdWindow{}
+		st.fwdWins = nil
 		a.setForwardBlocked(st, nil)
 		return
 	}
@@ -368,55 +398,91 @@ func (a *Agent) syncForward(st *dpState) {
 		logging.Info(a.logger, "op", "egressForward", "node", a.node, "error", err, "msg", "reading the slots' flow counters; retrying")
 		return
 	}
-	var sum [2]datapath.SlotFlows
+	a.judgeForward(st, counts, redacted)
+}
+
+// judgeForward is syncForward on the slots' flow counts read. Datapath
+// goroutine only.
+func (a *Agent) judgeForward(st *dpState, counts map[uint8]datapath.SlotFlows, redacted map[netip.Addr]bool) {
+	sums := map[fwdKey]datapath.SlotFlows{}
 	for id, f := range counts {
 		if st.prohibited[id] {
 			continue
 		}
-		i := 0
-		if st.table.Pods.Slots[id].Addr.Is6() {
-			i = 1
+		addr := st.table.Pods.Slots[id].Addr
+		k := fwdKey{ip: addr.String(), family: fwdFamily(addr)}
+		if redacted[addr] {
+			k = fwdKey{family: k.family, redacted: true}
 		}
-		sum[i].Marked += f.Marked
-		sum[i].Translated += f.Translated
+		s := sums[k]
+		s.Marked += f.Marked
+		s.Translated += f.Translated
+		sums[k] = s
 	}
 	now := a.now()
-	var blocked []string
-	for i, fam := range []string{"IPv4", "IPv6"} {
-		w := &st.fwd[i]
-		prev := *w
-		if stepForward(w, st.tableGen, now, sum[i]) {
-			logging.Debug(a.logger, "op", "egressForward", "node", a.node, "family", fam, "marked", sum[i].Marked-prev.marked,
-				"translated", sum[i].Translated-prev.translated, "blocked", w.blocked, "msg", "egress flow window")
+	wins := make(map[fwdKey]fwdWindow, len(sums))
+	judged := make(map[fwdKey]bool, len(sums))
+	for k, f := range sums {
+		w := st.fwdWins[k]
+		prev := w
+		if stepForward(&w, st.tableGen, now, f) {
+			logging.Debug(a.logger, "op", "egressForward", "node", a.node, "address", k, "marked", f.Marked-prev.marked,
+				"translated", f.Translated-prev.translated, "blocked", w.blocked, "msg", "egress flow window")
 		}
-		if w.blocked >= forwardWindows {
-			blocked = append(blocked, fam)
+		wins[k] = w
+		judged[k] = w.blocked >= forwardWindows
+	}
+	for k := range st.fwdWins {
+		if _, ok := wins[k]; !ok {
+			forwardBlocked.DeleteLabelValues(k.ip, k.family)
 		}
 	}
-	a.setForwardBlocked(st, blocked)
+	st.fwdWins = wins
+	a.setForwardBlocked(st, judged)
 }
 
-// setForwardBlocked records the families reported: ForwardBlocked on the
-// netfilter stage, PodStageBypassed on the eBPF stage, each with its own
-// gauge (and alert).
-func (a *Agent) setForwardBlocked(st *dpState, blocked []string) {
+// setForwardBlocked records what is judged, and whether blocked:
+// addresses as ForwardBlocked on the netfilter stage, families as
+// PodStageBypassed on the eBPF stage, each with its own gauge (and alert).
+// Nothing judged clears both.
+func (a *Agent) setForwardBlocked(st *dpState, judged map[fwdKey]bool) {
+	var blocked []fwdKey
+	for k, b := range judged {
+		if b {
+			blocked = append(blocked, k)
+		}
+	}
+	slices.SortFunc(blocked, func(x, y fwdKey) int { return strings.Compare(x.String(), y.String()) })
 	what := "ForwardBlocked: pods' new egress flows are marked but none reaches its SNAT"
-	reported, other := forwardBlocked, podStageBypassed
 	if st.ebpf {
 		what = "PodStageBypassed: selected pods' new flows leave their devices but none reaches the eBPF stage, so their traffic leaves untranslated"
-		reported, other = podStageBypassed, forwardBlocked
 	}
 	if !slices.Equal(blocked, st.forwardBlocked) {
 		if len(blocked) > 0 {
-			logging.Info(a.logger, "op", "egressForward", "node", a.node, "families", blocked, "msg", what)
-		} else {
+			names := make([]string, len(blocked))
+			for i, k := range blocked {
+				names[i] = k.String()
+			}
+			logging.Info(a.logger, "op", "egressForward", "node", a.node, "blocked", names, "msg", what)
+		} else if len(st.forwardBlocked) > 0 {
 			logging.Info(a.logger, "op", "egressForward", "node", a.node, "msg", strings.SplitN(what, ":", 2)[0]+" cleared")
 		}
 		st.forwardBlocked = blocked
 	}
-	for _, fam := range []string{"IPv4", "IPv6"} {
-		reported.WithLabelValues(strings.ToLower(fam)).Set(b2f(slices.Contains(blocked, fam)))
-		other.WithLabelValues(strings.ToLower(fam)).Set(0)
+	if st.ebpf || len(judged) == 0 {
+		forwardBlocked.Reset()
+	}
+	if st.ebpf {
+		for _, fam := range []string{"ipv4", "ipv6"} {
+			podStageBypassed.WithLabelValues(fam).Set(b2f(judged[fwdKey{family: fam}]))
+		}
+		return
+	}
+	for k, b := range judged {
+		forwardBlocked.WithLabelValues(k.ip, k.family).Set(b2f(b))
+	}
+	for _, fam := range []string{"ipv4", "ipv6"} {
+		podStageBypassed.WithLabelValues(fam).Set(0)
 	}
 }
 

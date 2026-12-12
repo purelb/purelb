@@ -15,8 +15,14 @@
 package agent
 
 import (
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
 
 	"github.com/stretchr/testify/assert"
 
@@ -93,4 +99,66 @@ func TestConflictMessage(t *testing.T) {
 	assert.Equal(t, "markField 0x0000ff00 is used by other rules: ip kube-proxy masquerading (matches mark 0x4000, sets mark 0x4000); "+
 		"legacy ip mangle X (sets ct mark 0xff00)", conflictMessage(8, uses))
 	assert.Equal(t, "0x00ff0000", fieldName(16))
+}
+
+// ForwardBlocked is judged per address (D25), both families: an address's
+// slots are summed, a Redacted group's addresses are judged together per
+// family with no ip, a prohibited slot is left out, and an address gone
+// from the slots loses its series.
+func TestJudgeForward(t *testing.T) {
+	a := New(log.NewNopLogger(), testNode, "purelb-system")
+	t.Cleanup(func() { a.setForwardBlocked(&dpState{}, nil) })
+	clock := time.Now()
+	a.now = func() time.Time { return clock }
+	v4, v6, red, gone := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("2001:db8::9"), netip.MustParseAddr("192.0.2.7")
+	slots := map[uint8]datapath.Slot{1: {Addr: v4}, 2: {Addr: v4}, 3: {Addr: v6}, 4: {Addr: red}, 5: {Addr: gone},
+		6: {Addr: netip.MustParseAddr("192.0.2.6")}}
+	st := &dpState{table: &datapath.Table{Pods: &datapath.PodStage{Slots: slots}}, tableGen: 1,
+		prohibited: map[uint8]bool{6: true}}
+	redacted := map[netip.Addr]bool{red: true}
+	marked := map[uint8]datapath.SlotFlows{}
+	// Each window: v4's flows reach SNAT by slot 1 only, so slot 2 alone
+	// blocked is not v4 blocked; v6, the Redacted address and the
+	// prohibited slot (192.0.2.6: no series) are marked and never
+	// translated.
+	window := func(drop5 bool) {
+		for id := range slots {
+			f := marked[id]
+			f.Marked += 2
+			if id == 1 || id == 5 {
+				f.Translated++
+			}
+			marked[id] = f
+		}
+		if drop5 {
+			delete(marked, 5)
+			delete(st.table.Pods.Slots, 5)
+		}
+		a.judgeForward(st, marked, redacted)
+		clock = clock.Add(forwardWindow)
+	}
+	key6, keyRed := fwdKey{ip: "2001:db8::1", family: "ipv6"}, fwdKey{family: "ipv6", redacted: true}
+	for range forwardWindows {
+		window(false)
+	}
+	assert.Empty(t, st.forwardBlocked, "the first sample opens the windows")
+	window(false)
+	assert.Equal(t, []fwdKey{key6, keyRed}, st.forwardBlocked)
+	require.NoError(t, testutil.CollectAndCompare(forwardBlocked, strings.NewReader(`
+# HELP purelb_egress_forward_blocked 1 while the node's pods' new flows to the address are marked but none reaches its SNAT (ForwardBlocked), else 0. One series per address the node's pods use, on the netfilter pod stage; a Redacted group's addresses share one series per family with no ip.
+# TYPE purelb_egress_forward_blocked gauge
+purelb_egress_forward_blocked{family="ipv4",ip="192.0.2.1"} 0
+purelb_egress_forward_blocked{family="ipv4",ip="192.0.2.7"} 0
+purelb_egress_forward_blocked{family="ipv6",ip=""} 1
+purelb_egress_forward_blocked{family="ipv6",ip="2001:db8::1"} 1
+`)))
+	assert.Equal(t, []string{"2001:db8::1", "Redacted IPv6 addresses"}, fwdNames(st.forwardBlocked))
+
+	window(true)
+	assert.Zero(t, testutil.ToFloat64(forwardBlocked.WithLabelValues("192.0.2.1", "ipv4")))
+	assert.Equal(t, 3, testutil.CollectAndCount(forwardBlocked), "192.0.2.7 gone from the slots")
+
+	a.setForwardBlocked(&dpState{}, nil)
+	assert.Zero(t, testutil.CollectAndCount(forwardBlocked), "nothing judged, nothing reported")
 }

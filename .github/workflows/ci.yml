@@ -233,7 +233,7 @@ jobs:
         run: |
           set -o pipefail
           sudo env PURELB_NETNS_TESTS=required \
-            setpriv --inh-caps=-all --bounding-set=-all,+net_admin,+sys_admin -- \
+            setpriv --inh-caps=-all --bounding-set=-all,+net_admin,+sys_admin,+net_raw -- \
             ./local.test -test.v -test.run '^TestNetns' | tee local.out
           grep -q -- '--- PASS: TestNetnsPlaceEgress' local.out
           grep -q -- '--- PASS: TestNetnsWithdrawalCount' local.out

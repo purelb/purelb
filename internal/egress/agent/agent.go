@@ -187,6 +187,9 @@ type Agent struct {
 	// deletions, which no event names), taken by the datapath goroutine.
 	// Reading the whole table back on every apply was most of its cost.
 	checkTable atomic.Bool
+	// metricsDue: the metrics tick asked for a publish the datapath
+	// goroutine hasn't made yet (publishDue).
+	metricsDue atomic.Bool
 	// rescanDevs asks the next apply to read every pod device's peer and
 	// check every pl_pod_tag link's place in its chain: set by the periodic
 	// reconcile and when the link watch (re)subscribes, for what no event
@@ -666,10 +669,24 @@ func (a *Agent) startSession(spec purelbv2.LBNodeAgentEgressSpec) {
 	go watchRules(a.logger, s.stop, a.owe(oweRules))
 	go watchAddrs(a.logger, s.stop, a.placedAddrs, func(addr netip.Addr) { a.dadLost.Store(addr, true) }, a.owe(oweAddrs))
 	go a.runProbes(s)
+	go a.runMTUProbes(s)
 	go a.serveCNI(s)
 	snapshots.Store(s.snap)
 	go s.snap.run(s.stop)
 	go a.pollInstaller(s.stop)
+	go func() {
+		t := time.NewTicker(metricsInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.stop:
+				return
+			case <-t.C:
+				a.metricsDue.Store(true)
+				a.runner.poke()
+			}
+		}
+	}()
 	reconcile := a.owe(oweReconcile)
 	go func() {
 		t := time.NewTicker(reconcileInterval)

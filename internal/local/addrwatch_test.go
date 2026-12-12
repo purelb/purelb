@@ -46,7 +46,7 @@ func TestNetnsReaddDeleted(t *testing.T) {
 		svc.Namespace, svc.Name = "default", name
 		svc.Annotations = map[string]string{purelbv2.SkipIPv6DADAnnotation: "true"}
 		lbIP := net.ParseIP(ip)
-		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, net.IPNet{IP: lbIP, Mask: net.CIDRMask(bits, len(lbIP.To16())*8)}))
+		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, vipNet(lbIP, bits)))
 	}
 	add := func(link netlink.Link, cidr string) {
 		t.Helper()

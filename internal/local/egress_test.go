@@ -85,6 +85,17 @@ func placeSandbox(t *testing.T) (*announcer, netlink.Link, netlink.Link) {
 	return a, eth1, dummy
 }
 
+// vipNet is ip with a bits-long mask of its own family: an IPv4 address
+// with a 128-bit mask is added as a /0, whose first address takes the
+// rest as secondaries, and deleting it deletes them unless the link
+// promotes secondaries.
+func vipNet(ip net.IP, bits int) net.IPNet {
+	if ip.To4() != nil {
+		return net.IPNet{IP: ip, Mask: net.CIDRMask(bits, 32)}
+	}
+	return net.IPNet{IP: ip, Mask: net.CIDRMask(bits, 128)}
+}
+
 // addrOn is ip's address on link, nil if it has none.
 func addrOn(t *testing.T, link netlink.Link, ip string) *netlink.Addr {
 	t.Helper()

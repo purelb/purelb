@@ -495,6 +495,7 @@ func (a *Agent) runIdle() {
 	if st := a.dp; st.applied != nil && st.objs != nil {
 		a.runPodPass(*st.applied, nil, false, 0)
 	}
+	a.publishDue(a.dp)
 }
 
 // dropGoneDevs lets go of the pod devices deleted (podDevEvent): their

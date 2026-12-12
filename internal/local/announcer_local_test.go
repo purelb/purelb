@@ -1906,7 +1906,7 @@ func TestNetnsAnnounceCounts(t *testing.T) {
 		sync := func(winner string) {
 			t.Helper()
 			a.election = &fakeElection{winner: winner}
-			require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, net.IPNet{IP: lbIP, Mask: net.CIDRMask(vip.bits, len(lbIP.To16())*8)}))
+			require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, vipNet(lbIP, vip.bits)))
 		}
 		adds, wins, losses := ptu.ToFloat64(addressAdditions), ptu.ToFloat64(electionWins), ptu.ToFloat64(electionLosses)
 
@@ -1961,7 +1961,7 @@ func TestNetnsAnnounceLocalSteersReplies(t *testing.T) {
 		svc.Namespace, svc.Name = "default", name
 		svc.Annotations = map[string]string{purelbv2.SkipIPv6DADAnnotation: "true"}
 		lbIP := net.ParseIP(ip)
-		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, net.IPNet{IP: lbIP, Mask: net.CIDRMask(bits, len(lbIP.To16())*8)}))
+		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, vipNet(lbIP, bits)))
 	}
 
 	announce("a", "192.0.2.10", 24)

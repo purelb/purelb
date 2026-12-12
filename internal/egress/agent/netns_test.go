@@ -1425,7 +1425,9 @@ func TestNetnsEBPFUpkeep(t *testing.T) {
 		now = now.Add(forwardWindow)
 		a.syncStageSeen(st)
 	}
-	assert.Equal(t, []string{"IPv4"}, st.forwardBlocked, "reported")
+	assert.Equal(t, []fwdKey{{family: "ipv4"}}, st.forwardBlocked, "reported")
+	assert.Equal(t, 1.0, testutil.ToFloat64(podStageBypassed.WithLabelValues("ipv4")))
+	assert.Zero(t, testutil.CollectAndCount(forwardBlocked), "no address series on the eBPF stage")
 	send(p1, 3, 40200, unix.IPPROTO_TCP) // pl_pod_out sees one
 	tag()
 	now = now.Add(forwardWindow)

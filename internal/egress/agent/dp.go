@@ -202,11 +202,22 @@ type dpState struct {
 	nodeLimit string
 	nodesLeft int
 	// prohibited are the slots routed to prohibit; fwd each family's
-	// flow window, IPv4 then IPv6, and forwardBlocked the families
-	// reported (D25).
+	// flow window on the eBPF stage, IPv4 then IPv6, fwdWins each
+	// address's on the netfilter stage (fwdKey), and forwardBlocked what
+	// is reported blocked (D25).
 	prohibited     map[uint8]bool
 	fwd            [2]fwdWindow
-	forwardBlocked []string
+	fwdWins        map[fwdKey]fwdWindow
+	forwardBlocked []fwdKey
+	// traffic is each address's packets and bytes as the metrics count
+	// them: the sum of what its counters gained since each read, so a
+	// counter starting again (a slot's moving to another id, a new
+	// table) doesn't take it back. trafficBPF and trafficSlots are those
+	// counters at the last read: the programs' per address, the table's
+	// per slot with its address.
+	traffic      map[netip.Addr]datapath.Traffic
+	trafficBPF   map[netip.Addr]datapath.Traffic
+	trafficSlots map[uint8]slotOut
 	// ebpf: this node runs the eBPF pod stage; ebpfStage is its classification
 	// as last computed, each slot's MSS in place; podBySrc: netkit pods, found
 	// by source address; config the programs' configuration as last written.
@@ -312,6 +323,7 @@ func (a *Agent) run(s *session, w dpWant) {
 	kind, causes := decide(a.dp.applied, &w, owed, len(pods) > 0 || gone || flowsDue)
 	if kind == runPod {
 		a.runPodPass(w, pods, gone, owed)
+		a.publishDue(a.dp)
 		return
 	}
 	if a.holdReconcile(owed, causes) {
@@ -340,7 +352,8 @@ func (a *Agent) run(s *session, w dpWant) {
 	h := health(a.dp, w, err)
 	h.unreachable, h.probed = a.unreachable(a.dp)
 	a.health.Store(h)
-	a.publishMetrics(a.dp, w.hold.redacted, len(h.unreachable))
+	a.metricsDue.Store(false)
+	a.publishMetrics(a.dp, w.hold)
 	if err != nil {
 		logging.Info(a.logger, "op", "egressDatapath", "node", a.node, "error", err,
 			"msg", "the egress datapath is not ready; retrying")
@@ -729,7 +742,7 @@ func (a *Agent) applyDatapath(w dpWant) (*purelbv2.EgressCapability, error) {
 		} else {
 			a.syncConntrack(st, w)
 			a.resetMoved(st)
-			a.syncForward(st)
+			a.syncForward(st, w.hold.redacted)
 			a.syncInsertFailed(st)
 		}
 	}

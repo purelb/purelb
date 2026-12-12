@@ -370,7 +370,10 @@ func TestCNISocket(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), snap.Written, 5*time.Second)
 	// The writer records its write and asks for the chain just after the
 	// file appears.
-	require.Eventually(t, func() bool { return testutil.ToFloat64(snapshotAge{}) > 0 }, 5*time.Second, 20*time.Millisecond,
+	// No series before the first write: ToFloat64 would panic on none.
+	require.Eventually(t, func() bool {
+		return testutil.CollectAndCount(snapshotAge{}) == 1 && testutil.ToFloat64(snapshotAge{}) > 0
+	}, 5*time.Second, 20*time.Millisecond,
 		"the session's writer reports its age")
 	// With a snapshot written, purelb-cni is asked to chain the plugin.
 	var d cnisock.Desired

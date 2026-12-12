@@ -112,18 +112,20 @@ Metric | Type | Labels | Description
 
 Metric | Type | Labels | Description
 -------|------|--------|------------
-`purelb_egress_packets_total` | Counter | `ip`, `direction`, `role` | Packets of an address on this node. `direction`: `out` or `return`. `role`: `pod_node` or `announcer`. Addresses of `Redacted` groups are left out. Read from the kernel every reconcile, so up to about 30 s old
+`purelb_egress_packets_total` | Counter | `ip`, `direction`, `role` | Packets of an address on this node, for the roles the node has: `pod_node` while its pods use the address, `announcer` while it announces it; a role the node doesn't have has no series. `direction`: `out` or `return`. Addresses of `Redacted` groups are left out. Never goes back when a counter in the kernel starts again (a table rewritten, a slot moved). Published every 15 s, so up to 15 s old
 `purelb_egress_bytes_total` | Counter | `ip`, `direction`, `role` | The same, in bytes
 `purelb_egress_datapath_packets_total` | Counter | `reason`, `action`, `family` | Packets the egress programs handled. `action`: `pass` or `drop`
 `purelb_egress_hardening_drops_total` | Counter | `chain`, `family` | Packets the host hardening chains dropped. `chain`: `announce_in` (a new connection to an egress address, or from the tunnel), `out_src` (the host sourcing an egress address), `tun_fwd` (a forwarded packet to a node's tunnel port), `tun_out` (a host process or hostNetwork pod sending to a node's tunnel port), `tun_in` (a non-node, or an address other than this node's underlay address, at this node's tunnel port)
-`purelb_egress_tunnel_peers_down` | Gauge | | Tunnel peers not answering this node's probes
+`purelb_egress_tunnel_peers_down` | Gauge | | Tunnel peers not answering this node's probes, one per peer address
+`purelb_egress_tunnel_peer_unreachable` | Gauge | `peer`, `family` | 1 for each tunnel peer (node) not answering this node's probes in a family; no series for a peer that answers
+`purelb_egress_tunnel_mtu_probe_failures_total` | Counter | `family` | Probes of a tunnel peer whose small ICMP echo was answered but whose echo as large as the route to the peer carries (DF set) was not, every 10 s. Failing probe after probe, the path between the nodes carries less than the tunnel's packets need; a single failure can be a lost packet. Never marks the peer down. Both families' series exist at 0 from the start
 `purelb_egress_orphan_pins` | Gauge | | Objects still pinned after egress was turned off and removed
 `purelb_egress_nat_insert_failed_total` | Counter | `family` | eBPF stage: new flows dropped with no free port or a full table. Both families' series exist at 0 from the start
 `purelb_egress_conntrack_insert_failed_total` | Counter | | Netfilter stage, while the pod stage runs: new connections conntrack refused (the kernel's `insert_failed`), as when a slice has no free port. Node-wide, not only egress
 `purelb_egress_nat_flows` | Gauge | | eBPF stage: NAT flows; 0 once the datapath is removed
 `purelb_egress_nat_gc_skipped_total` | Counter | | eBPF stage: idle flows the NAT cleanup kept because a packet used them after its scan (the same source port opened again)
 `purelb_egress_chain_reattached_total` | Counter | | eBPF stage: attached again at a chain's head after another program went ahead of it
-`purelb_egress_forward_blocked` | Gauge | `family` | 1 while new flows are marked but none reaches its SNAT (the netfilter pod stage)
+`purelb_egress_forward_blocked` | Gauge | `ip`, `family` | Netfilter pod stage: 1 while the node's pods' new flows to the address are marked but none reaches its SNAT, else 0. A series for each address the node's pods use; a `Redacted` group's addresses share one per family, with no `ip`
 `purelb_egress_pod_stage_bypassed` | Gauge | `family` | 1 while selected pods' new flows leave their devices but none reaches the eBPF pod stage (their traffic leaves untranslated)
 `purelb_egress_mark_conflict` | Gauge | | 1 while another rule uses the mark byte and egress can't move
 `purelb_egress_mark_moves_total` | Counter | | Moves of the mark byte
