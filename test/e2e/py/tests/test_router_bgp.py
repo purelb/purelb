@@ -67,6 +67,7 @@ CONVERGE = 45.0
 # gobgpd's own metrics (port 7475, bgp_*), including the RIB count, are
 # cached for 15s. Kept distinct from CONVERGE, which covers the BGP wire.
 GOBGPD_CONVERGE = 60.0
+GOBGPD_CACHE = 15.0
 
 pytestmark = pytest.mark.requires("router", "bgp")
 
@@ -83,6 +84,34 @@ def gobgp_value(scrape, node: str, name: str, **labels: str) -> float:
         return (snap.counter(name, **labels),) if snap.has_series(name) else None
     return wait_until(read, timeout=30, interval=2.0,
                       description=f"{name} to be exported on {node}")[0]
+
+
+def settled_baseline(topo: topology.Topology, scrape, family: str,
+                     *names: str) -> Dict[str, Dict[str, float]]:
+    """Read each node's gobgpd `names` for `family` once they have settled.
+
+    The previous test's Service is deleted without waiting for its route
+    to go, and gobgpd replays its metrics for up to GOBGPD_CACHE. A single
+    read can still count that route; once it goes, the count can equal the
+    inflated baseline with this test's route in it, so it never "rises".
+    Readings more than the cache interval apart that agree are taken as the
+    baseline: the second of them is always freshly collected.
+    """
+    def read() -> Dict[str, Dict[str, float]]:
+        return {name: {node: gobgp_value(scrape, node, name,
+                                         route_family=route_family(family))
+                       for node in topo.node_ips} for name in names}
+
+    deadline = time.monotonic() + 4 * (GOBGPD_CACHE + 1)
+    last = read()
+    while True:
+        time.sleep(GOBGPD_CACHE + 1)
+        now = read()
+        if now == last:
+            return now
+        assert time.monotonic() < deadline, (
+            f"gobgpd's {family} {', '.join(names)} did not settle: {last} then {now}")
+        last = now
 
 
 def route_family(family: str) -> str:
@@ -267,9 +296,8 @@ def test_the_router_learns_a_host_route_via_every_node(
     if family == "IPv6" and not topo.has_ipv6:
         pytest.skip("cluster has no IPv6")
 
-    advertised = {node: gobgp_value(gobgpd_metrics, node, "bgp_routes_advertised",
-                                    route_family=route_family(family))
-                  for node in topo.node_ips}
+    advertised = settled_baseline(topo, gobgpd_metrics, family,
+                                  "bgp_routes_advertised")["bgp_routes_advertised"]
 
     group = bgp_group()
     vip = lb_service(
@@ -361,12 +389,10 @@ def test_deleting_the_service_withdraws_the_route(
     if family == "IPv6" and not topo.has_ipv6:
         pytest.skip("cluster has no IPv6")
     name = f"router-withdraw-{family.lower()}"
-    rib_baseline = {node: gobgp_value(gobgpd_metrics, node, "bgp_rib_paths",
-                                      route_family=route_family(family))
-                    for node in topo.node_ips}
-    advertised = {node: gobgp_value(gobgpd_metrics, node, "bgp_routes_advertised",
-                                    route_family=route_family(family))
-                  for node in topo.node_ips}
+    baseline = settled_baseline(topo, gobgpd_metrics, family,
+                                "bgp_rib_paths", "bgp_routes_advertised")
+    rib_baseline = baseline["bgp_rib_paths"]
+    advertised = baseline["bgp_routes_advertised"]
 
     group = bgp_group()
     vip = lb_service(name, [family],
