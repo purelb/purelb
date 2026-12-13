@@ -36,6 +36,7 @@ What follows is what the suite needs from *you* to run against it.
 | `--router-host <host>` — SSH to a router running FRR, with `vtysh` and `tcpdump`, and passwordless `sudo` for the capture | `test_router_bgp.py`, `test_local_garp.py` | skips, visibly |
 | `./kubectl-purelb` built by `make plugin` at the repo root | `test_plugin_validate.py` | skips, visibly |
 | `--power-command <cmd>` — run as `<cmd> status <node>` (prints `running` or `stopped`) and `<cmd> start <node>`, for whatever powers the nodes (hypervisor, BMC, power switch) | the `test_egress.py` cases that crash a node (it powers itself off with sysrq; the command starts it again) | skips, visibly |
+| `--prometheus <namespace>/<service>:<port>` — the cluster's Prometheus, reached through the apiserver's service proxy, scraping PureLB (the `container` label on its targets, as the ServiceMonitors or a PodMonitor set it) with PureLB's alert rules loaded | the checks of what Prometheus and the alerts see, inline in flows: the allocator stopped in `test_flows_and_holders_outlive_the_allocator` shows no `up` target and `PurelbAllocatorDown` pending, and both clear once it is back | the inline checks are left out (the flows still run); `--report` shows `prometheus: False` |
 | `PURELB_TEST_UPGRADE=1` | `test_upgrade.py` — see §6, it degrades the cluster while it runs | skips, visibly |
 | An external-IPAM sidecar image — see [EXTERNAL-IPAM.md](EXTERNAL-IPAM.md) | `test_ipam_external.py` | **errors**: the allocator rollout never completes. Deselect the module |
 
@@ -98,6 +99,7 @@ Useful flags:
 | `--purelb-namespace` | install namespace (default `purelb-system`) |
 | `--router-host` | upstream router; enables the BGP and on-the-wire GARP/NA modules. Defaults to `$ROUTER_HOST` |
 | `--power-command` | Power command for the crash cases (the `power` capability). Defaults to `$PURELB_E2E_POWER_COMMAND` |
+| `--prometheus NS/SVC:PORT` | the cluster's Prometheus (the `prometheus` capability). Given but unusable is a preflight error. Defaults to `$PROMETHEUS` |
 | `--require a,b` | a missing capability **fails** instead of skipping — for release runs |
 | `--show-tests` | every test with its result and **what it checked**, instead of progress dots |
 | `--report PATH` | write a plain-text report of the whole run to `PATH` |
@@ -599,6 +601,7 @@ tests with `@pytest.mark.requires(...)`:
 | `power` | `--power-command` reports every node's power state (the egress crash cases) |
 | `egress` | the API serves the egress CRDs (the everything install; not `install-noegress` or `install-nobgp`) |
 | `kernel>=6.6` | every node's kernel has CVE-2025-40183 fixed: 6.6.113+, 6.12.54+, 6.17.4+ or 6.18+. Other series (6.8 among them) count as not fixed: a distribution backport can't be seen from the version |
+| `prometheus` | `--prometheus` was given, and that Prometheus has a running allocator target (`up{container="allocator"} == 1`) and the `PurelbAllocatorDown` rule loaded. It skips no test: without it the Prometheus checks inline in flows are left out; under `--require prometheus` a flow that has them fails instead |
 | `nat-helpers` | every node has `nf_nat_ftp` and `nf_nat_sip` loaded (`modprobe` them; nothing loads them on demand). It skips no test: without it, `test_every_usage_mode_leaves_from_its_address` runs its PerPod rows without conntrack helpers and leaves out its FTP and SIP checks. `--report` lists it with the other capabilities, so check it there |
 
 A missing capability skips, and the skip is listed at the end of the run.

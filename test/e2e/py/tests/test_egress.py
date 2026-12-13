@@ -4326,13 +4326,15 @@ def test_flows_survive_a_rolling_update(cluster: Cluster, node_ips: Dict[str, st
 
 
 def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dict[str, str], router: Router,
-                                                 env: Env) -> None:
+                                                 env: Env, prometheus: metrics.Prometheus | None) -> None:
     """The allocator stopped (scaled to 0) under a load: the flows keep
     leaving from their slices and no address moves. A FailClosed pod on a
     node with no Active slice of its address starts held (its node's claim
     waits for the allocator, D17): none of its traffic reaches the router,
     and the agent logs the hold. Once the allocator is back its traffic
-    leaves from the address."""
+    leaves from the address. With the prometheus capability, Prometheus
+    sees the allocator down (no up target, PurelbAllocatorDown pending or
+    firing) while it is stopped, and up again, the alert gone, after."""
     pod = client_pod(cluster)
     target = next((n for n in sorted(node_ips) if n != pod.spec.node_name and not node_slice(cluster, n, env.r4)), None)
     assert target, f"every node has an Active slice of {env.r4}: {[node_slice(cluster, n, env.r4) for n in node_ips]}"
@@ -4354,7 +4356,11 @@ def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dic
         with router.capture("any", talk_filter(router, env.routed_dst4), seconds=400) as held:
             talker(cluster, name, NS, target, env.routed_dst4, {"app": "egress-e2e"})
             wait_until(lambda: running(cluster, NS, name), timeout=120, description=f"{name} running, held")
-            time.sleep(30)
+            settle = time.monotonic() + 30
+            if prometheus:
+                wait_until(lambda: allocator_seen_down(prometheus), timeout=180,
+                           description="Prometheus seeing the allocator down, PurelbAllocatorDown pending")
+            time.sleep(max(0.0, settle - time.monotonic()))
             assert not node_slice(cluster, target, env.r4), f"{target} got a slice of {env.r4} with no allocator"
             assert {a: announcers(cluster, a) for a in addrs} == before, "an address moved with the allocator down"
         hold = [ln for ln in agent_log(cluster, target, added).splitlines()
@@ -4370,6 +4376,9 @@ def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dic
             p = running(cluster, NS, name)
             time.sleep(10)
         res = load()
+        if prometheus:
+            wait_until(lambda: allocator_seen_up(prometheus), timeout=240,
+                       description="Prometheus seeing the allocator up, PurelbAllocatorDown gone")
     finally:
         if scaled:
             cluster.apps.patch_namespaced_deployment_scale("allocator", ns, {"spec": {"replicas": replicas}})
@@ -4384,6 +4393,19 @@ def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dic
     alloc = cluster.pods(ns, "component=allocator")[0]
     assert "egress informers synced" in cluster.pod_logs(ns, alloc.metadata.name, back, "allocator"), \
         "the allocator didn't log egress starting again"
+
+
+def allocator_seen_down(prom: metrics.Prometheus) -> bool:
+    """No allocator target is up, and PurelbAllocatorDown is pending (its
+    for: is longer than a flow) or firing."""
+    alerts = prom.query('ALERTS{alertname="PurelbAllocatorDown"}')
+    return not prom.query('up{container="allocator"} == 1') and \
+        any(labels.get("alertstate") in ("pending", "firing") for labels, _ in alerts)
+
+
+def allocator_seen_up(prom: metrics.Prometheus) -> bool:
+    return bool(prom.query('up{container="allocator"} == 1')) and \
+        not prom.query('ALERTS{alertname="PurelbAllocatorDown"}')
 
 
 def test_a_cni_restart_keeps_flows_and_the_chain(cluster: Cluster, node_ips: Dict[str, str], router: Router,

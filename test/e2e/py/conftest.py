@@ -43,7 +43,7 @@ from purelb_e2e.nodes import Router, ssh
 from purelb_e2e.wait import wait_until
 
 CAPABILITIES = ("multi-subnet", "ipv6", "dual-homed", "router", "multi-node", "bgp", "power", "egress",
-                "kernel>=6.6", "nat-helpers")
+                "kernel>=6.6", "nat-helpers", "prometheus")
 
 # The first release of each kernel series with CVE-2025-40183 fixed (the
 # egress tunnel's bpf_redirect_neigh leak): egress's documented floor.
@@ -77,6 +77,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--purelb-namespace", action="store", default="purelb-system")
     parser.addoption("--router-host", action="store", default=os.environ.get("ROUTER_HOST"),
                      help="upstream router for on-the-wire assertions")
+    parser.addoption("--prometheus", action="store", default=os.environ.get("PROMETHEUS"),
+                     metavar="NAMESPACE/SERVICE:PORT",
+                     help="the cluster's Prometheus, reached through the apiserver's service proxy; "
+                          "enables the checks of what Prometheus and PureLB's alerts see")
     parser.addoption("--require", action="store", default="",
                      help="comma-separated capabilities that MUST be present; "
                           "a missing one fails the run instead of skipping")
@@ -177,8 +181,50 @@ def _egress_served(cluster: Cluster) -> bool:
         return False
 
 
+# The series and the rule the prometheus capability's checks read: an
+# allocator target, as the PureLB ServiceMonitors or PodMonitor label it,
+# and the PureLB alert that watches it.
+PROMETHEUS_TARGET = 'up{container="allocator"} == 1'
+PROMETHEUS_RULE = "PurelbAllocatorDown"
+
+
+def _prometheus_problem(prom: metrics.Prometheus) -> Optional[str]:
+    """Why prom can't serve the harness's checks, or None."""
+    try:
+        if not prom.query(PROMETHEUS_TARGET):
+            return f"it has no running allocator target ({PROMETHEUS_TARGET})"
+        if PROMETHEUS_RULE not in prom.rule_names():
+            return f"PureLB's alert rules aren't loaded (no {PROMETHEUS_RULE})"
+    except metrics.PrometheusError as exc:
+        return str(exc).splitlines()[0][:200]
+    return None
+
+
+def _prometheus_usable(cluster: Cluster, spec: Optional[str]) -> bool:
+    try:
+        return bool(spec) and _prometheus_problem(metrics.Prometheus(cluster.core, spec)) is None
+    except ValueError:  # a malformed spec; the preflight reports it
+        return False
+
+
 @pytest.fixture(scope="session")
-def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | None) -> Dict[str, bool]:
+def prometheus(cluster: Cluster, capabilities: Dict[str, bool], pytestconfig: pytest.Config) -> metrics.Prometheus | None:
+    """The cluster's Prometheus, or None without the prometheus capability.
+
+    For checks inline in a flow, which no requires() marker gates: under
+    --require prometheus a missing capability fails the test that asks."""
+    if capabilities["prometheus"]:
+        return metrics.Prometheus(cluster.core, pytestconfig.getoption("--prometheus"))
+    required = [c.strip() for c in (pytestconfig.getoption("--require") or "").split(",") if c.strip()]
+    if "prometheus" in required:
+        pytest.fail("capability 'prometheus' was required via --require but this cluster does not have it "
+                    "(pass --prometheus NAMESPACE/SERVICE:PORT)")
+    return None
+
+
+@pytest.fixture(scope="session")
+def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | None,
+                 pytestconfig: pytest.Config) -> Dict[str, bool]:
     """Probe what this cluster can actually exercise.
 
     Discovered once and reported, so "green" and "green having tested
@@ -244,6 +290,7 @@ def capabilities(cluster: Cluster, node_ips: Dict[str, str], router: Router | No
         "egress": _egress_served(cluster),
         "kernel>=6.6": kernels,
         "nat-helpers": nat_helpers,
+        "prometheus": _prometheus_usable(cluster, pytestconfig.getoption("--prometheus")),
     }
     # Recorded for --report: a skip list is only actionable next to the
     # reason the capability was absent.
@@ -927,6 +974,16 @@ def _preflight_problems(config: pytest.Config, items: List[pytest.Item]) -> List
                 )
             if cluster is not None:
                 problems.extend(_purelb_health_problems(cluster))
+            # As for --router-host: a Prometheus named on the command line is
+            # requested, so one the harness can't use is an error, not a skip.
+            spec = config.getoption("--prometheus")
+            if cluster is not None and spec:
+                try:
+                    why = _prometheus_problem(metrics.Prometheus(cluster.core, spec))
+                except ValueError as exc:
+                    why = str(exc)
+                if why:
+                    problems.append(f"--prometheus {spec} was given but can't be used: {why}")
 
     # A router named on the command line is REQUESTED, and a requested
     # capability that is missing is an error. Without this, pointing
