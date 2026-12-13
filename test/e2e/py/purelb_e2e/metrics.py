@@ -29,11 +29,12 @@ Two bugs from the bash suite are designed out here rather than fixed:
 
 from __future__ import annotations
 
+import json
 import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -291,3 +292,51 @@ def assert_not_increased(
         f"{Snapshot._key(name, labels)} advanced by {a - b:g} ({b:g} -> {a:g}), "
         f"expected no increase"
     )
+
+
+class PrometheusError(AssertionError):
+    """The cluster's Prometheus could not answer a query.
+
+    An AssertionError for the reason ScrapeError is one: a query that
+    fails must never read as an empty result, because "no series" is
+    what a down check asserts.
+    """
+
+
+class Prometheus:
+    """The cluster's Prometheus, through the apiserver's service proxy.
+
+    `spec` is NAMESPACE/SERVICE:PORT (the port's name or number), as
+    --prometheus takes it. The proxy needs no local port and no
+    subprocess, as for scrape_pod_via_apiserver.
+    """
+
+    def __init__(self, core, spec: str) -> None:
+        ns, sep, svc = spec.partition("/")
+        if not (sep and ns and svc.count(":") == 1 and all(svc.split(":"))):
+            raise ValueError(f"--prometheus {spec!r}: expected NAMESPACE/SERVICE:PORT")
+        self.core, self.spec = core, spec
+        self._base = f"/api/v1/namespaces/{ns}/services/{svc}/proxy/api/v1/"
+
+    def _get(self, path: str, params: List[Tuple[str, str]]):
+        try:
+            resp = self.core.api_client.call_api(
+                self._base + path, "GET", query_params=params, auth_settings=["BearerToken"],
+                _preload_content=False, _return_http_data_only=True, _request_timeout=30)
+            body = json.loads(resp.data.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 - any failure here means we cannot assert
+            raise PrometheusError(f"{self.spec}: {path} failed: {exc}") from exc
+        if body.get("status") != "success":
+            raise PrometheusError(f"{self.spec}: {path}: {body.get('errorType')}: {body.get('error')}")
+        return body["data"]
+
+    def query(self, expr: str) -> List[Tuple[Dict[str, str], float]]:
+        """An instant query: each result's labels and value."""
+        data = self._get("query", [("query", expr)])
+        if data.get("resultType") != "vector":
+            raise PrometheusError(f"{self.spec}: {expr!r} gave a {data.get('resultType')}, not a vector")
+        return [(r["metric"], float(r["value"][1])) for r in data["result"]]
+
+    def rule_names(self) -> set:
+        """The names of every recording and alerting rule Prometheus has loaded."""
+        return {r["name"] for g in self._get("rules", [])["groups"] for r in g["rules"]}

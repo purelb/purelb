@@ -15,10 +15,12 @@
 package addrguard
 
 import (
+	"errors"
 	"net/netip"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"purelb.io/internal/logging"
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
 
@@ -52,6 +54,13 @@ var (
 		Name:      "attach_errors_total",
 		Help:      "Times the address guard could attach no hook to an interface, leaving VIP traffic arriving there unfiltered.",
 	}, []string{"interface"})
+
+	detachedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "detached_externally_total",
+		Help:      "Times something other than PureLB detached the address guard from an interface. The guard attaches itself again at once; until then VIP traffic arriving there is not filtered. The log and the AddressGuardDetached event name the interface.",
+	})
 
 	chainPositionVec = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: purelbv2.MetricsNamespace,
@@ -104,7 +113,7 @@ var (
 )
 
 func init() {
-	prometheus.MustRegister(attachedVec, unattachedVec, reconcileDeferred, attachErrors, chainPositionVec, loadedGauge)
+	prometheus.MustRegister(attachedVec, unattachedVec, reconcileDeferred, attachErrors, detachedTotal, chainPositionVec, loadedGauge)
 }
 
 var reasonNames = [reasonMax]string{
@@ -245,5 +254,8 @@ func (c collector) Collect(ch chan<- prometheus.Metric) {
 	it6 := g.objs.AgVip6.Iterate()
 	for it6.Next(&k6, &per) {
 		emit(netip.AddrFrom16(k6), per)
+	}
+	if err := errors.Join(it4.Err(), it6.Err()); err != nil {
+		logging.Debug(g.logger, "op", "addressGuard", "error", err, "msg", "reading the per-address counters; this scrape's are partial")
 	}
 }

@@ -473,7 +473,7 @@ func (p LocalPool) assignFamily(ctx context.Context, family int, req AllocReques
 	}
 	allocationRejected.WithLabelValues(p.name, reason).Inc()
 
-	return nil, finalErr
+	return nil, rejected{finalErr}
 }
 
 // Assign assigns a service to an IP.
@@ -994,8 +994,8 @@ func (p LocalPool) assignFamilyBalancePools(ctx context.Context, family int, req
 	}
 
 	allocationRejected.WithLabelValues(p.name, "exhausted").Inc()
-	return nil, fmt.Errorf("no available addresses for service %s in family %d (balancePools, all ranges exhausted)",
-		req.Key, family)
+	return nil, rejected{fmt.Errorf("no available addresses for service %s in family %d (balancePools, all ranges exhausted)",
+		req.Key, family)}
 }
 
 // assignFromRange allocates the next available IP from a single range
@@ -1168,5 +1168,5 @@ func (p LocalPool) assignFamilyInEntry(ctx context.Context, family int, req Allo
 		lastErr = err
 	}
 	allocationRejected.WithLabelValues(p.name, "exhausted").Inc()
-	return nil, fmt.Errorf("pool %q entry %q exhausted: %w", p.name, req.Range, lastErr)
+	return nil, rejected{fmt.Errorf("pool %q entry %q exhausted: %w", p.name, req.Range, lastErr)}
 }

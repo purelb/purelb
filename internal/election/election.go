@@ -149,6 +149,10 @@ type Election struct {
 	// an election decision.
 	winnerCache sync.Map // map[string]string
 
+	// fellBack holds the keys whose last WinnerWithPreference fell back,
+	// so a fallback is counted once, when it starts. Observability only.
+	fellBack sync.Map // map[string]struct{}
+
 	// lkg is the last state read while this node's lease was healthy:
 	// the steering view while it isn't (D1).
 	lkg atomic.Pointer[electionState]
@@ -430,8 +434,11 @@ func (e *Election) Winner(key string) string {
 func (e *Election) WinnerWithPreference(key string, preferred []string) (winner string) {
 	fellBack := false
 	defer func() {
-		e.recordWinner(key, winner)
-		if fellBack && winner == e.config.NodeName {
+		e.recordWinner(key, winner, true)
+		// Counted when key falls back, not on every evaluation of it.
+		if !fellBack {
+			e.fellBack.Delete(key)
+		} else if _, was := e.fellBack.LoadOrStore(key, struct{}{}); !was && winner == e.config.NodeName {
 			RecordAffinityFallback(key)
 		}
 	}()
@@ -496,13 +503,13 @@ func (e *Election) WinnerWithPreference(key string, preferred []string) (winner 
 // caches every key so its next comparison is right, but only the new
 // winner records: a handover counts exactly once cluster-wide, even when
 // the old winner is gone and can't report. An empty winner (health loss,
-// no candidates) is not a handover.
-func (e *Election) recordWinner(key, winner string) {
+// no candidates) is not a handover. A quiet key is cached but not counted.
+func (e *Election) recordWinner(key, winner string, count bool) {
 	if winner == "" {
 		return
 	}
 	if prev, loaded := e.winnerCache.Swap(key, winner); loaded {
-		if p := prev.(string); p != "" && p != winner && winner == e.config.NodeName {
+		if p := prev.(string); count && p != "" && p != winner && winner == e.config.NodeName {
 			RecordWinnerChange(key)
 			logging.Debug(e.config.Logger, "op", "election", "action", "winnerChanged",
 				"key", key, "from", p, "to", winner)
@@ -515,12 +522,13 @@ func (e *Election) recordWinner(key, winner string) {
 // preferred when any of them is a candidate. Unlike WinnerWithPreference
 // it never falls back outside eligible (D7a). It returns "" while this
 // node's lease is unhealthy, so a partitioned node never owns an address.
-func (e *Election) WinnerAmong(key string, eligible func(node string) bool, preferred []string) string {
+// A quiet key (a Redacted group's address) records no metric.
+func (e *Election) WinnerAmong(key string, eligible func(node string) bool, preferred []string, quiet bool) string {
 	if !e.leaseHealthy.Load() || (e.leaseInformer != nil && !e.leaseInformer.HasSynced()) {
 		return ""
 	}
 	winner := e.among(e.state.Load(), key, eligible, preferred)
-	e.recordWinner(key, winner)
+	e.recordWinner(key, winner, !quiet)
 	return winner
 }
 
@@ -632,6 +640,7 @@ func (e *Election) among(state *electionState, key string, eligible func(string)
 // cheaper than a lock.
 func (e *Election) ForgetKey(key string) {
 	e.winnerCache.Delete(key)
+	e.fellBack.Delete(key)
 	forgetKeyMetrics(key)
 	logging.Debug(e.config.Logger, "op", "election", "action", "forgetKey", "key", key)
 }

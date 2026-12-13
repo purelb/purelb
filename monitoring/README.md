@@ -2,9 +2,17 @@
 
 These files allow you to setup basic monitoring in Prometheus and Grafana.
 
-## Grafana dashboard
+## Grafana dashboards
 
-Currently the grafana dashboard is very simple and has a table for all pools configured with how many IP's are in the pool, free and used.
+- `dashboard.json`, **PureLB: Load Balancing**: pools, announcements,
+  elections, BGP, the address guard and agent errors.
+- `egress-dashboard.json`, **PureLB: Egress**: egress addresses (policy,
+  pool, announcer, slices, traffic), the policies and nodes with a condition
+  False, slices, the datapath, NAT and the CNI plugin.
+
+They group series by the `node` label the ServiceMonitors in
+`service-monitors.yaml` add. Import them into Grafana, or install them with
+the Helm chart's `Prometheus.grafanaDashboards.enabled=true`.
 
 ## Prometheus
 

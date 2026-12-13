@@ -46,13 +46,19 @@ type winners struct {
 	// also sent to calls when set, in order with a placer's calls.
 	ready atomic.Bool
 	calls chan string
+	// quiet and forgot are the keys asked quietly and forgotten.
+	quiet, forgot sync.Map
 }
 
 func (w *winners) set(m map[string]string) { w.m.Store(&m) }
 
-func (w *winners) WinnerAmong(key string, _ func(string) bool, _ []string) string {
+func (w *winners) WinnerAmong(key string, _ func(string) bool, _ []string, quiet bool) string {
+	if quiet {
+		w.quiet.Store(key, true)
+	}
 	return (*w.m.Load())[key]
 }
+func (w *winners) ForgetKey(key string) { w.forgot.Store(key, true) }
 func (w *winners) SteeringWinner(key string, _ func(string) bool, _ []string) string {
 	return (*w.m.Load())[key]
 }
@@ -283,6 +289,17 @@ func TestHoldLocal(t *testing.T) {
 		ens := f.nodeState()
 		return ens != nil && len(ens.Status.Announcing) == 0
 	}, 5*time.Second, 20*time.Millisecond, "the ack withdrawn")
+
+	// An address gone is forgotten by the election, so its per-address
+	// series and cached winner go with it; one still there is not.
+	require.NoError(t, f.purelb.PurelbV2().EgressAddresses(ns).Delete(context.Background(), "a2", metav1.DeleteOptions{}))
+	f.until(t, func(w dpWant) bool { return len(w.hold.egress) == 1 })
+	_, forgot2 := w.forgot.Load("192.0.2.11")
+	_, forgot1 := w.forgot.Load("192.0.2.10")
+	assert.True(t, forgot2, "a removed address is forgotten")
+	assert.False(t, forgot1, "a live address is not")
+	_, quiet := w.quiet.Load("192.0.2.10")
+	assert.False(t, quiet, "not a Redacted group: its winner changes are counted")
 }
 
 // A routed address is held by every advertiser (D7): an egress-capable

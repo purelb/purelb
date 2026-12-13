@@ -94,9 +94,15 @@ def test_local_vip_has_a_finite_lifetime(
 
 
 def test_local_vip_has_noprefixroute(
-    topo: topology.Topology, default_servicegroup: str, lb_service
+    cluster: Cluster, topo: topology.Topology, default_servicegroup: str, lb_service,
+    agent_metrics, log_window,
 ):
-    """Without it the kernel routes the whole subnet via the VIP."""
+    """Without it the kernel routes the whole subnet via the VIP.
+
+    And a VIP that something else deletes (ip addr del, a network manager)
+    is added back at once by the node announcing it, which counts and logs
+    it, rather than at the next periodic sync.
+    """
     vip = lb_service("echo-lb-noprefixroute", ["IPv4"])[0]
     detail = detail_of(topo, vip)
     assert detail.has_flag("noprefixroute"), (
@@ -104,6 +110,20 @@ def test_local_vip_has_noprefixroute(
         f"install a subnet route through it and capture traffic for every "
         f"other host on that subnet"
     )
+
+    holder, _ = wait_until(lambda: nodes.announcing_node(topo.node_ips, vip),
+                           timeout=45, description=f"{vip} to be announced")
+    readded = agent_metrics(holder).counter(READDED)
+    nodes.ssh(topo.node_ips[holder], f"sudo ip addr del {detail.cidr} dev {detail.interface}")
+    wait_until(lambda: nodes.address_detail(topo.node_ips[holder], vip), timeout=10, interval=0.2,
+               description=f"{vip} added back on {holder}")
+    assert agent_metrics(holder).counter(READDED) == readded + 1, f"{holder} didn't count re-adding {vip}"
+    text = cluster.pod_logs(
+        cluster.purelb_namespace,
+        cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", holder).metadata.name,
+        log_window, container="lbnodeagent")
+    assert any("something else deleted an address this node announces" in line and vip in line
+               for line in text.splitlines()), f"{holder} didn't log re-adding {vip}"
 
 
 @pytest.mark.requires("ipv6")
@@ -177,6 +197,7 @@ def test_skip_ipv6_dad_sets_nodad_when_enabled(
 
 
 DAD_FAILURES = "purelb_lbnodeagent_address_dad_failures_total"
+READDED = "purelb_lbnodeagent_address_readded_total"
 CONFLICT_NS = "purelb-e2e-dad"
 
 
@@ -279,7 +300,8 @@ def test_ipv6_dad_failure_withdraws_and_retries(
         # Removed while tentative by another program (netplan apply, a
         # network manager): no DAD failure. Only the kernel's own DAD
         # deletion carries IFA_F_DADFAILED; the winner adds the address
-        # back at once, with no backoff, event or count. A loop on the
+        # back at once, counted as re-added, with no backoff, DADFailed
+        # event or DAD failure count. A loop on the
         # winner deletes it the moment it shows up tentative.
         placed = nodes.address_detail(topo.node_ips[winner], vip)
         assert placed is not None, f"{vip} not on {winner}"
@@ -287,6 +309,7 @@ def test_ipv6_dad_failure_withdraws_and_retries(
         wait_until(lambda: not nodes.nodes_with_address(topo.node_ips, vip) or None,
                    timeout=45, description=f"{vip} to be withdrawn")
         failed = agent_metrics(winner).counter(DAD_FAILURES)
+        readded = agent_metrics(winner).counter(READDED)
         removed: List[str] = []
         remover = threading.Thread(target=lambda: removed.append(nodes.ssh(
             topo.node_ips[winner],
@@ -302,6 +325,7 @@ def test_ipv6_dad_failure_withdraws_and_retries(
         assert holder == winner, f"{vip} moved to {holder}"
         assert nodes.echo_json(topo.node_ips, vip)["pod"], f"{vip} announced but not serving"
         assert agent_metrics(winner).counter(DAD_FAILURES) == failed, "a removal counted as a DAD failure"
+        assert agent_metrics(winner).counter(READDED) > readded, "the removal not counted as re-added"
         uid = cluster.core.read_namespaced_service("echo-lb-dad-removed", NAMESPACE).metadata.uid
         assert not [e for e in cluster.core.list_namespaced_event(
             NAMESPACE, field_selector=f"involvedObject.uid={uid}").items
@@ -310,7 +334,10 @@ def test_ipv6_dad_failure_withdraws_and_retries(
             cluster.purelb_namespace,
             cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", winner).metadata.name,
             log_window, container="lbnodeagent")
-        assert any("removed while tentative by something other than DAD" in line and vip in line
+        # The address watch logs it: it acts on the deletion itself, and its
+        # sync adds the address back before the DAD watcher's next poll
+        # would see it gone.
+        assert any("something else deleted an address this node announces" in line and vip in line
                    for line in text.splitlines()), f"{winner} didn't log the removal of {vip}"
     finally:
         if conflict:

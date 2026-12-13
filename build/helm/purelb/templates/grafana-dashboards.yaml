@@ -1,0 +1,31 @@
+{{- /*
+PureLB's Grafana dashboards as ConfigMaps for a Grafana dashboard sidecar.
+`make helm` copies monitoring/dashboard.json and monitoring/egress-dashboard.json
+into the packaged chart's dashboards/ directory.
+*/ -}}
+{{- if .Values.Prometheus.grafanaDashboards.enabled }}
+{{- $dashboards := .Files.Glob "dashboards/*.json" }}
+{{- if not $dashboards }}
+{{- fail "Prometheus.grafanaDashboards.enabled: this chart has no dashboards/*.json; install the packaged chart (make helm), not build/helm/purelb" }}
+{{- end }}
+{{- range $path, $_ := $dashboards }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: purelb-dashboard-{{ base $path | trimSuffix ".json" }}
+  namespace: {{ $.Values.Prometheus.grafanaDashboards.namespace | default $.Release.Namespace }}
+  labels:
+    {{- include "purelb.labels" $ | nindent 4 }}
+    {{- with $.Values.Prometheus.grafanaDashboards.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $.Values.Prometheus.grafanaDashboards.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}
+{{- end }}

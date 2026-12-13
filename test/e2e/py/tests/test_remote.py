@@ -540,6 +540,17 @@ def test_pool_exhaustion_is_reported(
     assert any("no addresses" in m.lower() or "exhaust" in m.lower() or "full" in m.lower()
                for m in messages), f"no event explaining exhaustion: {messages}"
 
+    # The pool's IPv4 series show it full, the overflow is one exhausted
+    # rejection, and each address is in address_info with its pool.
+    after = allocator_metrics()
+    assert after.value("purelb_address_pool_size", pool=group, family="ipv4") == 2
+    assert after.value("purelb_address_pool_addresses_in_use", pool=group, family="ipv4") == 2
+    rejected = "purelb_address_pool_allocation_rejected_total"
+    assert after.counter(rejected, pool=group, reason="exhausted") > before.counter(rejected, pool=group, reason="exhausted")
+    for i, ip in enumerate(got):
+        assert after.counter("purelb_allocator_address_info", ip=ip, service=f"{NAMESPACE}/remote-fill-{i}",
+                             pool=group, pool_type="remote") == 1, f"no address_info for {ip}"
+
 
 # ------------------------------------------------------ lifecycle edits
 

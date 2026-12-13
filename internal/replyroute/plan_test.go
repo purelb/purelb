@@ -213,8 +213,8 @@ func TestPublishGauge(t *testing.T) {
 	}
 	o.publish(status, map[int]bool{7: true})
 	assert.Equal(t, 1, changed)
-	assert.Equal(t, 2.0, testutil.ToFloat64(unsteered.WithLabelValues("IPv4", "eth0", ReasonNoGateway)))
-	assert.Equal(t, 1.0, testutil.ToFloat64(unsteered.WithLabelValues("IPv6", "eth0", ReasonMarkConflict)))
+	assert.Equal(t, 2.0, testutil.ToFloat64(unsteered.WithLabelValues("ipv4", "eth0", ReasonNoGateway)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(unsteered.WithLabelValues("ipv6", "eth0", ReasonMarkConflict)))
 	assert.Equal(t, 2, testutil.CollectAndCount(unsteered), "steered and default interfaces aren't counted")
 	assert.True(t, o.Holds(7))
 	assert.False(t, o.Holds(eth0))
@@ -227,7 +227,7 @@ func TestPublishGauge(t *testing.T) {
 
 	o.failed(map[netip.Addr]VIP{netip.MustParseAddr("192.0.2.9"): {7, "eth2"}}, assert.AnError)
 	assert.Equal(t, 2, changed)
-	assert.Equal(t, 1.0, testutil.ToFloat64(unsteered.WithLabelValues("IPv4", "eth2", ReasonWriteError)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(unsteered.WithLabelValues("ipv4", "eth2", ReasonWriteError)))
 
 	o.publish(map[Key]Status{}, map[int]bool{})
 	assert.Equal(t, 0, testutil.CollectAndCount(unsteered), "cleared")

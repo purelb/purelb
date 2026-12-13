@@ -51,13 +51,13 @@ var (
 	// winnerChanges counts handovers of an election key to this node. Only
 	// the new winner records, so a cluster-wide sum counts each handover
 	// once. Series are removed when the key is released (ForgetKey).
-	// Labels: key (IP address string)
+	// A Redacted group's egress addresses record none.
 	winnerChanges = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "winner_changes_total",
-		Help:      "Handovers of an election key (IP address) to this node",
-	}, []string{"key"})
+		Help:      "Handovers of an address (ip) to this node",
+	}, []string{"ip"})
 
 	// memberCount tracks the current number of active members in the election.
 	memberCount = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -88,14 +88,15 @@ var (
 	// eligible for the election (subnet mismatch, lease loss, etc.),
 	// triggering silent fallback to standard hash election. Sustained
 	// non-zero rate indicates a misconfiguration (pods on subnet-less
-	// nodes, all preferred nodes down, etc.). Recorded only on the node
+	// nodes, all preferred nodes down, etc.). Counted once each time an
+	// address falls back, not on every evaluation, and only on the node
 	// that won the fallback election.
 	affinityFallbacks = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
 		Name:      "affinity_fallback_total",
-		Help:      "Times an opted-in service had no preferred candidate eligible and fell back to standard hash election, recorded on the fallback's winner.",
-	}, []string{"key"})
+		Help:      "Times an opted-in service's address (ip) fell back to standard hash election because no preferred candidate was eligible, counted on the fallback's winner.",
+	}, []string{"ip"})
 	// linkChanges counts link state changes that reached this node's
 	// Lease after their hold-down: a down link's subnets leaving it, or
 	// an up link's coming back.
@@ -105,6 +106,16 @@ var (
 		Subsystem: subsystem,
 		Name:      "link_changes_total",
 		Help:      "Link state changes that reached this node's lease after their hold-down",
+	}, []string{"interface", "state"})
+	// linkTransitions counts every state change of a link the election
+	// scans, as the link reports it: before the hold-down, so a flapping
+	// link shows here even when none of its flaps reaches the Lease.
+	// Labels: interface, state ("up" or "down")
+	linkTransitions = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Subsystem: subsystem,
+		Name:      "link_transitions_total",
+		Help:      "State changes of a link the election uses, as the link reports them, before the hold-down. Many here and few in link_changes_total is a flapping link.",
 	}, []string{"interface", "state"})
 )
 
@@ -118,6 +129,7 @@ func init() {
 	prometheus.MustRegister(localSubnetCount)
 	prometheus.MustRegister(affinityFallbacks)
 	prometheus.MustRegister(linkChanges)
+	prometheus.MustRegister(linkTransitions)
 }
 
 // RecordLeaseHealthy sets the lease health metric.

@@ -1,25 +1,503 @@
-# promtool unit tests of prometheusrules-egress.yaml's rules, run by
+# promtool unit tests of prometheusrules-egress.yaml: every alert, run by
 # hack/check-helm-render.sh as "promtool test rules" when promtool is there
 # (rule_files names the rules it extracts from the PrometheusRule).
 rule_files:
-  - prometheusrules-egress.rules.yaml
+- prometheusrules-egress.rules.yaml
 evaluation_interval: 1m
 tests:
-  # An agent down: the allocator's count rises; the alert fires after 2m.
-  - interval: 1m
-    input_series:
-      - series: 'purelb_egress_agents_down{job="purelb-allocator"}'
-        values: '0x3 1x6'
-    alert_rule_test:
-      - eval_time: 4m
-        alertname: PurelbEgressAgentDown
-        exp_alerts: []
-      - eval_time: 7m
-        alertname: PurelbEgressAgentDown
-        exp_alerts:
-          - exp_labels: {severity: critical, job: purelb-allocator}
-            exp_annotations:
-              summary: Egress is programmed on 1 node(s) whose agent is down
-              description: >-
-                1 node(s) have egress programmed but their agent's Lease has lapsed: the node's datapath runs on as it was left, nothing updates it, and FailClosed pods there can't start.
-              runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressagentdown
+# An agent down: the allocator's count rises; the alert fires after 2m.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_agents_down{job="purelb-allocator"}
+    values: 0x3 1x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbEgressAgentDown
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: PurelbEgressAgentDown
+    exp_alerts:
+    - exp_labels:
+        job: purelb-allocator
+        severity: critical
+      exp_annotations:
+        description: '1 node(s) have egress programmed but their agent''s Lease has lapsed: the node''s datapath runs on as it was left, nothing updates it, and FailClosed pods there can''t start.'
+        query: purelb_egress_agents_down
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressagentdown
+        summary: Egress is programmed on 1 node(s) whose agent is down
+# No announcer, and two announcers.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_policy_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="Announced", reason="NoAnnouncer"}
+    values: 1x4
+  - series: purelb_egress_policy_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="Announced", reason="SplitBrain"}
+    values: 1x4
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: PurelbEgressNoAnnouncer
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: Announced
+        reason: NoAnnouncer
+        severity: critical
+      exp_annotations:
+        description: 1 egress polic(ies) have an address no node with a live Lease announces, so traffic through it is not reaching the network. kubectl get egress -A shows the Announced condition.
+        query: purelb_egress_policy_condition_false{condition="Announced"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnoannouncer
+        summary: Egress addresses have no announcer
+  - eval_time: 2m
+    alertname: PurelbEgressSplitBrain
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: Announced
+        reason: SplitBrain
+        severity: critical
+      exp_annotations:
+        description: 1 egress polic(ies) have a SingleAnnouncer address more than one node reports announcing. Replies may reach the wrong node.
+        query: purelb_egress_policy_condition_false{condition="Announced"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssplitbrain
+        summary: An egress address has two announcers
+# NAT and conntrack insert failures.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_nat_insert_failed_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", family="ipv6"}
+    values: 0+5x12
+  - series: purelb_egress_conntrack_insert_failed_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent"}
+    values: 0+5x12
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: PurelbEgressNATInsertFailed
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        family: ipv6
+        severity: critical
+      exp_annotations:
+        description: 'New ipv6 flows from selected pods on n1:7472 are dropped: their slice has no free port, or the NAT table is full.'
+        query: rate(purelb_egress_nat_insert_failed_total[5m])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnatinsertfailed
+        summary: The eBPF stage is out of NAT ports on n1:7472
+  - eval_time: 10m
+    alertname: PurelbEgressConntrackInsertFailed
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        severity: warning
+      exp_annotations:
+        description: 'Conntrack on n1:7472 refuses new connections, which is how a netfilter-stage slice with no free port fails. The counter is node-wide: check the agent''s egressConntrack log lines.'
+        query: rate(purelb_egress_conntrack_insert_failed_total[5m])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressconntrackinsertfailed
+        summary: Conntrack refuses new connections on egress node n1:7472
+# Slices: 85% is a warning only, 97% a critical only.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_slice_utilization_ratio{container="allocator", instance="10.0.0.9:7472", job="allocator", ip="192.0.2.5"}
+    values: 0.85x12
+  - series: purelb_egress_slice_utilization_ratio{container="allocator", instance="10.0.0.9:7472", job="allocator", ip="fd00::5"}
+    values: 0.97x12
+  - series: purelb_egress_slice_utilization_ratio{container="allocator", instance="10.0.0.9:7472", job="allocator", ip="192.0.2.6"}
+    values: 0.5x12
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: PurelbEgressSliceExhaustion
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        ip: 192.0.2.5
+        severity: warning
+      exp_annotations:
+        description: 85% of 192.0.2.5's usable slices are active or draining. New pod nodes can't get one once none are free.
+        query: purelb_egress_slice_utilization_ratio
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssliceexhaustion
+        summary: Egress address 192.0.2.5 is running out of slices
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        ip: fd00::5
+        severity: critical
+      exp_annotations:
+        description: 97% of fd00::5's usable slices are active or draining. New pod nodes can't get one once none are free.
+        query: purelb_egress_slice_utilization_ratio
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssliceexhaustion
+        summary: Egress address fd00::5 is running out of slices
+# Node conditions with their own alerts, and the catch-all left for the rest.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_node_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="DatapathCompatible", reason="CNIChainMissing"}
+    values: 1x11
+  - series: purelb_egress_node_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="DatapathReady", reason="ApplyFailed"}
+    values: 1x11
+  - series: purelb_egress_node_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="UnderlayEncrypted", reason="UnderlayUnencrypted"}
+    values: 1x11
+  - series: purelb_egress_node_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="ForwardPath", reason="TunnelPortBlocked"}
+    values: 1x11
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbEgressChainMissing
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: DatapathCompatible
+        reason: CNIChainMissing
+        severity: critical
+      exp_annotations:
+        description: '1 node(s) report CNIChainMissing: new pods there start without egress''s check. EgressNodeState conditions name the cause.'
+        query: purelb_egress_node_condition_false{condition="DatapathCompatible"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresschainmissing
+        summary: The egress CNI plugin isn't chained on some nodes
+  - eval_time: 6m
+    alertname: PurelbEgressDatapathFailed
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: DatapathReady
+        reason: ApplyFailed
+        severity: critical
+      exp_annotations:
+        description: 1 node(s) couldn't load or program the egress datapath and keep retrying. The EgressNodeState condition message and the agent's log give the error.
+        query: purelb_egress_node_condition_false{condition="DatapathReady"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressdatapathfailed
+        summary: The egress datapath failed on some nodes
+  - eval_time: 9m
+    alertname: PurelbEgressNodeNotReady
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: PurelbEgressUnderlayUnencrypted
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: UnderlayEncrypted
+        reason: UnderlayUnencrypted
+        severity: warning
+      exp_annotations:
+        description: 1 node(s) encrypt node-to-node traffic, but the egress tunnel doesn't pass through it.
+        query: purelb_egress_node_condition_false{condition="UnderlayEncrypted"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressunderlayunencrypted
+        summary: Egress traffic bypasses node-to-node encryption
+  - eval_time: 11m
+    alertname: PurelbEgressNodeNotReady
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: ForwardPath
+        reason: TunnelPortBlocked
+        severity: warning
+      exp_annotations:
+        description: 1 node(s) have had EgressNodeState condition ForwardPath False as TunnelPortBlocked for 10 minutes. The query names them; kubectl purelb egress nodes gives the condition's message.
+        query: purelb_egress_node_condition_false
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressnodenotready
+        summary: Egress nodes have ForwardPath False (TunnelPortBlocked)
+# A policy naming a ServiceGroup that does not exist; Ready and the reasons with their own alerts are left out.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_policy_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="Contained", reason="ServiceGroupNotFound"}
+    values: 1x11
+  - series: purelb_egress_policy_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="Ready", reason="NotReady"}
+    values: 1x11
+  - series: purelb_egress_policy_conditions_false{container="allocator", instance="10.0.0.9:7472", job="allocator", condition="Announced", reason="NoAnnouncer"}
+    values: 1x11
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: PurelbEgressPolicyNotReady
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: PurelbEgressPolicyNotReady
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        condition: Contained
+        reason: ServiceGroupNotFound
+        severity: warning
+      exp_annotations:
+        description: 1 Egress or ClusterEgress polic(ies) have had condition Contained False as ServiceGroupNotFound for 10 minutes, so they don't work as written. The query names them; kubectl purelb egress inspect gives the condition's message.
+        query: purelb_egress_policy_condition_false{condition!="Ready"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspolicynotready
+        summary: Egress policies have Contained False (ServiceGroupNotFound)
+# CNI ADD errors, and a slow p99 ADD.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_cni_requests_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", op="ADD", result="error"}
+    values: 0+1x12
+  - series: purelb_egress_cni_add_duration_seconds_bucket{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", le="1"}
+    values: 0+1x15
+  - series: purelb_egress_cni_add_duration_seconds_bucket{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", le="30"}
+    values: 0+1x15
+  - series: purelb_egress_cni_add_duration_seconds_bucket{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", le="+Inf"}
+    values: 0+10x15
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: PurelbEgressCNIAddFailing
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        op: ADD
+        result: error
+        severity: critical
+      exp_annotations:
+        description: Pods on n1:7472 can't start because the egress plugin's ADD fails. kubelet retries; the agent's log gives each error.
+        query: rate(purelb_egress_cni_requests_total{op="ADD"}[5m])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscniaddfailing
+        summary: Egress CNI ADDs are failing on n1:7472
+  - eval_time: 15m
+    alertname: PurelbEgressCNIAddSlow
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: The p99 wait for a selected pod's slice and classifier is 30s, against a 25 s hold. Pods will start without their slice or fail, as their failurePolicy says.
+        query: histogram_quantile(0.99, sum by (le, instance) (rate(purelb_egress_cni_add_duration_seconds_bucket[5m])))
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscniaddslow
+        summary: Egress CNI ADDs are near their hold limit
+# Security drops: forged, a tunnel port probe, a spoofed pod source, host hardening; announce_in and passes are not alerts.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_datapath_packets_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", action="drop", reason="tunnel_port", family="ipv4"}
+    values: 0+3x12
+  - series: purelb_egress_datapath_packets_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", action="drop", reason="forged_inner", family="ipv6"}
+    values: 0+3x12
+  - series: purelb_egress_datapath_packets_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", action="drop", reason="source_check", family="ipv6"}
+    values: 0+3x12
+  - series: purelb_egress_datapath_packets_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", action="pass", reason="nat_out", family="ipv4"}
+    values: 0+3x12
+  - series: purelb_egress_hardening_drops_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", chain="tun_in", family="ipv6"}
+    values: 0+3x12
+  - series: purelb_egress_hardening_drops_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", chain="announce_in", family="ipv4"}
+    values: 0+3x12
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: PurelbEgressForgedDrops
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        action: drop
+        reason: tunnel_port
+        family: ipv4
+        severity: warning
+      exp_annotations:
+        description: 'n1:7472 drops ipv4 packets as tunnel_port: something is sending to an egress address or the tunnel port that shouldn''t, or the network routes replies to a node that isn''t the announcer.'
+        query: rate(purelb_egress_datapath_packets_total{action="drop"}[5m]) > 0
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforgeddrops
+        summary: Egress is dropping forged or misdirected packets on n1:7472
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        action: drop
+        reason: forged_inner
+        family: ipv6
+        severity: warning
+      exp_annotations:
+        description: 'n1:7472 drops ipv6 packets as forged_inner: something is sending to an egress address or the tunnel port that shouldn''t, or the network routes replies to a node that isn''t the announcer.'
+        query: rate(purelb_egress_datapath_packets_total{action="drop"}[5m]) > 0
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforgeddrops
+        summary: Egress is dropping forged or misdirected packets on n1:7472
+  - eval_time: 12m
+    alertname: PurelbEgressSourceCheckDrops
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        action: drop
+        reason: source_check
+        family: ipv6
+        severity: warning
+      exp_annotations:
+        description: 'The eBPF pod stage on n1:7472 drops ipv6 packets from a selected pod whose source isn''t the pod''s own address: spoofed, or from a second address the pod gave itself.'
+        query: rate(purelb_egress_datapath_packets_total{reason="source_check"}[5m]) > 0
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresssourcecheckdrops
+        summary: A selected pod on n1:7472 sends from an address that isn't its own
+  - eval_time: 12m
+    alertname: PurelbEgressHardeningDrops
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        chain: tun_in
+        family: ipv6
+        severity: warning
+      exp_annotations:
+        description: 'n1:7472''s tun_in chain drops ipv6 packets. out_src: the host sends from an egress address; tun_out: a host process or hostNetwork pod sends to a node''s tunnel port; tun_in: something other than a node''s underlay address reaches this node''s tunnel port.'
+        query: rate(purelb_egress_hardening_drops_total[5m]) > 0
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresshardeningdrops
+        summary: Egress host hardening drops tun_in packets on n1:7472
+# Generation lag, a duplicated egress address, a blocked forward path, a bypassed pod stage.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_lagging_nodes{container="allocator", instance="10.0.0.9:7472", job="allocator", egress="egress/a/web"}
+    values: 1x11
+  - series: purelb_egress_node_address_faults{container="allocator", instance="10.0.0.9:7472", job="allocator", reason="DADFailed"}
+    values: 1x11
+  - series: purelb_egress_forward_blocked{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", ip="fd00::7", family="ipv6"}
+    values: 1x11
+  - series: purelb_egress_pod_stage_bypassed{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", family="ipv4"}
+    values: 1x11
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: PurelbEgressGenerationLag
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        egress: egress/a/web
+        severity: warning
+      exp_annotations:
+        description: 1 node(s) were evicted from egress/a/web's gating for not acking its slice table, and may serve a stale one until they catch up.
+        query: purelb_egress_lagging_nodes
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressgenerationlag
+        summary: Nodes are lagging on egress policy egress/a/web
+  - eval_time: 11m
+    alertname: PurelbEgressDADFailed
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        reason: DADFailed
+        severity: warning
+      exp_annotations:
+        description: '1 node report(s): another host on the link has the address. It isn''t announced there; the node retries with backoff.'
+        query: purelb_egress_node_address_faults
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressdadfailed
+        summary: An egress address failed duplicate address detection
+  - eval_time: 11m
+    alertname: PurelbEgressForwardBlocked
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        ip: fd00::7
+        family: ipv6
+        severity: warning
+      exp_annotations:
+        description: 'New ipv6 egress flows on n1:7472 are marked but none reaches its SNAT: a forward filter (Docker, firewalld), rp_filter, or a NetworkPolicy denying every selected pod.'
+        query: purelb_egress_forward_blocked == 1
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressforwardblocked
+        summary: Forwarded egress traffic is blocked on n1:7472
+  - eval_time: 11m
+    alertname: PurelbEgressPodStageBypassed
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        family: ipv4
+        severity: critical
+      exp_annotations:
+        description: 'New ipv4 flows of selected pods on n1:7472 leave their devices but none reaches the eBPF pod stage: their traffic leaves from the pods'' own addresses, FailClosed policies included.'
+        query: purelb_egress_pod_stage_bypassed
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresspodstagebypassed
+        summary: Selected pods' egress traffic leaves untranslated on n1:7472
+# One tunnel peer down, per peer and family.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_tunnel_peer_unreachable{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", peer="n2", family="ipv6"}
+    values: 1x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbEgressTunnelPeerDown
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: PurelbEgressTunnelPeerDown
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        peer: n2
+        family: ipv6
+        severity: warning
+      exp_annotations:
+        description: n2 doesn't answer n1:7472's ipv6 probes, so egress traffic between them is lost. A firewall on the tunnel port is the usual cause.
+        query: purelb_egress_tunnel_peer_unreachable
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresstunnelpeerdown
+        summary: Egress tunnel peer n2 isn't answering n1:7472 (ipv6)
+# A path that keeps losing full-size packets fires; one round lost to every peer does not.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_tunnel_mtu_probe_failures_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", family="ipv4"}
+    values: 0+6x20
+  - series: purelb_egress_tunnel_mtu_probe_failures_total{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", family="ipv6"}
+    values: 0x5 4x15
+  alert_rule_test:
+  - eval_time: 8m
+    alertname: PurelbEgressMTUProbeFailing
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: PurelbEgressMTUProbeFailing
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        family: ipv4
+        severity: warning
+      exp_annotations:
+        description: 'Probe after probe, n1:7472''s tunnel peers answer a small ipv4 echo and not a full-size one: the path between the nodes carries less than the tunnel''s packets need, so large egress packets are lost. The agent''s log names the peers.'
+        query: increase(purelb_egress_tunnel_mtu_probe_failures_total[5m])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressmtuprobefailing
+        summary: Full-size ipv4 tunnel packets from n1:7472 are lost
+# An old CNI snapshot, and pins left behind.
+- interval: 1m
+  input_series:
+  - series: purelb_egress_cni_snapshot_age_seconds{container="lbnodeagent", instance="n1:7472", job="lbnodeagent"}
+    values: 2000x31
+  - series: purelb_egress_orphan_pins{container="lbnodeagent", instance="n1:7472", job="lbnodeagent"}
+    values: 3x31
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbEgressCNISnapshotOld
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        severity: warning
+      exp_annotations:
+        description: n1:7472's agent last wrote the snapshot 33m 20s ago. At its age bound (1 h by default) the plugin passes pods through unchecked.
+        query: purelb_egress_cni_snapshot_age_seconds
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegresscnisnapshotold
+        summary: The egress CNI snapshot on n1:7472 is going stale
+  - eval_time: 31m
+    alertname: PurelbEgressOrphanPins
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        severity: warning
+      exp_annotations:
+        description: 3 object(s) are pinned after egress was turned off and removed from n1:7472. kubectl purelb egress cleanup removes them.
+        query: purelb_egress_orphan_pins
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbegressorphanpins
+        summary: Egress objects are left pinned on n1:7472

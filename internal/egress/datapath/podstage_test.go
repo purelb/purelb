@@ -724,6 +724,12 @@ func TestNetnsRewriteKeepsCounters(t *testing.T) {
 		require.NotZero(t, traffic[addr].Packets[TrafficOutPod], addr)
 		require.NotZero(t, traffic[addr].Bytes[TrafficOutPod], addr)
 	}
+	byID, err := SlotOut(x.nft, []uint8{1, 2, 9})
+	require.NoError(t, err)
+	assert.Len(t, byID, 2, "slot 9 has no counter")
+	for id, addr := range slots {
+		assert.Equal(t, [2]uint64{traffic[addr].Packets[TrafficOutPod], traffic[addr].Bytes[TrafficOutPod]}, byID[id], addr)
+	}
 
 	// A different table, as when a pod comes or goes, and counting goes on.
 	tbl.Hardening.TunnelPort = 6083

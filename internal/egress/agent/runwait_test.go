@@ -84,11 +84,13 @@ func TestOverdueProbeTicketReleasesFailClosedPods(t *testing.T) {
 func TestBypassHasItsOwnGauge(t *testing.T) {
 	a := New(log.NewNopLogger(), testNode, "purelb-system")
 	defer a.setForwardBlocked(&dpState{}, nil)
-	a.setForwardBlocked(&dpState{ebpf: true}, []string{"IPv4"})
-	assert.Zero(t, testutil.ToFloat64(forwardBlocked.WithLabelValues("ipv4")))
+	v6 := fwdKey{ip: "2001:db8::1", family: "ipv6"}
+	a.setForwardBlocked(&dpState{}, map[fwdKey]bool{v6: false})
+	a.setForwardBlocked(&dpState{ebpf: true}, map[fwdKey]bool{{family: "ipv4"}: true, {family: "ipv6"}: false})
+	assert.Zero(t, testutil.CollectAndCount(forwardBlocked), "no address series on the eBPF stage")
 	assert.Equal(t, 1.0, testutil.ToFloat64(podStageBypassed.WithLabelValues("ipv4")))
-	a.setForwardBlocked(&dpState{}, []string{"IPv6"})
-	assert.Equal(t, 1.0, testutil.ToFloat64(forwardBlocked.WithLabelValues("ipv6")))
+	a.setForwardBlocked(&dpState{}, map[fwdKey]bool{v6: true})
+	assert.Equal(t, 1.0, testutil.ToFloat64(forwardBlocked.WithLabelValues(v6.ip, "ipv6")))
 	assert.Zero(t, testutil.ToFloat64(podStageBypassed.WithLabelValues("ipv4")))
 }
 

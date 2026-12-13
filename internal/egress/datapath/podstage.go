@@ -960,6 +960,23 @@ func SlotTraffic(c *nftables.Conn, slots map[uint8]netip.Addr) (map[netip.Addr]T
 	return out, nil
 }
 
+// SlotOut reads the packets and bytes of each of the slots ids' out_pod
+// counter (po_<id>), as the counters have them: a slot whose counter isn't
+// in the table is left out.
+func SlotOut(c *nftables.Conn, ids []uint8) (map[uint8][2]uint64, error) {
+	byName, err := namedCounters(c)
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint8][2]uint64{}
+	for _, id := range ids {
+		if ctr := byName[fmt.Sprintf("po_%d", id)]; ctr != nil {
+			out[id] = [2]uint64{ctr.Packets, ctr.Bytes}
+		}
+	}
+	return out, nil
+}
+
 // natHelperModules are the NAT helper modules, by kernel helper name: the
 // conntrack helper loads on demand, but NAT rewrites a helper's payload
 // only once nf_nat_<h> is loaded, which nothing in nft requests. H.323's

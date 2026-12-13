@@ -264,5 +264,6 @@ def test_naming_a_servicegroup_that_does_not_exist_is_refused(
     metrics.assert_increased(
         before, allocator_metrics(),
         "purelb_address_pool_allocation_rejected_total",
-        pool="does-not-exist", reason="unknown_pool",
+        # "<unknown>", never the annotation: a Service mustn't mint series.
+        pool="<unknown>", reason="unknown_pool",
     )

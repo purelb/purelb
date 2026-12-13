@@ -42,6 +42,12 @@ func Release() string {
 	return release
 }
 
+// Commit is the git commit this binary was built from, or "" for a build
+// without one.
+func Commit() string {
+	return commit
+}
+
 // Level represents the logging level
 type Level int
 

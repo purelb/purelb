@@ -136,10 +136,10 @@ func TestReconcileSlots(t *testing.T) {
 		})
 
 		t.Run(fam.name+" taking an address from another node replaces its entry and counts a steal", func(t *testing.T) {
-			before := ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b", "node-a"))
+			before := ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b"))
 			svc, _ := run(other, []string{fam.ip}, fam.ip)
 			assert.Equal(t, mine, svc.Annotations[fam.key])
-			assert.Equal(t, before+1, ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b", "node-a")))
+			assert.Equal(t, before+1, ptu.ToFloat64(announceSlotSteals.WithLabelValues("node-b")))
 		})
 
 		t.Run(fam.name+" another node's entry for another live address stays (multi-pool)", func(t *testing.T) {
@@ -781,7 +781,8 @@ func TestDeprecatedAddressKernelFlags(t *testing.T) {
 	t.Cleanup(func() { _ = removeInterface(link) })
 
 	ipNet := net.IPNet{IP: net.ParseIP("2001:db8:dead::1"), Mask: net.CIDRMask(64, 128)}
-	require.NoError(t, addNetworkWithOptions(ipNet, link, AddressOptions{Deprecated: true, SkipDAD: true}))
+	_, err = addNetworkWithOptions(ipNet, link, AddressOptions{Deprecated: true, SkipDAD: true})
+	require.NoError(t, err)
 
 	addrs, err := netlink.AddrList(link, netlink.FAMILY_V6)
 	require.NoError(t, err)
@@ -1578,7 +1579,7 @@ func TestAggregationRequiresALeadingSlash(t *testing.T) {
 		{name: "garbage", aggregation: "/not-a-number", wantErr: "invalid CIDR address"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := addVirtualInt(net.ParseIP("10.255.8.1"), link,
+			_, _, err := addVirtualInt(net.ParseIP("10.255.8.1"), link,
 				"10.255.8.0/24", tc.aggregation, AddressOptions{})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
@@ -1847,16 +1848,81 @@ func TestWithdrawalKeepsEgressReferencedAddress(t *testing.T) {
 	a.egress = eg
 	ip := net.ParseIP("192.0.2.1")
 
+	// The address is on no interface here, so the withdrawal counter
+	// doesn't move either way: the log says whether it was withdrawn.
+	var logs strings.Builder
+	a.logger = log.NewLogfmtLogger(&logs)
+	withdrawn := func() int { return strings.Count(logs.String(), "event=withdrawAddress ip=192.0.2.1") }
+
 	announceForTest(a, "default/svc-a", "192.0.2.1")
-	before := ptu.ToFloat64(addressWithdrawals)
 	assert.NoError(t, a.deleteAddress("default/svc-a", "test", ip))
-	assert.Equal(t, before, ptu.ToFloat64(addressWithdrawals), "an address egress uses isn't withdrawn")
+	assert.Equal(t, 0, withdrawn(), "an address egress uses isn't withdrawn")
 	assert.Equal(t, []string{"default/svc-a 192.0.2.1 false"}, eg.reports)
 
 	eg.referenced = nil
 	announceForTest(a, "default/svc-a", "192.0.2.1")
 	assert.NoError(t, a.deleteAddress("default/svc-a", "test", ip))
-	assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals))
+	assert.Equal(t, 1, withdrawn())
+}
+
+// TestNetnsWithdrawalCount: address_withdrawals_total counts an address
+// taken off an interface, not a withdrawal of one the node doesn't hold,
+// which every node that lost the address's election makes on each sync.
+func TestNetnsWithdrawalCount(t *testing.T) {
+	a, eth1, _ := placeSandbox(t)
+	for _, vip := range []string{"192.0.2.10/32", "2001:db8:1::10/128"} {
+		ip, _, err := net.ParseCIDR(vip)
+		require.NoError(t, err)
+		addr, err := netlink.ParseAddr(vip)
+		require.NoError(t, err)
+		addr.Flags = syscall.IFA_F_NODAD
+		require.NoError(t, netlink.AddrAdd(eth1, addr))
+
+		before := ptu.ToFloat64(addressWithdrawals)
+		require.NoError(t, a.deleteAddress("default/svc", "lostElection", ip))
+		assert.Nil(t, addrOn(t, eth1, ip.String()), "%s withdrawn", vip)
+		assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals), "%s taken off eth1: counted", vip)
+
+		require.NoError(t, a.deleteAddress("default/svc", "lostElection", ip))
+		assert.Equal(t, before+1, ptu.ToFloat64(addressWithdrawals), "%s on no interface: not counted", vip)
+	}
+}
+
+// Additions, election wins and election losses count changes on this node,
+// not syncs: a sync of an address the node already holds, or of one another
+// node holds, counts nothing.
+func TestNetnsAnnounceCounts(t *testing.T) {
+	a, eth1, _ := placeSandbox(t)
+	a.client = &recordingServiceEvent{}
+	cfg := a.cfg.Load()
+	for _, vip := range []struct {
+		ip   string
+		bits int
+	}{{"192.0.2.12", 24}, {"2001:db8:1::12", 64}} {
+		svc := lbSvc(vip.ip)
+		svc.Namespace, svc.Name = "default", "counts"
+		svc.Annotations = map[string]string{purelbv2.SkipIPv6DADAnnotation: "true"}
+		lbIP := net.ParseIP(vip.ip)
+		sync := func(winner string) {
+			t.Helper()
+			a.election = &fakeElection{winner: winner}
+			require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, vipNet(lbIP, vip.bits)))
+		}
+		adds, wins, losses := ptu.ToFloat64(addressAdditions), ptu.ToFloat64(electionWins), ptu.ToFloat64(electionLosses)
+
+		sync("n1")
+		require.NotNil(t, addrOn(t, eth1, vip.ip))
+		sync("n1")
+		assert.Equal(t, adds+1, ptu.ToFloat64(addressAdditions), "%s added once", vip.ip)
+		assert.Equal(t, wins+1, ptu.ToFloat64(electionWins), "%s won once", vip.ip)
+		assert.Equal(t, losses, ptu.ToFloat64(electionLosses), "%s not lost", vip.ip)
+
+		sync("n2")
+		require.Nil(t, addrOn(t, eth1, vip.ip))
+		sync("n2")
+		assert.Equal(t, losses+1, ptu.ToFloat64(electionLosses), "%s lost once", vip.ip)
+		assert.Equal(t, wins+1, ptu.ToFloat64(electionWins), "%s won once", vip.ip)
+	}
 }
 
 // fakeReplies is the reply steering as the announcer sees it: what it was
@@ -1895,7 +1961,7 @@ func TestNetnsAnnounceLocalSteersReplies(t *testing.T) {
 		svc.Namespace, svc.Name = "default", name
 		svc.Annotations = map[string]string{purelbv2.SkipIPv6DADAnnotation: "true"}
 		lbIP := net.ParseIP(ip)
-		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, net.IPNet{IP: lbIP, Mask: net.CIDRMask(bits, len(lbIP.To16())*8)}))
+		require.NoError(t, a.announceLocal(cfg, svc, nil, eth1, lbIP, vipNet(lbIP, bits)))
 	}
 
 	announce("a", "192.0.2.10", 24)

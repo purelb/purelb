@@ -1,0 +1,138 @@
+# promtool unit tests of prometheusrules-address-guard.yaml: every alert, run by
+# hack/check-helm-render.sh as "promtool test rules" when promtool is there
+# (rule_files names the rules it extracts from the PrometheusRule).
+rule_files:
+- prometheusrules-address-guard.rules.yaml
+evaluation_interval: 1m
+tests:
+# VIPs left unfiltered; restart_pending is its own alert.
+- interval: 1m
+  input_series:
+  - series: purelb_address_guard_unguarded_vips{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", reason="not_loaded"}
+    values: 2x6
+  - series: purelb_address_guard_unguarded_vips{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2", reason="restart_pending"}
+    values: 2x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbAddressGuardUnguardedVIPs
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: PurelbAddressGuardUnguardedVIPs
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        reason: not_loaded
+        severity: warning
+      exp_annotations:
+        description: '2 VIP(s) on n1:7472 are not filtered (not_loaded), so host services are reachable on them. not_loaded: the guard is configured but its program isn''t running (kernel older than 6.6, or the BPF capability is missing); map_write_failed: a VIP''s rules could not be written. Only failurePolicy open announces unfiltered VIPs. A guard enabled after lbnodeagent started (restart_pending) is PurelbAddressGuardRestartRequired.'
+        query: purelb_address_guard_unguarded_vips
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardunguardedvips
+        summary: PureLB address guard is not filtering VIPs on n1:7472
+# One node stands down: warning only.
+- interval: 1m
+  input_series:
+  - series: purelb_address_guard_standing_down{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x4
+  - series: purelb_address_guard_standing_down{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2"}
+    values: '0x4'
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: PurelbAddressGuardStandingDown
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: 'The address guard on n1:7472 is configured with failurePolicy closed and isn''t working, so the node has stood down: other nodes carry its addresses. If every node stands down, the addresses are unreachable. The node''s Warning Events and guardStandingDown log say why.'
+        query: purelb_address_guard_standing_down
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardstandingdown
+        summary: PureLB node n1:7472 announces no addresses
+  - eval_time: 3m
+    alertname: PurelbAddressGuardAllStandingDown
+    exp_alerts: []
+# Every node stands down: critical.
+- interval: 1m
+  input_series:
+  - series: purelb_address_guard_standing_down{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x4
+  - series: purelb_address_guard_standing_down{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2"}
+    values: 1x4
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: PurelbAddressGuardAllStandingDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: 'The address guard isn''t working on any of the 2 nodes running it, and its failurePolicy is closed: no node announces local addresses.'
+        query: purelb_address_guard_standing_down
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardallstandingdown
+        summary: Every PureLB node has stood down
+# The guard is not attached to an interface.
+- interval: 1m
+  input_series:
+  - series: purelb_address_guard_unattached_interfaces{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", interface="eth1"}
+    values: 1x6
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbAddressGuardAttachErrors
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        interface: eth1
+        severity: warning
+      exp_annotations:
+        description: The address guard could not attach to eth1 on n1:7472. Under failurePolicy open, VIP traffic arriving on that interface is not filtered; under closed, the node stands down (PurelbAddressGuardStandingDown). The guardAttachFailed log says why.
+        query: purelb_address_guard_unattached_interfaces
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardattacherrors
+        summary: PureLB address guard is not attached to eth1 on n1:7472
+# VIP rules could not be written.
+- interval: 1m
+  input_series:
+  - series: purelb_address_guard_failed_vips{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", effect="withheld"}
+    values: 1x6
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbAddressGuardFailedVIPs
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        effect: withheld
+        severity: warning
+      exp_annotations:
+        description: '1 VIP(s) on n1:7472 have rules the address guard could not write to its maps (a map full, or out of memory). withheld: not announced from this node, since they can''t be filtered; incomplete: filtered by rules that don''t match their Services yet, so a Service port may be dropped. The guardMapWriteFailed log names them.'
+        query: purelb_address_guard_failed_vips
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardfailedvips
+        summary: PureLB address guard could not write VIP rules on n1:7472
+# A guard change waits for a restart.
+- interval: 1m
+  input_series:
+  - series: purelb_address_guard_restart_required{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x16
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: PurelbAddressGuardRestartRequired
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: 'The address guard was enabled or disabled after lbnodeagent started on n1:7472. The guard program is loaded only at startup: an enabled guard filters nothing, and a disabled one stays loaded, until lbnodeagent is restarted (kubectl -n purelb-system rollout restart daemonset/lbnodeagent).'
+        query: purelb_address_guard_restart_required
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardrestartrequired
+        summary: PureLB address guard change on n1:7472 needs an lbnodeagent restart

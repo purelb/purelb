@@ -225,8 +225,7 @@ func (a *Allocator) SetPools(groups []*purelbv2.ServiceGroup) error {
 	if oldState != nil {
 		for n := range oldState.pools {
 			if pools[n] == nil {
-				poolCapacity.DeleteLabelValues(n)
-				poolActive.DeleteLabelValues(n)
+				forgetPool(n)
 				a.lastWritten.Delete(n)
 			}
 		}
@@ -248,7 +247,8 @@ func (a *Allocator) SetPools(groups []*purelbv2.ServiceGroup) error {
 	// Set capacity for new pools (size is static, safe from G2).
 	// InUse metrics will be set by G1 via ForceSync → updateStats.
 	for _, p := range pools {
-		poolCapacity.WithLabelValues(p.String()).Set(float64(p.Size()))
+		setPoolSize(p)
+		initPoolCounters(p.String())
 	}
 
 	return nil
@@ -400,8 +400,7 @@ func (a *Allocator) replayEgress(pools map[string]Pool, pool, key string, ips []
 // updateStats unconditionally updates internal state to reflect svc's
 // allocation of alloc. Caller must ensure that this call is safe.
 func (a *Allocator) updateStats(pool Pool) {
-	poolCapacity.WithLabelValues(pool.String()).Set(float64(pool.Size()))
-	poolActive.WithLabelValues(pool.String()).Set(float64(pool.InUse()))
+	setPoolStats(pool)
 	a.maybeUpdateSGStatus(pool)
 }
 
@@ -1037,7 +1036,7 @@ func (a *Allocator) IncrementalMultiPool(st *allocatorState, svc *v1.Service) (b
 		// user-supplied, so using it here would let a Service mint an
 		// unbounded number of Prometheus series.
 		allocationRejected.WithLabelValues("<unknown>", "multipool_pool_mismatch").Inc()
-		return false, err
+		return false, rejected{err}
 	}
 
 	// External pools have no per-range concept: SidecarPool.AssignNextPerRange
@@ -1057,7 +1056,7 @@ func (a *Allocator) IncrementalMultiPool(st *allocatorState, svc *v1.Service) (b
 
 	if _, external := pool.(*SidecarPool); external {
 		allocationRejected.WithLabelValues(pool.String(), "multipool_refused").Inc()
-		return false, fmt.Errorf("multi-pool allocation is not supported for external pool %q", pool)
+		return false, rejected{fmt.Errorf("multi-pool allocation is not supported for external pool %q", pool)}
 	}
 
 	if a.activeSubnets == nil {

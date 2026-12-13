@@ -31,6 +31,8 @@ spec:
               Only failurePolicy open announces unfiltered VIPs. A guard enabled
               after lbnodeagent started (restart_pending) is
               PurelbAddressGuardRestartRequired.
+            query: purelb_address_guard_unguarded_vips
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardunguardedvips
         - alert: PurelbAddressGuardStandingDown
           expr: purelb_address_guard_standing_down == 1
           for: 2m
@@ -44,6 +46,19 @@ spec:
               other nodes carry its addresses. If every node stands down, the
               addresses are unreachable. The node's Warning Events and
               guardStandingDown log say why.
+            query: purelb_address_guard_standing_down
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardstandingdown
+        - alert: PurelbAddressGuardAllStandingDown
+          expr: count(purelb_address_guard_standing_down == 1) == count(purelb_address_guard_standing_down)
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: Every PureLB node has stood down
+            description: >-
+              The address guard isn't working on any of the {{ $value }} nodes running it, and its failurePolicy is closed: no node announces local addresses.
+            query: purelb_address_guard_standing_down
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardallstandingdown
         - alert: PurelbAddressGuardAttachErrors
           expr: purelb_address_guard_unattached_interfaces == 1
           for: 5m
@@ -56,6 +71,8 @@ spec:
               {{ $labels.instance }}. Under failurePolicy open, VIP traffic arriving
               on that interface is not filtered; under closed, the node stands down
               (PurelbAddressGuardStandingDown). The guardAttachFailed log says why.
+            query: purelb_address_guard_unattached_interfaces
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardattacherrors
         - alert: PurelbAddressGuardFailedVIPs
           expr: purelb_address_guard_failed_vips > 0
           for: 5m
@@ -69,6 +86,8 @@ spec:
               withheld: not announced from this node, since they can't be filtered;
               incomplete: filtered by rules that don't match their Services yet,
               so a Service port may be dropped. The guardMapWriteFailed log names them.
+            query: purelb_address_guard_failed_vips
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardfailedvips
         - alert: PurelbAddressGuardRestartRequired
           expr: purelb_address_guard_restart_required == 1
           for: 15m
@@ -82,3 +101,5 @@ spec:
               enabled guard filters nothing, and a disabled one stays loaded,
               until lbnodeagent is restarted (kubectl -n purelb-system rollout
               restart daemonset/lbnodeagent).
+            query: purelb_address_guard_restart_required
+            runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressguardrestartrequired

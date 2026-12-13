@@ -359,6 +359,22 @@ or newer on the nodes.
 Rolling back needs nothing for the guard: it detaches when the v0.17.0 agent
 exits, and an older agent ignores the field.
 
+## Metric changes
+
+Update dashboards and alerts that use these PureLB metrics:
+
+Metric | v0.16.x | v0.17.0
+-------|---------|--------
+`purelb_election_winner_changes_total` | label `service`; every node counted every handover | label `ip`; counted only on the node the address moves to, so `sum` counts each handover once
+`purelb_election_affinity_fallback_total` | label `service`; counted on every evaluation | label `ip`; counted once when an address falls back
+`purelb_address_pool_size`, `purelb_address_pool_addresses_in_use` | label `pool` | labels `pool`, `family` (`ipv4`, `ipv6`); `sum by (pool)` gives the old value
+`purelb_k8s_client_config_loaded_bool` | | renamed `purelb_k8s_client_config_loaded`
+`purelb_lbnodeagent_election_wins_total`, `_election_losses_total`, `_address_additions_total` | counted on every sync | counted when the node gains or loses an address, so their rates drop
+`purelb_address_pool_allocation_rejected_total` | an exhausted pool also counted as `other`; `pool` was the Service's annotation | each rejection counted once; `pool` is `<unknown>` for a ServiceGroup that doesn't exist
+`purelb_lbnodeagent_announced` | a series per address on every node, remote pools included | local pools only; remote-pool addresses are counted per node in `purelb_lbnodeagent_remote_addresses{family}`
+
+The chart's ServiceMonitors now set `honorLabels: true`, so a metric's own `service` and `node` labels are no longer renamed `exported_service` and `exported_node`, and the allocator's series carry no `node` label.
+
 ## Rolling back to v0.16.x
 
 **If any LBNodeAgent enables egress, turn it off first** and wait until no

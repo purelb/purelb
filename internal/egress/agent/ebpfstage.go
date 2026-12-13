@@ -63,6 +63,9 @@ var (
 
 func init() {
 	prometheus.MustRegister(chainReattached, natInsertFailed, natFlows, natGCSkipped)
+	// At 0 from the start, so a first failure is an increase alerts see.
+	natInsertFailed.WithLabelValues("ipv4")
+	natInsertFailed.WithLabelValues("ipv6")
 }
 
 // linkIfindex is the device a tcx or netkit link is attached to, 0 when it is
@@ -357,21 +360,19 @@ func (a *Agent) syncStageSeen(st *dpState) {
 		return
 	}
 	now := a.now()
-	var blocked []string
+	judged := map[fwdKey]bool{}
 	for i, fam := range []string{"IPv4", "IPv6"} {
 		f := datapath.SlotFlows{Marked: c["pod_syn"][i], Translated: c["pod_out_syn"][i]}
 		if stepForward(&st.fwd[i], st.tableGen, now, f) {
 			logging.Debug(a.logger, "op", "egressStage", "node", a.node, "family", fam, "blocked", st.fwd[i].blocked, "msg", "stage window")
 		}
-		if st.fwd[i].blocked >= forwardWindows {
-			blocked = append(blocked, fam)
-		}
+		judged[fwdKey{family: strings.ToLower(fam)}] = st.fwd[i].blocked >= forwardWindows
 		if failed := c["nat_insert_failed"][i]; failed > st.insertFailed[i] {
 			natInsertFailed.WithLabelValues(strings.ToLower(fam)).Add(float64(failed - st.insertFailed[i]))
 			st.insertFailed[i] = failed
 		}
 	}
-	a.setForwardBlocked(st, blocked)
+	a.setForwardBlocked(st, judged)
 }
 
 // readPortlessEBPF is readPortless on the eBPF stage, from pod_portless. The

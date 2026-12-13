@@ -190,6 +190,19 @@ type announcer struct {
 	dadState func(netlink.Link, net.IP) dadState
 	// dadDeletes replaces addrDeletes in tests.
 	dadDeletes func(netlink.Link, net.IP, <-chan struct{}) <-chan bool
+
+	// remoteKeys holds the family of each remote-pool address this node
+	// has on its dummy interface, keyed like announced: remote_addresses
+	// counts them. Written only on the service-sync goroutine.
+	remoteKeys map[string]string
+	// probing keeps one watchConflict goroutine per IPv4 address.
+	probing sync.Map // map[string]struct{}
+	// probe and conflictWaits replace probeConflict and conflictWaits in
+	// tests.
+	probe         func(ifName string, ip net.IP) (net.HardwareAddr, error)
+	conflictWaits []time.Duration
+	// stopWatch stops watchAddresses; nil until SetClient starts it.
+	stopWatch chan struct{}
 }
 
 // addressRenewal holds the state needed to periodically refresh an address
@@ -341,6 +354,10 @@ func (a *announcer) withdrawQuietly(nsName, reason string, lbIP net.IP) error {
 // SetClient configures this announcer to use the provided client.
 func (a *announcer) SetClient(client *k8s.Client) {
 	a.client = client
+	if a.stopWatch == nil {
+		a.stopWatch = make(chan struct{})
+		go a.watchAddresses(a.stopWatch)
+	}
 }
 
 // SetConfig applies a config delivery. It runs on the CR-controller
@@ -712,8 +729,12 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 	}
 	if winner != a.myNode {
 		// We lost the election so we'll withdraw any announcement that
-		// we might have been making
-		RecordElectionLoss()
+		// we might have been making. A loss counts only when it takes the
+		// address from this node, not on every sync of an address another
+		// node holds.
+		if _, was := a.announced.Load(renewalKey(nsName, lbIP.String())); was {
+			RecordElectionLoss()
+		}
 		logging.Debug(l, "msg", "notWinner", "node", a.myNode, "winner", winner, "service", nsName, "memberCount", a.election.MemberCount())
 		return a.deleteAddress(nsName, "lostElection", lbIP)
 	}
@@ -721,11 +742,8 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 	// We won the election so we'll add the service address to our
 	// node's default interface so linux will respond to ARP
 	// requests for it.
-	// Winning the election is true as soon as it happens, so it is
-	// recorded here. Claiming to ANNOUNCE is not true until the address
-	// is on the interface, so that event is emitted after the add
-	// succeeds -- see below.
-	RecordElectionWin()
+	// A win is counted once the address is on the interface, and only
+	// when this node wasn't already announcing it -- see below.
 	logging.Info(l, "msg", "electionWon", "node", a.myNode, "service", nsName, "memberCount", a.election.MemberCount())
 
 	opts := getLocalAddressOptions(cfg)
@@ -756,7 +774,8 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 		return a.deleteAddress(nsName, "dadFailed", lbIP)
 	}
 
-	if err := addNetworkWithOptions(lbIPNet, announceInt, opts); err != nil {
+	added, err := addNetworkWithOptions(lbIPNet, announceInt, opts)
+	if err != nil {
 		// We won but could not configure the address, so we are not
 		// announcing it: drop our slot, and say so on the Service. Clearing the slot alone left the event stream
 		// claiming this node was announcing an address it had failed to
@@ -768,10 +787,30 @@ func (a *announcer) announceLocal(cfg *announcerConfig, svc *v1.Service, preferr
 			a.myNode, lbIP, announceInt.Attrs().Name, err)
 		return err
 	}
-	RecordAddressAddition()
+	if added {
+		RecordAddressAddition()
+	}
 	a.steer(lbIP, announceInt)
 	key := renewalKey(nsName, lbIP.String())
-	a.announced.Store(key, struct{}{})
+	a.forgetRemote(key) // a remote pool's address until a pool change
+	if _, was := a.announced.LoadOrStore(key, struct{}{}); !was {
+		RecordElectionWin()
+	}
+	// A conflict is counted from 0: present before the first one.
+	if withDAD {
+		dadFailures.WithLabelValues(lbIP.String())
+	} else if lbIP.To4() != nil {
+		addressConflicts.WithLabelValues(lbIP.String())
+		if added {
+			report := svc.DeepCopy()
+			ifName := announceInt.Attrs().Name
+			a.watchConflict(ifName, lbIP, key, func(mac net.HardwareAddr) {
+				a.client.Errorf(report, "AddressConflict",
+					"Node %s announces %s on interface %s, and another host on the link (%s) has it too",
+					a.myNode, lbIP, ifName, mac)
+			})
+		}
+	}
 	a.egressHook().ServiceAddress(nsName, lbIP, true)
 	a.scheduleRenewal(nsName, lbIPNet, announceInt, opts)
 
@@ -884,7 +923,7 @@ func (a *announcer) announceRemote(cfg *announcerConfig, svc *v1.Service, epSlic
 	if lbIP.To4() == nil {
 		opts.Deprecated = true
 	}
-	lbIPNet, err := addVirtualInt(lbIP, cfg.dummyInt, group.Subnet, group.Aggregation, opts)
+	lbIPNet, added, err := addVirtualInt(lbIP, cfg.dummyInt, group.Subnet, group.Aggregation, opts)
 	if err != nil {
 		// Report the failure on the Service. Returning the error alone
 		// logs it on the agent, but an operator reads `kubectl describe
@@ -905,8 +944,11 @@ func (a *announcer) announceRemote(cfg *announcerConfig, svc *v1.Service, epSlic
 	logging.Info(l, "msg", "announcingNonLocal", "node", a.myNode, "service", nsName, "interface", cfg.dummyInt.Attrs().Name, "group", groupName)
 	a.client.Infof(svc, "AnnouncingNonLocal", "Announcing %s from node %s interface %s", lbIP, a.myNode, cfg.dummyInt.Attrs().Name)
 
-	RecordAddressAddition()
-	a.announced.Store(renewalKey(nsName, lbIP.String()), struct{}{})
+	if added {
+		RecordAddressAddition()
+	}
+	key := renewalKey(nsName, lbIP.String())
+	a.announced.Store(key, struct{}{})
 	a.egressHook().ServiceAddress(nsName, lbIP, true)
 	a.scheduleRenewal(nsName, lbIPNet, cfg.dummyInt, opts)
 
@@ -915,13 +957,27 @@ func (a *announcer) announceRemote(cfg *announcerConfig, svc *v1.Service, epSlic
 	// Writing it here would cause a write storm since all nodes process
 	// the service simultaneously.
 
-	announcing.With(prometheus.Labels{
-		"service": nsName,
-		"node":    a.myNode,
-		"ip":      lbIP.String(),
-	}).Set(1)
+	// Every node has every remote address, so each is counted, not given
+	// a series of its own (announced is for local pools). A local pool's
+	// address until a pool change leaves announced.
+	announcing.Delete(prometheus.Labels{"service": nsName, "node": a.myNode, "ip": lbIP.String()})
+	if a.remoteKeys == nil {
+		a.remoteKeys = map[string]string{}
+	}
+	if _, counted := a.remoteKeys[key]; !counted {
+		a.remoteKeys[key] = family(lbIP)
+		remoteAddresses.WithLabelValues(family(lbIP)).Inc()
+	}
 
 	return nil
+}
+
+// forgetRemote stops counting key's address as a remote one.
+func (a *announcer) forgetRemote(key string) {
+	if fam, counted := a.remoteKeys[key]; counted {
+		delete(a.remoteKeys, key)
+		remoteAddresses.WithLabelValues(fam).Dec()
+	}
 }
 
 // DeleteBalancer deletes the IP address associated with the
@@ -994,6 +1050,8 @@ func (a *announcer) forgetIfUnreferenced(ip net.IP) {
 		}
 	}
 	a.election.ForgetKey(ip.String())
+	dadFailures.DeleteLabelValues(ip.String())
+	addressConflicts.DeleteLabelValues(ip.String())
 }
 
 // deleteAddress deletes the IP address associated with the
@@ -1016,6 +1074,7 @@ func (a *announcer) deleteAddress(nsName, reason string, svcAddr net.IP) error {
 
 	// This service is no longer announcing the address on this node.
 	a.announced.Delete(renewalKey(nsName, svcAddr.String()))
+	a.forgetRemote(renewalKey(nsName, svcAddr.String()))
 	delete(a.slots, renewalKey(nsName, svcAddr.String()))
 	a.egressHook().ServiceAddress(nsName, svcAddr, false)
 
@@ -1045,6 +1104,9 @@ func (a *announcer) deleteAddress(nsName, reason string, svcAddr net.IP) error {
 	if removed == 0 {
 		logging.Info(a.logger, "event", "withdrawAddressNotPresent", "ip", svcAddr, "service", nsName,
 			"reason", reason, "msg", "address was not on any interface at withdraw time")
+		// Not counted: every node that loses an address's election comes
+		// through here on each sync, whether or not it ever held it.
+		return nil
 	}
 	RecordAddressWithdrawal()
 
@@ -1054,6 +1116,11 @@ func (a *announcer) deleteAddress(nsName, reason string, svcAddr net.IP) error {
 // Shutdown cleans up changes that we've made to the local networking
 // configuration.
 func (a *announcer) Shutdown() {
+	// Our own withdrawals aren't the watcher's to see.
+	if a.stopWatch != nil {
+		close(a.stopWatch)
+		a.stopWatch = nil
+	}
 	// Withdraw all announcements first
 	a.WithdrawAll()
 
@@ -1352,7 +1419,7 @@ func (a *announcer) reconcileSlots(svc *v1.Service, nsName string) {
 			}
 			for _, e := range out {
 				if e.IP == ip {
-					RecordAnnounceSlotSteal(e.Node, a.myNode)
+					RecordAnnounceSlotSteal(e.Node)
 					a.client.Infof(svc, "AnnounceSlotSteal",
 						"Node %s took announcement of %s from node %s", a.myNode, ip, e.Node)
 					break
@@ -1433,7 +1500,7 @@ func (a *announcer) renewAddress(key string) {
 		return
 	}
 
-	if err := addNetworkWithOptions(renewal.ipNet, renewal.link, renewal.opts); err != nil {
+	if _, err := addNetworkWithOptions(renewal.ipNet, renewal.link, renewal.opts); err != nil {
 		RecordAddressRenewalError()
 		logging.Info(a.logger, "op", "renewAddress", "key", key, "error", err)
 		// Still reschedule - transient errors shouldn't stop renewal

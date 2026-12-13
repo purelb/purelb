@@ -150,10 +150,15 @@ func (a *Agent) syncHoldings(s *session) holdings {
 	var held []heldAddr
 	wantWatch := map[string]bool{}
 	var routedGroups []string
+	elected := map[string]bool{}
+	defer a.forgetElected(elected)
 	for _, ea := range eas {
 		addr, err := netip.ParseAddr(ea.Spec.Address)
 		if err != nil || ea.Spec.State != "Active" {
 			continue
+		}
+		if ea.Spec.SharedWith == nil && ea.Spec.PoolType != "Routed" {
+			elected[ea.Spec.Address] = true
 		}
 		h.egress = append(h.egress, addr)
 		h.addrs[addr] = &datapath.AddressEntries{}

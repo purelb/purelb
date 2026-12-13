@@ -94,7 +94,7 @@ func TestWatchDADFailure(t *testing.T) {
 				a.announced.Store(key, struct{}{})
 			}
 			a.dadDeletes = deletesSeen(tc.deleted)
-			before := ptu.ToFloat64(dadFailures)
+			before := ptu.ToFloat64(dadFailures.WithLabelValues(ip.String()))
 			a.dadState = dadSequence(tc.states...)
 			var sent atomic.Int32
 			a.watchDAD(nil, ip, key, func() { sent.Add(1) })
@@ -106,12 +106,12 @@ func TestWatchDADFailure(t *testing.T) {
 			v, failed := a.dadFailed.Load(ip.String())
 			assert.Equal(t, tc.failure, failed)
 			if !tc.failure {
-				assert.Equal(t, before, ptu.ToFloat64(dadFailures))
+				assert.Equal(t, before, ptu.ToFloat64(dadFailures.WithLabelValues(ip.String())))
 				assert.Zero(t, sc.n.Load())
 				return
 			}
 			assert.Equal(t, dadRetryMin, v.(dadRetry).backoff)
-			assert.Equal(t, before+1, ptu.ToFloat64(dadFailures))
+			assert.Equal(t, before+1, ptu.ToFloat64(dadFailures.WithLabelValues(ip.String())))
 			assert.Equal(t, int32(1), sc.n.Load(), "synced at once to withdraw it")
 			waiting, left := a.inDADBackoff(ip)
 			assert.True(t, waiting)
@@ -154,7 +154,7 @@ func TestWatchDADRemovedByAnotherProgram(t *testing.T) {
 	a.announced.Store(key, struct{}{})
 	a.dadState = dadSequence(dadTentative, dadGone)
 	a.dadDeletes = deletesSeen([]bool{false})
-	before := ptu.ToFloat64(dadFailures)
+	before := ptu.ToFloat64(dadFailures.WithLabelValues(ip.String()))
 	var sent atomic.Int32
 	a.watchDAD(nil, ip, key, func() { sent.Add(1) })
 	require.Eventually(t, func() bool {
@@ -165,7 +165,7 @@ func TestWatchDADRemovedByAnotherProgram(t *testing.T) {
 	assert.False(t, failed, "not a DAD failure")
 	waiting, _ := a.inDADBackoff(ip)
 	assert.False(t, waiting)
-	assert.Equal(t, before, ptu.ToFloat64(dadFailures))
+	assert.Equal(t, before, ptu.ToFloat64(dadFailures.WithLabelValues(ip.String())))
 	assert.Equal(t, int32(1), sc.n.Load(), "synced at once to add it back")
 	assert.Zero(t, sent.Load(), "never announced")
 }
@@ -265,8 +265,9 @@ func TestDADOnTheKernel(t *testing.T) {
 	a1, b1 := dadVeth(t, "purelb-dada", "purelb-dadb")
 
 	owner := func(ip string) {
-		require.NoError(t, addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
-			AddressOptions{SkipDAD: true}))
+		_, err := addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
+			AddressOptions{SkipDAD: true})
+		require.NoError(t, err)
 	}
 	// watch adds ip with DAD and follows it, removing it at once (as
 	// netplan apply would) when remove is set. deleted is what a second
@@ -286,7 +287,8 @@ func TestDADOnTheKernel(t *testing.T) {
 		seen := addrDeletes(a1, net.ParseIP(ip), done)
 		require.NotNil(t, seen, "subscribed")
 		ipNet := net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}
-		require.NoError(t, addNetworkWithOptions(ipNet, a1, opts))
+		_, err := addNetworkWithOptions(ipNet, a1, opts)
+		require.NoError(t, err)
 		require.Equal(t, dadTentative, addrDADState(a1, net.ParseIP(ip)), "%s: tentative after the add", ip)
 		var sent atomic.Int32
 		a.watchDAD(a1, net.ParseIP(ip), key, func() { sent.Add(1) })
@@ -333,13 +335,13 @@ func TestDADOnTheKernel(t *testing.T) {
 		assert.Equal(t, dadPassed, addrDADState(a1, net.ParseIP("2001:db8:dad::3")))
 	})
 	t.Run("removed while tentative", func(t *testing.T) {
-		before := ptu.ToFloat64(dadFailures)
+		before := ptu.ToFloat64(dadFailures.WithLabelValues("2001:db8:dad::4"))
 		w := watch("2001:db8:dad::4", finite, true)
 		require.NotNil(t, w.deleted, "the deletion was seen")
 		assert.False(t, *w.deleted, "a removal carries no IFA_F_DADFAILED")
 		_, failed := w.a.dadFailed.Load("2001:db8:dad::4")
 		assert.False(t, failed, "not a DAD failure")
-		assert.Equal(t, before, ptu.ToFloat64(dadFailures))
+		assert.Equal(t, before, ptu.ToFloat64(dadFailures.WithLabelValues("2001:db8:dad::4")))
 		assert.Equal(t, int32(1), w.a.client.(*syncCounter).n.Load(), "synced at once to add it back")
 		assert.Zero(t, w.sent.Load())
 	})
@@ -407,8 +409,9 @@ func TestAnnounceLocalClaimsOnlyAfterDAD(t *testing.T) {
 
 	t.Run("another host has it", func(t *testing.T) {
 		const ip = "2001:db8:dad::21"
-		require.NoError(t, addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
-			AddressOptions{SkipDAD: true}))
+		_, err := addNetworkWithOptions(net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(64, 128)}, b1,
+			AddressOptions{SkipDAD: true})
+		require.NoError(t, err)
 		a, ev, svc := claim(ip)
 		unclaimed(t, ev, svc, ip)
 		require.Eventually(t, func() bool { _, f := a.dadFailed.Load(ip); return f }, dadWait+time.Second,

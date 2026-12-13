@@ -76,17 +76,30 @@ func allocationFailureReason(err error) string {
 	}
 }
 
-// recordAllocationFailure counts a failed allocation by reason.
+// rejected marks an allocation error a pool has already counted in
+// allocation_rejected_total, so recordAllocationFailure doesn't count it
+// again as "other".
+type rejected struct{ error }
+
+func (r rejected) Unwrap() error { return r.error }
+
+// recordAllocationFailure counts a failed allocation by reason, unless the
+// pool that refused it already did.
 //
-// The pool label is the requested ServiceGroup only when the Service named
-// one, and even then it is bounded by the annotation being a ServiceGroup
-// name; when nothing was named there is no pool to attribute the failure
-// to, so it is recorded as "<none>". Never the raw error text, which would
-// let a Service mint unbounded Prometheus series.
-func recordAllocationFailure(svc *v1.Service, err error) {
+// The pool label is the requested ServiceGroup only when one of that name
+// exists: "<none>" when the Service named none, "<unknown>" when it named
+// one that doesn't exist. Never the raw annotation or error text, which
+// would let a Service mint unbounded Prometheus series.
+func recordAllocationFailure(st *allocatorState, svc *v1.Service, err error) {
+	if errors.As(err, new(rejected)) {
+		return
+	}
 	pool := svc.Annotations[purelbv2.DesiredGroupAnnotation]
-	if pool == "" {
+	switch _, known := st.sgByName[pool]; {
+	case pool == "":
 		pool = "<none>"
+	case !known:
+		pool = "<unknown>"
 	}
 	allocationRejected.WithLabelValues(pool, allocationFailureReason(err)).Inc()
 }

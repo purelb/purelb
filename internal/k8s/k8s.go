@@ -364,6 +364,14 @@ type priorityWake struct{}
 
 func (priorityWake) isQueueItem() {}
 
+// countUpdate counts a work-queue item taken for a sync. A priorityWake
+// isn't one: drainPriority counts each key it syncs.
+func countUpdate(item queueItem) {
+	if _, wake := item.(priorityWake); !wake {
+		updates.WithLabelValues(queueItemKind(item)).Inc()
+	}
+}
+
 // queueItemKind returns the category of work-queue item for metrics labeling.
 func queueItemKind(item queueItem) string {
 	switch item.(type) {
@@ -414,10 +422,11 @@ func New(cfg *Config) (*Client, error) {
 	eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: typedcorev1.New(clientset.CoreV1().RESTClient()).Events("")})
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: cfg.ProcessName})
 
-	queue := workqueue.NewTypedRateLimitingQueue[queueItem](workqueue.DefaultTypedControllerRateLimiter[queueItem]())
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[queueItem](),
+		workqueue.TypedRateLimitingQueueConfig[queueItem]{Name: "Services"})
 
 	c := &Client{
-		priority:        workqueue.NewTypedDelayingQueue[string](),
+		priority:        workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "Priority"}),
 		priorityLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
 		logger:          cfg.Logger,
 		client:          clientset,
@@ -676,7 +685,7 @@ func (c *Client) Run(stopCh <-chan struct{}) error {
 		}
 		// The priority lane goes first, ahead of this and every queued key.
 		c.drainPriority()
-		updates.WithLabelValues(queueItemKind(key)).Inc()
+		countUpdate(key)
 		st := c.syncTracked(key)
 		// c.logger.Log("sync", key, "result", st)
 		switch st {

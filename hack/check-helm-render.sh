@@ -97,10 +97,22 @@ else
 	fail=1
 fi
 
+refuse "PrometheusRule: no load-balancing alerts by default" "PurelbAllocatorDown" "$out"
+out=$(render prometheusrules-lbnodeagent.yaml "${rules[@]}" --namespace purelb-system --set Prometheus.lbnodeagent.prometheusRules.loadBalancingAlerts=true)
+expect "PrometheusRule: load-balancing alerts render with no user rules" "alert: PurelbAllocatorDown" "$out"
+lb_rules() { sed -n '/- alert: PurelbAllocatorDown/,$p'; }
+if diff <(echo "$out" | lb_rules) <(lb_rules <monitoring/prometheusrules-load-balancing.yaml) >/dev/null; then
+	echo "ok   PrometheusRule: Helm and monitoring/prometheusrules-load-balancing.yaml rules are identical"
+else
+	echo "FAIL PrometheusRule: Helm and monitoring/ load-balancing rules differ:" >&2
+	diff <(echo "$out" | lb_rules) <(lb_rules <monitoring/prometheusrules-load-balancing.yaml) >&2 || true
+	fail=1
+fi
+
 # The shipped rules are valid Prometheus rules. CI installs promtool; a
 # checkout without it only renders them.
 if command -v promtool >/dev/null; then
-	for f in monitoring/prometheusrules-address-guard.yaml monitoring/prometheusrules-egress.yaml; do
+	for f in monitoring/prometheusrules-address-guard.yaml monitoring/prometheusrules-egress.yaml monitoring/prometheusrules-load-balancing.yaml; do
 		if sed -n '/^spec:/,$p' "$f" | sed '1d; s/^  //' | promtool check rules >/dev/null 2>&1; then
 			echo "ok   promtool: $f"
 		else

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
 	ptu "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,7 +43,7 @@ import (
 // routes), and the dummy interface; it skips without CAP_SYS_ADMIN unless
 // PURELB_NETNS_TESTS=required. The announcer's netlink calls run on this
 // thread, so they stay in the namespace; GARP is off, since its sequence
-// runs on another thread.
+// runs on another thread, and so is the IPv4 conflict probe.
 func placeSandbox(t *testing.T) (*announcer, netlink.Link, netlink.Link) {
 	t.Helper()
 	runtime.LockOSThread()
@@ -79,8 +80,20 @@ func placeSandbox(t *testing.T) (*announcer, netlink.Link, netlink.Link) {
 	dummy, err := addDummyInterface("kube-lb0")
 	require.NoError(t, err)
 	a := &announcer{logger: log.NewNopLogger(), myNode: "n1"}
+	a.probe = func(string, net.IP) (net.HardwareAddr, error) { return nil, nil }
 	a.cfg.Store(&announcerConfig{spec: &purelbv2.LBNodeAgentLocalSpec{DummyInterface: "kube-lb0"}, dummyInt: dummy})
 	return a, eth1, dummy
+}
+
+// vipNet is ip with a bits-long mask of its own family: an IPv4 address
+// with a 128-bit mask is added as a /0, whose first address takes the
+// rest as secondaries, and deleting it deletes them unless the link
+// promotes secondaries.
+func vipNet(ip net.IP, bits int) net.IPNet {
+	if ip.To4() != nil {
+		return net.IPNet{IP: ip, Mask: net.CIDRMask(bits, 32)}
+	}
+	return net.IPNet{IP: ip, Mask: net.CIDRMask(bits, 128)}
 }
 
 // addrOn is ip's address on link, nil if it has none.
@@ -226,10 +239,15 @@ func TestNetnsExternalRemote(t *testing.T) {
 
 	svc := &v1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "web",
 		Annotations: map[string]string{purelbv2.PoolAnnotation: "ipam"}}}
+	remote := func() [2]float64 {
+		return [2]float64{ptu.ToFloat64(remoteAddresses.WithLabelValues("ipv4")), ptu.ToFloat64(remoteAddresses.WithLabelValues("ipv6"))}
+	}
+	before := remote()
 	for ip, ones := range map[string]int{"198.51.100.5": 32, "2001:db8:99::5": 128} {
 		lbIP := net.ParseIP(ip)
 		assert.True(t, a.isRemote(cfg, svc, lbIP))
 		require.NoError(t, a.announceRemote(cfg, svc, nil, lbIP))
+		require.NoError(t, a.announceRemote(cfg, svc, nil, lbIP)) // a second sync
 		got := addrOn(t, dummy, ip)
 		require.NotNil(t, got, ip)
 		n, _ := got.Mask.Size()
@@ -239,6 +257,12 @@ func TestNetnsExternalRemote(t *testing.T) {
 	}
 	assert.NotZero(t, addrOn(t, dummy, "2001:db8:99::5").Flags&unix.IFA_F_DEPRECATED, "never a source")
 	assert.Empty(t, a.slots, "a remote address gets no announcing-* entry")
+	// Counted once per address by family, with no announced series.
+	assert.Equal(t, [2]float64{before[0] + 1, before[1] + 1}, remote())
+	for _, ip := range []string{"198.51.100.5", "2001:db8:99::5"} {
+		assert.False(t, announcing.Delete(prometheus.Labels{"service": "default/web", "node": "n1", "ip": ip}),
+			"announced is for local pools: %s", ip)
+	}
 
 	local := svc.DeepCopy()
 	local.Annotations[purelbv2.PoolAnnotation] = "ipam-local"
@@ -249,4 +273,5 @@ func TestNetnsExternalRemote(t *testing.T) {
 		require.NoError(t, a.deleteAddress("default/web", "test", net.ParseIP(ip)))
 		assert.Nil(t, addrOn(t, dummy, ip), "withdrawn")
 	}
+	assert.Equal(t, before, remote(), "not counted once withdrawn")
 }

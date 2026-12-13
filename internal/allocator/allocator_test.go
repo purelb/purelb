@@ -708,13 +708,13 @@ func TestPoolMetrics(t *testing.T) {
 	}
 
 	// The "test" pool contains one range: 1.2.3.4/30
-	assert.Equal(t, 4.0, ptu.ToFloat64(poolCapacity.WithLabelValues("test")), "stats.poolCapacity invalid")
+	assert.Equal(t, 4.0, ptu.ToFloat64(poolCapacity.WithLabelValues("test", "ipv4")), "stats.poolCapacity invalid")
 
 	for _, test := range tests {
 		service := service(test.svc, test.ports, test.sharingKey)
 		if test.ip == "" {
 			alloc.Unassign(pools, namespacedName(&service), "")
-			assert.Equal(t, test.ipsInUse, ptu.ToFloat64(poolActive.WithLabelValues(testSG.ObjectMeta.Name)), "incorrect pool active IP count after unassign")
+			assert.Equal(t, test.ipsInUse, ptu.ToFloat64(poolActive.WithLabelValues(testSG.Name, "ipv4")), "incorrect pool active IP count after unassign")
 			continue
 		}
 
@@ -722,7 +722,7 @@ func TestPoolMetrics(t *testing.T) {
 		err := alloc.Allocate(st, &service)
 		assert.Nil(t, err, "%q: Assign(%q, %q)", test.desc, test.svc, test.ip)
 		assert.Equal(t, testSG.ObjectMeta.Name, service.Annotations[purelbv2.PoolAnnotation], "incorrect pool assigned")
-		assert.Equal(t, test.ipsInUse, ptu.ToFloat64(poolActive.WithLabelValues(testSG.ObjectMeta.Name)), "incorrect pool active IP count after allocation")
+		assert.Equal(t, test.ipsInUse, ptu.ToFloat64(poolActive.WithLabelValues(testSG.Name, "ipv4")), "incorrect pool active IP count after allocation")
 	}
 }
 

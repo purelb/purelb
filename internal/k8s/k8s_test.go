@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -518,4 +519,11 @@ func TestPriorityLane(t *testing.T) {
 	c.drainPriority()
 	assert.Equal(t, SyncStateSuccess, c.sync(key))
 	assert.Equal(t, []string{"claim", "ordinary", "claim"}, eg.order)
+
+	// A wake is not an update: drainPriority counted the keys it synced.
+	before := testutil.ToFloat64(updates.WithLabelValues("egress"))
+	countUpdate(priorityWake{})
+	assert.Equal(t, before, testutil.ToFloat64(updates.WithLabelValues("egress")))
+	countUpdate(egressKey("ordinary"))
+	assert.Equal(t, before+1, testutil.ToFloat64(updates.WithLabelValues("egress")))
 }

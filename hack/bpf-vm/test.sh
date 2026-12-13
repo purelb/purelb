@@ -55,7 +55,7 @@ bpf,net_admin,sys_admin /t/bpfpin.test -test.v
 bpf,net_admin /t/datapath.test -test.v -test.skip ^TestNetns
 bpf,net_admin,sys_admin,net_raw /t/datapath.test -test.v -test.run ^TestNetns
 bpf,net_admin,sys_admin,net_raw /t/agent.test -test.v -test.run ^TestNetns
-net_admin,sys_admin /t/local.test -test.v -test.run ^TestNetns
+net_admin,sys_admin,net_raw /t/local.test -test.v -test.run ^TestNetns
 CMDS
 
 failed=()

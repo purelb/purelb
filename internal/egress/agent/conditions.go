@@ -60,19 +60,27 @@ type dpHealth struct {
 	// markConflict names the other rules using the mark byte (D18);
 	// ebpf: the node runs the eBPF pod stage.
 	ebpf bool
-	// forwardBlocked are the families whose flows don't reach their SNAT
-	// (D25).
+	// forwardBlocked names what is blocked (D25): addresses on the
+	// netfilter stage, families on the eBPF stage.
 	markConflict   string
 	forwardBlocked []string
 	// nodeLimit: this node is past the Nodes egress spans (dpState).
 	nodeLimit string
 }
 
+func fwdNames(ks []fwdKey) []string {
+	var out []string
+	for _, k := range ks {
+		out = append(out, k.String())
+	}
+	return out
+}
+
 // health builds the datapath's health from its last apply. Datapath
 // goroutine only.
 func health(st *dpState, w dpWant, err error) *dpHealth {
 	h := &dpHealth{encryption: st.encryption, podFaults: maps.Clone(st.podFaults),
-		markConflict: st.markConflict, forwardBlocked: slices.Clone(st.forwardBlocked), ebpf: st.ebpf,
+		markConflict: st.markConflict, forwardBlocked: fwdNames(st.forwardBlocked), ebpf: st.ebpf,
 		nodeLimit: st.nodeLimit}
 	if err != nil {
 		h.applyErr = err.Error()

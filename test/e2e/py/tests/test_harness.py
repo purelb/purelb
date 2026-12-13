@@ -285,7 +285,7 @@ def test_pod_resolution_is_exact(cluster):
 
 def test_allocator_metrics_scrape(cluster, allocator_metrics):
     snap = allocator_metrics()
-    assert snap.get("purelb_k8s_client_config_loaded_bool") is not None, (
+    assert snap.get("purelb_k8s_client_config_loaded") is not None, (
         "allocator exports no config_loaded metric; is this really PureLB?"
     )
     # k8s_client_updates_total should have incremented during startup (config delivery)

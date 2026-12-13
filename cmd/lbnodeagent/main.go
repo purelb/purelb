@@ -53,7 +53,7 @@ import (
 
 // selectorState reports which interface-selector state this node is
 // in: 1 for the active state, 0 for the others. The four states are
-// otherwise indistinguishable from the outside (config_loaded_bool
+// otherwise indistinguishable from the outside (config_loaded
 // keeps reporting the previous good config during an invalid-config
 // outage).
 var selectorState = prometheus.NewGaugeVec(prometheus.GaugeOpts{

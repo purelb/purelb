@@ -22,12 +22,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
@@ -217,6 +220,24 @@ func TestServeMuxEndpoints(t *testing.T) {
 	code, body = get("/metrics")
 	assert.Equal(t, http.StatusOK, code)
 	assert.Contains(t, body, "purelb_", "the PureLB metrics are on the same listener")
+
+	// A collector that emits the same series twice costs that metric, not
+	// the whole scrape.
+	dup := dupCollector{prometheus.NewDesc("purelb_test_duplicate", "test", nil, nil)}
+	require.NoError(t, prometheus.Register(dup))
+	defer prometheus.Unregister(dup)
+	code, body = get("/metrics")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Contains(t, body, "purelb_k8s_client_config_loaded", "the other metrics are still served")
+}
+
+// dupCollector emits its one series twice.
+type dupCollector struct{ d *prometheus.Desc }
+
+func (c dupCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.d }
+func (c dupCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(c.d, prometheus.GaugeValue, 1)
+	ch <- prometheus.MustNewConstMetric(c.d, prometheus.GaugeValue, 1)
 }
 
 // TestServeMuxOverIPv6 proves the probe endpoints answer over IPv6, not
@@ -416,4 +437,24 @@ func TestCloseConnections(t *testing.T) {
 	}
 	assert.Less(t, time.Since(start), 5*time.Second, "at once, not at the 10 s deadline")
 	assert.Equal(t, int32(4), hung.Load(), "each request dialled again")
+}
+
+// A named work queue reports through the metrics provider set in init, and
+// build_info names the Go release.
+func TestQueueAndBuildMetrics(t *testing.T) {
+	q := workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-queue"})
+	defer q.ShutDown()
+	q.Add("a")
+	q.Add("b")
+	assert.Equal(t, 2.0, testutil.ToFloat64(wqAdds.WithLabelValues("test-queue")))
+	assert.Equal(t, 2.0, testutil.ToFloat64(wqDepth.WithLabelValues("test-queue")))
+	item, _ := q.Get()
+	q.AddRateLimited(item)
+	q.Done(item)
+	assert.Equal(t, 1.0, testutil.ToFloat64(wqRetries.WithLabelValues("test-queue")))
+
+	assert.Equal(t, 1, testutil.CollectAndCount(buildInfo))
+	assert.Equal(t, 1.0, testutil.ToFloat64(buildInfo.WithLabelValues("", "", runtime.Version())),
+		"a test binary has no release or commit")
 }

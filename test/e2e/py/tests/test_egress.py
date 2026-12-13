@@ -1049,11 +1049,13 @@ def test_takeover_is_announced_on_the_wire(cluster: Cluster, node_ips: Dict[str,
     assert moving, "the holder held something to move"
 
 
-def test_blocked_tunnel_port_is_reported(cluster: Cluster, node_ips: Dict[str, str], env: Env) -> None:
+def test_blocked_tunnel_port_is_reported(cluster: Cluster, node_ips: Dict[str, str], env: Env, agent_metrics) -> None:
     """A firewall dropping the tunnel port on one node: that node reports
-    ForwardPath=False TunnelPortBlocked, its peers report it unreachable,
-    and a policy it serves is not DatapathCompatible; all clear once the
-    rule goes."""
+    ForwardPath=False TunnelPortBlocked, its peers report it unreachable
+    (purelb_egress_tunnel_peer_unreachable names it), and a policy it
+    serves is not DatapathCompatible; all clear once the rule goes. Then
+    one dropping only large ICMP echoes: its peers count path MTU probe
+    failures and log them, and still report it reachable."""
     node = sorted(node_ips)[-1]
     peer = sorted(node_ips)[0]
     ip = node_ips[node]
@@ -1067,12 +1069,35 @@ def test_blocked_tunnel_port_is_reported(cluster: Cluster, node_ips: Dict[str, s
                    f"{peer} reporting {node} unreachable")
         wait_until(lambda: policy_condition(cluster, "routed", "DatapathCompatible") == ("False", "TunnelPortBlocked"),
                    timeout=60, description="the routed policy not DatapathCompatible")
+        m = agent_metrics(peer)
+        assert m.counter("purelb_egress_tunnel_peer_unreachable", peer=node) >= 1, f"{peer} names {node} unreachable"
+        assert m.value("purelb_egress_tunnel_peers_down") >= 1
     finally:
         ssh(ip, "sudo nft delete table inet purelb_e2e_block", check=False)
     wait_nodes(cluster, lambda: node_condition(cluster, node, "ForwardPath")[0] == "True" and
                node_condition(cluster, peer, "TunnelPeersReachable")[0] == "True", 150, "the conditions clear")
     wait_until(lambda: policy_condition(cluster, "routed", "DatapathCompatible")[0] == "True", timeout=60,
                description="the policy compatible again")
+    wait_until(lambda: agent_metrics(peer).counter("purelb_egress_tunnel_peer_unreachable", peer=node) == 0, timeout=30,
+               description=f"{peer}'s series for {node} gone")
+
+    # The path MTU probe: small echoes pass, full-size ones don't.
+    before = agent_metrics(peer).counter("purelb_egress_tunnel_mtu_probe_failures_total")
+    since = utcnow()
+    ssh(ip, "sudo nft add table inet purelb_e2e_mtu && "
+            "sudo nft 'add chain inet purelb_e2e_mtu in { type filter hook input priority 0; policy accept; }' && "
+            "sudo nft add rule inet purelb_e2e_mtu in icmp type echo-request meta length '>' 1000 drop && "
+            "sudo nft add rule inet purelb_e2e_mtu in icmpv6 type echo-request meta length '>' 1000 drop")
+    try:
+        wait_until(lambda: agent_metrics(peer).counter("purelb_egress_tunnel_mtu_probe_failures_total") >= before + 2,
+                   timeout=60, description=f"{peer} counting MTU probe failures to {node}")
+        assert f'"peer":"{node}"' in [ln for ln in agent_log(cluster, peer, since).splitlines()
+                                      if "not one as large as the route to it carries" in ln][0]
+        assert node_condition(cluster, peer, "TunnelPeersReachable")[0] == "True", "never marked down"
+    finally:
+        ssh(ip, "sudo nft delete table inet purelb_e2e_mtu", check=False)
+    wait_until(lambda: "answers full-size echoes again" in agent_log(cluster, peer, since), timeout=60,
+               description=f"{peer} seeing full-size echoes answered")
 
 
 def test_duplicate_address_is_reported_not_fought(cluster: Cluster, node_ips: Dict[str, str], topo: topology.Topology,
@@ -1191,6 +1216,11 @@ def test_pod_traffic_leaves_from_its_slice(cluster: Cluster, router: Router, env
             assert trace["address"] == addr and trace["winner"].endswith(f"{NS}/{pol}"), trace
             assert trace["route"] == ("direct" if node in trace["holders"] else "tunnel"), trace
             assert trace["live"][0]["traffic"]["outPod"]["packets"] >= 1, trace
+            if node not in trace["holders"]:
+                # Only the roles the node has: it doesn't announce addr.
+                m = agent_metrics(node)
+                assert all(m.get("purelb_egress_packets_total", direction=d, ip=addr, role="announcer") is None
+                           for d in ("out", "return")), f"{node} has announcer series for {addr}, which it doesn't announce"
         dump = guard.plugin_json(kube_context, "egress", "dump", "--node", node)[0]
         assert dump["datapath"]["pinned"], dump
         assert {a for _, a, _ in cases} <= {a["address"] for a in dump["datapath"]["addresses"]}, dump
@@ -1655,8 +1685,11 @@ def test_flows_into_a_selected_pod_keep_their_addresses(cluster: Cluster, node_i
         wait_until(lambda: running(cluster, NS, name), timeout=180, description=f"{name} running")
         ports = {p.name: p.node_port for p in svc.spec.ports}
         hosts = [node_ips[node]]
-        # The node's own: it may hold the egress addresses too.
-        v6 = next((a for a in ssh(node_ips[node], "ip -6 -o addr show scope global | awk '{print $4}' | cut -d/ -f1",
+        # The node's own: it may hold the egress addresses too. PureLB adds
+        # its addresses deprecated, and the address guard drops a NodePort
+        # on another Service's VIP or another policy's egress address.
+        v6 = next((a for a in ssh(node_ips[node],
+                                  "ip -6 -o addr show scope global -deprecated | awk '{print $4}' | cut -d/ -f1",
                                   check=False).split() if a not in (env.v6, env.r6)), "")
         if v6 and any(":" in ip for ip in (svc.spec.cluster_ips or [])):
             hosts.append(v6)
@@ -2368,7 +2401,8 @@ def test_mark_byte_moves_off_a_used_byte(cluster: Cluster, node_ips: Dict[str, s
 
 def test_forward_blocked_is_reported(cluster: Cluster, node_ips: Dict[str, str], env: Env, agent_metrics) -> None:
     """A forward filter on the pod's node dropping the pod's flows: the
-    node reports ForwardPath=False ForwardBlocked for both families, the
+    node reports ForwardPath=False ForwardBlocked for both of the routed
+    policy's addresses, and only those, the
     policy is not DatapathCompatible; all clear once the filter goes
     (D25). Netfilter stage only: the eBPF stage's traffic never meets one
     (its own check is TestNetnsEBPFUpkeep)."""
@@ -2391,10 +2425,12 @@ def test_forward_blocked_is_reported(cluster: Cluster, node_ips: Dict[str, str],
             f"sudo nft add rule inet purelb_e2e_fwd f ip6 saddr {p6} drop")
     try:
         wait_nodes(cluster, lambda: node_condition(cluster, node, "ForwardPath")[1] == "ForwardBlocked" and
-                   "IPv4, IPv6" in node_condition(cluster, node, "ForwardPath")[2], 240, f"{node} reporting ForwardBlocked")
+                   all(a in node_condition(cluster, node, "ForwardPath")[2] for a in (env.r4, env.r6)), 240,
+                   f"{node} reporting ForwardBlocked")
         m = agent_metrics(node)
-        assert m.get("purelb_egress_forward_blocked", family="ipv4") == 1
-        assert m.get("purelb_egress_forward_blocked", family="ipv6") == 1
+        assert m.get("purelb_egress_forward_blocked", family="ipv4", ip=env.r4) == 1
+        assert m.get("purelb_egress_forward_blocked", family="ipv6", ip=env.r6) == 1
+        assert m.counter("purelb_egress_forward_blocked") == 2, "only the addresses whose flows were dropped"
         wait_until(lambda: policy_condition(cluster, "routed", "DatapathCompatible") == ("False", "ForwardBlocked"),
                    timeout=60, description="the routed policy not DatapathCompatible")
         assert "ForwardBlocked: pods' new egress flows" in agent_log(cluster, node, since)
@@ -2403,8 +2439,8 @@ def test_forward_blocked_is_reported(cluster: Cluster, node_ips: Dict[str, str],
     try:
         wait_nodes(cluster, lambda: node_condition(cluster, node, "ForwardPath")[0] == "True", 120, "ForwardBlocked cleared")
         m = agent_metrics(node)
-        assert m.get("purelb_egress_forward_blocked", family="ipv4") == 0
-        assert m.get("purelb_egress_forward_blocked", family="ipv6") == 0
+        assert m.get("purelb_egress_forward_blocked", family="ipv4", ip=env.r4) == 0
+        assert m.get("purelb_egress_forward_blocked", family="ipv6", ip=env.r6) == 0
         assert "ForwardBlocked cleared" in agent_log(cluster, node, since)
         wait_until(lambda: policy_condition(cluster, "routed", "DatapathCompatible")[0] == "True", timeout=60,
                    description="the policy compatible again")
@@ -4290,13 +4326,15 @@ def test_flows_survive_a_rolling_update(cluster: Cluster, node_ips: Dict[str, st
 
 
 def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dict[str, str], router: Router,
-                                                 env: Env) -> None:
+                                                 env: Env, prometheus: metrics.Prometheus | None) -> None:
     """The allocator stopped (scaled to 0) under a load: the flows keep
     leaving from their slices and no address moves. A FailClosed pod on a
     node with no Active slice of its address starts held (its node's claim
     waits for the allocator, D17): none of its traffic reaches the router,
     and the agent logs the hold. Once the allocator is back its traffic
-    leaves from the address."""
+    leaves from the address. With the prometheus capability, Prometheus
+    sees the allocator down (no up target, PurelbAllocatorDown pending or
+    firing) while it is stopped, and up again, the alert gone, after."""
     pod = client_pod(cluster)
     target = next((n for n in sorted(node_ips) if n != pod.spec.node_name and not node_slice(cluster, n, env.r4)), None)
     assert target, f"every node has an Active slice of {env.r4}: {[node_slice(cluster, n, env.r4) for n in node_ips]}"
@@ -4318,7 +4356,11 @@ def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dic
         with router.capture("any", talk_filter(router, env.routed_dst4), seconds=400) as held:
             talker(cluster, name, NS, target, env.routed_dst4, {"app": "egress-e2e"})
             wait_until(lambda: running(cluster, NS, name), timeout=120, description=f"{name} running, held")
-            time.sleep(30)
+            settle = time.monotonic() + 30
+            if prometheus:
+                wait_until(lambda: allocator_seen_down(prometheus), timeout=180,
+                           description="Prometheus seeing the allocator down, PurelbAllocatorDown pending")
+            time.sleep(max(0.0, settle - time.monotonic()))
             assert not node_slice(cluster, target, env.r4), f"{target} got a slice of {env.r4} with no allocator"
             assert {a: announcers(cluster, a) for a in addrs} == before, "an address moved with the allocator down"
         hold = [ln for ln in agent_log(cluster, target, added).splitlines()
@@ -4334,6 +4376,9 @@ def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dic
             p = running(cluster, NS, name)
             time.sleep(10)
         res = load()
+        if prometheus:
+            wait_until(lambda: allocator_seen_up(prometheus), timeout=240,
+                       description="Prometheus seeing the allocator up, PurelbAllocatorDown gone")
     finally:
         if scaled:
             cluster.apps.patch_namespaced_deployment_scale("allocator", ns, {"spec": {"replicas": replicas}})
@@ -4348,6 +4393,19 @@ def test_flows_and_holders_outlive_the_allocator(cluster: Cluster, node_ips: Dic
     alloc = cluster.pods(ns, "component=allocator")[0]
     assert "egress informers synced" in cluster.pod_logs(ns, alloc.metadata.name, back, "allocator"), \
         "the allocator didn't log egress starting again"
+
+
+def allocator_seen_down(prom: metrics.Prometheus) -> bool:
+    """No allocator target is up, and PurelbAllocatorDown is pending (its
+    for: is longer than a flow) or firing."""
+    alerts = prom.query('ALERTS{alertname="PurelbAllocatorDown"}')
+    return not prom.query('up{container="allocator"} == 1') and \
+        any(labels.get("alertstate") in ("pending", "firing") for labels, _ in alerts)
+
+
+def allocator_seen_up(prom: metrics.Prometheus) -> bool:
+    return bool(prom.query('up{container="allocator"} == 1')) and \
+        not prom.query('ALERTS{alertname="PurelbAllocatorDown"}')
 
 
 def test_a_cni_restart_keeps_flows_and_the_chain(cluster: Cluster, node_ips: Dict[str, str], router: Router,

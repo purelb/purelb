@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -63,9 +64,17 @@ var (
 	configLoaded = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: purelbv2.MetricsNamespace,
 		Subsystem: subsystem,
-		Name:      "config_loaded_bool",
+		Name:      "config_loaded",
 		Help:      "1 if the PureLB configuration was successfully loaded at least once.",
 	})
+
+	// buildInfo is always 1; its labels say what this binary is, so a
+	// dashboard or alert can tell which nodes run which release.
+	buildInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: purelbv2.MetricsNamespace,
+		Name:      "build_info",
+		Help:      "Always 1. release is the image tag the binary was built as, commit its git commit, goversion the Go release that built it.",
+	}, []string{"release", "commit", "goversion"})
 )
 
 func init() {
@@ -73,6 +82,8 @@ func init() {
 	prometheus.MustRegister(updateErrors)
 	prometheus.MustRegister(configLoaded)
 	prometheus.MustRegister(crdStale)
+	prometheus.MustRegister(buildInfo)
+	buildInfo.WithLabelValues(logging.Release(), logging.Commit(), runtime.Version()).Set(1)
 }
 
 // metricsAddr joins host and port into a listen address. An IPv6 host
@@ -242,7 +253,10 @@ func localAddrs() (map[netip.Addr]bool, error) {
 // routing twice in one process.
 func serveMux(logger log.Logger, health *Client) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	// ContinueOnError: a collector that fails, or a duplicate series,
+	// drops what it affects instead of failing the whole scrape with a 500.
+	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(prometheus.DefaultRegisterer,
+		promhttp.HandlerFor(prometheus.DefaultGatherer, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})))
 	// Liveness failures are logged at Info: they are rare and a restart
 	// follows, so the reason belongs in the log the operator reads after
 	// it. Readiness can stay false for as long as the cause lasts, so it

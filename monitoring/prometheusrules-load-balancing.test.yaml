@@ -1,0 +1,670 @@
+# promtool unit tests of prometheusrules-load-balancing.yaml: every alert, run by
+# hack/check-helm-render.sh as "promtool test rules" when promtool is there
+# (rule_files names the rules it extracts from the PrometheusRule).
+rule_files:
+- prometheusrules-load-balancing.rules.yaml
+evaluation_interval: 1m
+tests:
+# The allocator stops answering scrapes: down after 5m.
+- interval: 1m
+  input_series:
+  - series: up{container="allocator", instance="10.0.0.9:7472", job="allocator"}
+    values: 1x2 0x8
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbAllocatorDown
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: PurelbAllocatorDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: No allocator is up to be scraped. New LoadBalancer Services get no address, and released addresses aren't returned to their pools. Addresses already given out keep working.
+        query: up{container="allocator"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelballocatordown
+        summary: The PureLB allocator is down
+# No allocator is scraped at all: the same alert.
+- interval: 1m
+  input_series:
+  - series: up{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbAllocatorDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: No allocator is up to be scraped. New LoadBalancer Services get no address, and released addresses aren't returned to their pools. Addresses already given out keep working.
+        query: up{container="allocator"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelballocatordown
+        summary: The PureLB allocator is down
+# One agent down while another is up: that node only, and not "absent".
+- interval: 1m
+  input_series:
+  - series: up{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x2 0x8
+  - series: up{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbLBNodeAgentDown
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: PurelbLBNodeAgentDown
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: Prometheus can't scrape lbnodeagent on n1. Once its Lease lapses, other nodes take over its local addresses; its BGP routes go with its k8gobgp.
+        query: up{container="lbnodeagent"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelblbnodeagentdown
+        summary: The PureLB agent on n1 is down
+  - eval_time: 9m
+    alertname: PurelbLBNodeAgentsAbsent
+    exp_alerts: []
+# Every agent down.
+- interval: 1m
+  input_series:
+  - series: up{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x2 0x8
+  - series: up{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2"}
+    values: 1x2 0x8
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: PurelbLBNodeAgentsAbsent
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: No lbnodeagent is up to be scraped. Local addresses are announced by nobody once the Leases lapse.
+        query: up{container="lbnodeagent"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelblbnodeagentsabsent
+        summary: No PureLB agent is up
+# A PureLB DaemonSet pod unavailable for 10m; other DaemonSets ignored.
+- interval: 1m
+  input_series:
+  - series: kube_daemonset_status_number_unavailable{daemonset="lbnodeagent", namespace="purelb-system"}
+    values: 0x2 1x12
+  - series: kube_daemonset_status_number_unavailable{daemonset="purelb-cni", namespace="purelb-system"}
+    values: '0x14'
+  - series: kube_daemonset_status_number_unavailable{daemonset="kube-proxy", namespace="kube-system"}
+    values: 1x14
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: PurelbDaemonSetUnavailable
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: PurelbDaemonSetUnavailable
+    exp_alerts:
+    - exp_labels:
+        daemonset: lbnodeagent
+        namespace: purelb-system
+        severity: warning
+      exp_annotations:
+        description: '1 node(s) should run lbnodeagent and have no available pod of it: pending, crash-looping or failing its probes. A pod that never started has no metrics, so only this alert sees it.'
+        query: kube_daemonset_status_number_unavailable{daemonset=~"lbnodeagent|purelb-cni"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbdaemonsetunavailable
+        summary: 1 lbnodeagent pod(s) are not available
+# k8gobgp stops answering on one node.
+- interval: 1m
+  input_series:
+  - series: up{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1"}
+    values: 1x2 0x8
+  - series: up{container="k8gobgp", instance="n2:7475", job="k8gobgp", node="n2"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbK8gobgpDown
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: PurelbK8gobgpDown
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7475
+        job: k8gobgp
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: Prometheus can't scrape k8gobgp (n1:7475) on n1. If gobgpd is down, the node advertises no routes.
+        query: up{container="k8gobgp"}
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpdown
+        summary: k8gobgp on n1 is down
+# IPv4 full while IPv6 has room; an empty pool is never "exhausted".
+- interval: 1m
+  input_series:
+  - series: purelb_address_pool_size{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="p", family="ipv4"}
+    values: 4x10
+  - series: purelb_address_pool_addresses_in_use{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="p", family="ipv4"}
+    values: 3x2 4x8
+  - series: purelb_address_pool_size{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="p", family="ipv6"}
+    values: 65536x10
+  - series: purelb_address_pool_addresses_in_use{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="p", family="ipv6"}
+    values: 1x10
+  - series: purelb_address_pool_size{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="e", family="ipv4"}
+    values: '0x10'
+  - series: purelb_address_pool_addresses_in_use{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="e", family="ipv4"}
+    values: '0x10'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbPoolExhausted
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: PurelbPoolExhausted
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        pool: p
+        family: ipv4
+        severity: warning
+      exp_annotations:
+        description: Every ipv4 address of pool p is in use. The next Service asking it for one gets none.
+        query: purelb_address_pool_addresses_in_use / purelb_address_pool_size
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbpoolexhausted
+        summary: Pool p has no free ipv4 address
+# A rejection in a series that appears at 1 fires; the zero pre-initialized series never does; it clears after 10m.
+- interval: 1m
+  input_series:
+  - series: purelb_address_pool_allocation_rejected_total{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="<none>", reason="exhausted"}
+    values: '0x20'
+  - series: purelb_address_pool_allocation_rejected_total{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="p", reason="exhausted"}
+    values: _x5 1x15
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbAllocationRejected
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: PurelbAllocationRejected
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        pool: p
+        reason: exhausted
+        severity: warning
+      exp_annotations:
+        description: 'In the last 10 minutes the allocator refused a Service an address from pool p: exhausted. The Service waits without an address; its events say which.'
+        query: increase(purelb_address_pool_allocation_rejected_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelballocationrejected
+        summary: The allocator refused addresses from pool p (exhausted)
+  - eval_time: 17m
+    alertname: PurelbAllocationRejected
+    exp_alerts: []
+# A rejection counted on an existing series fires too.
+- interval: 1m
+  input_series:
+  - series: purelb_address_pool_allocation_rejected_total{container="allocator", instance="10.0.0.9:7472", job="allocator", pool="p", reason="port_conflict"}
+    values: 1x12 2x8
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: PurelbAllocationRejected
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: PurelbAllocationRejected
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        pool: p
+        reason: port_conflict
+        severity: warning
+      exp_annotations:
+        description: 'In the last 10 minutes the allocator refused a Service an address from pool p: port_conflict. The Service waits without an address; its events say which.'
+        query: increase(purelb_address_pool_allocation_rejected_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelballocationrejected
+        summary: The allocator refused addresses from pool p (port_conflict)
+# One node loses its Lease: that node, and not "no healthy Lease".
+- interval: 1m
+  input_series:
+  - series: purelb_election_lease_healthy{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x2 0x8
+  - series: purelb_election_lease_healthy{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: PurelbLeaseUnhealthy
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: PurelbLeaseUnhealthy
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: n1 can't renew its election Lease, so the other nodes take over its local addresses.
+        query: purelb_election_lease_healthy
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbleaseunhealthy
+        summary: The election Lease of n1 isn't being renewed
+  - eval_time: 5m
+    alertname: PurelbNoHealthyLease
+    exp_alerts: []
+# Every Lease unhealthy.
+- interval: 1m
+  input_series:
+  - series: purelb_election_lease_healthy{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 1x2 0x8
+  - series: purelb_election_lease_healthy{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2"}
+    values: 1x2 0x8
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: PurelbNoHealthyLease
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: Every agent reports its Lease unhealthy, so no node wins an election and local addresses go unannounced.
+        query: purelb_election_lease_healthy
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbnohealthylease
+        summary: No PureLB node has a healthy election Lease
+# A session leaves Established; one shut down on purpose is not an alert; another node keeps one up.
+- interval: 1m
+  input_series:
+  - series: bgp_peer_state{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="10.0.0.1", session_state="SESSION_STATE_ESTABLISHED", admin_state="ADMIN_STATE_UP"}
+    values: 1x2 _x8
+  - series: bgp_peer_state{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="10.0.0.1", session_state="SESSION_STATE_ACTIVE", admin_state="ADMIN_STATE_UP"}
+    values: _x2 1x8
+  - series: bgp_peer_state{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="fd00::1", session_state="SESSION_STATE_IDLE", admin_state="ADMIN_STATE_DOWN"}
+    values: 1x10
+  - series: bgp_peer_state{container="k8gobgp", instance="n2:7475", job="k8gobgp", node="n2", peer="10.0.0.1", session_state="SESSION_STATE_ESTABLISHED", admin_state="ADMIN_STATE_UP"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: PurelbBGPSessionDown
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: PurelbBGPSessionDown
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7475
+        job: k8gobgp
+        node: n1
+        peer: 10.0.0.1
+        session_state: SESSION_STATE_ACTIVE
+        admin_state: ADMIN_STATE_UP
+        severity: warning
+      exp_annotations:
+        description: 'n1''s session to 10.0.0.1 is SESSION_STATE_ACTIVE: the peer gets no routes from this node.'
+        query: bgp_peer_state
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbbgpsessiondown
+        summary: BGP session from n1 to 10.0.0.1 is down
+  - eval_time: 5m
+    alertname: PurelbBGPAllSessionsDown
+    exp_alerts: []
+# No session established anywhere (IPv4 and IPv6 peers).
+- interval: 1m
+  input_series:
+  - series: bgp_peer_state{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="10.0.0.1", session_state="SESSION_STATE_ACTIVE", admin_state="ADMIN_STATE_UP"}
+    values: 1x10
+  - series: bgp_peer_state{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="fd00::1", session_state="SESSION_STATE_CONNECT", admin_state="ADMIN_STATE_UP"}
+    values: 1x10
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: PurelbBGPAllSessionsDown
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: PurelbBGPAllSessionsDown
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+      exp_annotations:
+        description: None of the 2 BGP sessions is established, so no remote-pool address is advertised by any node.
+        query: bgp_peer_state
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbbgpallsessionsdown
+        summary: No PureLB BGP session is established
+# BFD down where it is enabled; a BFD series for a peer without BFD enabled is ignored.
+- interval: 1m
+  input_series:
+  - series: bgp_peer_bfd_state{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="fd00::1", session_state="BFD_SESSION_STATE_DOWN", remote_session_state="BFD_SESSION_STATE_UP"}
+    values: 1x5
+  - series: bgp_peer_bfd_enabled{container="k8gobgp", instance="n1:7475", job="k8gobgp", node="n1", peer="fd00::1"}
+    values: 1x5
+  - series: bgp_peer_bfd_state{container="k8gobgp", instance="n2:7475", job="k8gobgp", node="n2", peer="10.0.0.1", session_state="BFD_SESSION_STATE_DOWN", remote_session_state="BFD_SESSION_STATE_UNKNOWN"}
+    values: 1x5
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: PurelbBFDSessionDown
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7475
+        job: k8gobgp
+        node: n1
+        peer: fd00::1
+        session_state: BFD_SESSION_STATE_DOWN
+        remote_session_state: BFD_SESSION_STATE_UP
+        severity: warning
+      exp_annotations:
+        description: The BFD session n1 runs with fd00::1 is BFD_SESSION_STATE_DOWN (the peer says BFD_SESSION_STATE_UP), so BGP drops the session.
+        query: bgp_peer_bfd_state
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbbfdsessiondown
+        summary: BFD from n1 to fd00::1 is down
+# k8gobgp could not apply its BGPConfig.
+- interval: 1m
+  input_series:
+  - series: k8gobgp_configuration_ready{container="k8gobgp", instance="n1:7473", job="k8gobgp", node="n1", name="bgp", namespace="purelb-system"}
+    values: '0x12'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: PurelbK8gobgpNotConfigured
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: PurelbK8gobgpNotConfigured
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7473
+        job: k8gobgp
+        node: n1
+        name: bgp
+        namespace: purelb-system
+        severity: warning
+      exp_annotations:
+        description: k8gobgp on n1 couldn't apply BGPConfig bgp, so gobgpd runs without it. The k8gobgp container's log says why.
+        query: k8gobgp_configuration_ready
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpnotconfigured
+        summary: k8gobgp on n1 hasn't applied BGPConfig bgp
+# k8gobgp loses gobgpd.
+- interval: 1m
+  input_series:
+  - series: k8gobgp_gobgpd_connection_status{container="k8gobgp", instance="n1:7473", job="k8gobgp", node="n1", exported_endpoint="unix:///var/run/gobgp/gobgp.sock"}
+    values: 1 0x4
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: PurelbK8gobgpDisconnected
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7473
+        job: k8gobgp
+        node: n1
+        exported_endpoint: unix:///var/run/gobgp/gobgp.sock
+        severity: warning
+      exp_annotations:
+        description: k8gobgp on n1 has lost its connection to gobgpd, so configuration changes don't reach BGP.
+        query: k8gobgp_gobgpd_connection_status
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpdisconnected
+        summary: k8gobgp on n1 can't reach gobgpd
+# gobgpd refuses a peer: a new series at 1.
+- interval: 1m
+  input_series:
+  - series: k8gobgp_peer_apply_errors_total{container="k8gobgp", instance="n1:7473", job="k8gobgp", node="n1", key="10.0.0.1", op="add"}
+    values: _x2 1x3
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: PurelbK8gobgpApplyErrors
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7473
+        job: k8gobgp
+        node: n1
+        key: 10.0.0.1
+        op: add
+        severity: warning
+      exp_annotations:
+        description: 'In the last 10 minutes k8gobgp on n1 failed to add BGP peer 10.0.0.1. gobgpd refused it, so it has no session and no bgp_peer_state series: PurelbBGPSessionDown can''t see it. The k8gobgp container''s log has the error.'
+        query: increase(k8gobgp_peer_apply_errors_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgpapplyerrors
+        summary: k8gobgp on n1 failed to add peer 10.0.0.1
+# A global setting waits for a restart.
+- interval: 1m
+  input_series:
+  - series: k8gobgp_global_restart_required{container="k8gobgp", instance="n1:7473", job="k8gobgp", node="n1", field="asn", name="bgp", namespace="purelb-system"}
+    values: 1x16
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: PurelbK8gobgpRestartRequired
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: PurelbK8gobgpRestartRequired
+    exp_alerts:
+    - exp_labels:
+        container: k8gobgp
+        instance: n1:7473
+        job: k8gobgp
+        node: n1
+        field: asn
+        name: bgp
+        namespace: purelb-system
+        severity: warning
+      exp_annotations:
+        description: BGPConfig bgp's global asn differs from what gobgpd on n1 runs. gobgpd takes it only at startup, so the node runs the old value until its lbnodeagent pod restarts.
+        query: k8gobgp_global_restart_required
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbk8gobgprestartrequired
+        summary: k8gobgp on n1 needs a restart to apply a BGP change
+# A GARP and an NA send failure; each clears 10m later.
+- interval: 1m
+  input_series:
+  - series: purelb_lbnodeagent_garp_errors_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 0x2 1x14
+  - series: purelb_lbnodeagent_na_errors_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 0x2 1x14
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbGARPErrors
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: n1 failed to send 1 gratuitous ARP(s) in 10 minutes. Neighbours keep a moved IPv4 address's old MAC until their ARP cache times out.
+        query: increase(purelb_lbnodeagent_garp_errors_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbgarperrors
+        summary: n1 failed to send gratuitous ARP
+  - eval_time: 4m
+    alertname: PurelbNAErrors
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: n1 failed to send 1 unsolicited neighbor advertisement(s) in 10 minutes. Neighbours keep a moved IPv6 address's old MAC until their neighbor cache times out.
+        query: increase(purelb_lbnodeagent_na_errors_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbnaerrors
+        summary: n1 failed to send neighbor advertisements
+  - eval_time: 15m
+    alertname: PurelbGARPErrors
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: PurelbNAErrors
+    exp_alerts: []
+# An IPv6 address fails DAD and an IPv4 one conflicts: both are new series at 1.
+- interval: 1m
+  input_series:
+  - series: purelb_lbnodeagent_address_dad_failures_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", ip="fd00::10"}
+    values: _x2 1x3
+  - series: purelb_lbnodeagent_address_conflicts_total{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2", ip="192.0.2.10"}
+    values: _x2 1x3
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: PurelbAddressDADFailed
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: PurelbAddressDADFailed
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        ip: fd00::10
+        severity: critical
+      exp_annotations:
+        description: 'fd00::10 failed duplicate address detection on n1: another host on the link has it. The node withdraws the address and retries; the Service is unreachable or reaches the other host until it''s freed.'
+        query: increase(purelb_lbnodeagent_address_dad_failures_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressdadfailed
+        summary: Another host has fd00::10 (n1 found it)
+  - eval_time: 3m
+    alertname: PurelbAddressConflict
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n2:7472
+        job: lbnodeagent
+        node: n2
+        ip: 192.0.2.10
+        severity: critical
+      exp_annotations:
+        description: 'Another host answered n2''s ARP probe for 192.0.2.10: two hosts have the address, and clients reach whichever their ARP cache names.'
+        query: increase(purelb_lbnodeagent_address_conflicts_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressconflict
+        summary: Another host has 192.0.2.10 (n2 found it)
+# A rejected configuration warns; a deselected node is information only.
+- interval: 1m
+  input_series:
+  - series: purelb_lbnodeagent_selector_state{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", state="invalid"}
+    values: 1x16
+  - series: purelb_lbnodeagent_selector_state{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", state="configured"}
+    values: '0x16'
+  - series: purelb_lbnodeagent_selector_state{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2", state="deselected"}
+    values: 1x16
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: PurelbSelectorInvalid
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        state: invalid
+        severity: warning
+      exp_annotations:
+        description: 'invalid: the node''s LBNodeAgent configuration was rejected; guardUnavailable: it asks for the address guard and the guard can''t run. The node''s events and the agent''s log say why.'
+        query: purelb_lbnodeagent_selector_state == 1
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbselectorinvalid
+        summary: The LBNodeAgent configuration of n1 is invalid
+  - eval_time: 16m
+    alertname: PurelbNodeDeselected
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n2:7472
+        job: lbnodeagent
+        node: n2
+        state: deselected
+        severity: info
+      exp_annotations:
+        description: n2 matches no LBNodeAgent's node selector, so it announces no addresses. Expected for nodes left out on purpose.
+        query: purelb_lbnodeagent_selector_state == 1
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbnodedeselected
+        summary: No LBNodeAgent selects n2
+# A stale CRD seen by several binaries is one alert.
+- interval: 1m
+  input_series:
+  - series: purelb_crd_stale{container="allocator", instance="10.0.0.9:7472", job="allocator", crd="servicegroups.purelb.io"}
+    values: 1x31
+  - series: purelb_crd_stale{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", crd="servicegroups.purelb.io"}
+    values: 1x31
+  - series: purelb_crd_stale{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", crd="lbnodeagents.purelb.io"}
+    values: '0x31'
+  alert_rule_test:
+  - eval_time: 29m
+    alertname: PurelbCRDStale
+    exp_alerts: []
+  - eval_time: 31m
+    alertname: PurelbCRDStale
+    exp_alerts:
+    - exp_labels:
+        crd: servicegroups.purelb.io
+        severity: warning
+      exp_annotations:
+        description: The installed servicegroups.purelb.io CRD isn't the one this release ships, so fields this release uses may be dropped by the API server.
+        query: purelb_crd_stale == 1
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbcrdstale
+        summary: The servicegroups.purelb.io CRD is from another PureLB release
+# Two nodes announce one address; one node announcing a shared address for two Services is fine.
+- interval: 1m
+  input_series:
+  - series: purelb_lbnodeagent_announced{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", ip="192.0.2.1", service="a/x"}
+    values: 1x3
+  - series: purelb_lbnodeagent_announced{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", ip="192.0.2.1", service="a/y"}
+    values: 1x3
+  - series: purelb_lbnodeagent_announced{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", ip="fd00::1", service="a/z"}
+    values: 1x3
+  - series: purelb_lbnodeagent_announced{container="lbnodeagent", instance="n2:7472", job="lbnodeagent", node="n2", ip="fd00::1", service="a/z"}
+    values: 1x3
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: PurelbAddressSplitBrain
+    exp_alerts:
+    - exp_labels:
+        ip: fd00::1
+        severity: critical
+      exp_annotations:
+        description: '2 nodes announce local address fd00::1 at once: clients reach whichever node their ARP or neighbor cache names, and connections break when it changes.'
+        query: purelb_lbnodeagent_announced
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddresssplitbrain
+        summary: fd00::1 is announced by 2 nodes
+# A local address nobody announces; a remote one never needs an announcer.
+- interval: 1m
+  input_series:
+  - series: purelb_allocator_address_info{container="allocator", instance="10.0.0.9:7472", job="allocator", ip="192.0.2.1", service="a/x", pool="p", pool_type="local"}
+    values: 1x6
+  - series: purelb_allocator_address_info{container="allocator", instance="10.0.0.9:7472", job="allocator", ip="fd00::2", service="a/y", pool="p", pool_type="local"}
+    values: 1x6
+  - series: purelb_allocator_address_info{container="allocator", instance="10.0.0.9:7472", job="allocator", ip="10.9.0.1", service="a/r", pool="r", pool_type="remote"}
+    values: 1x6
+  - series: purelb_lbnodeagent_announced{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1", ip="192.0.2.1", service="a/x"}
+    values: 1x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbAddressNotAnnounced
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: PurelbAddressNotAnnounced
+    exp_alerts:
+    - exp_labels:
+        container: allocator
+        instance: 10.0.0.9:7472
+        job: allocator
+        ip: fd00::2
+        service: a/y
+        pool: p
+        pool_type: local
+        severity: critical
+      exp_annotations:
+        description: 'a/y has local address fd00::2 from pool p, and no node announces it: the Service is unreachable on it.'
+        query: purelb_allocator_address_info{pool_type="local"} unless on(ip) purelb_lbnodeagent_announced
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressnotannounced
+        summary: No node announces fd00::2 (a/y)
+# Something deletes an announced address.
+- interval: 1m
+  input_series:
+  - series: purelb_lbnodeagent_address_readded_total{container="lbnodeagent", instance="n1:7472", job="lbnodeagent", node="n1"}
+    values: 0x2 1x3
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: PurelbAddressReadded
+    exp_alerts:
+    - exp_labels:
+        container: lbnodeagent
+        instance: n1:7472
+        job: lbnodeagent
+        node: n1
+        severity: warning
+      exp_annotations:
+        description: Something other than PureLB deleted 1 address(es) n1 announces in 10 minutes, and PureLB added them back. Connections to them break each time.
+        query: increase(purelb_lbnodeagent_address_readded_total[1h])
+        runbook_url: https://purelb.io/docs/operations/monitoring/#purelbaddressreadded
+        summary: Something on n1 deletes PureLB's addresses

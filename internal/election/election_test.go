@@ -19,10 +19,13 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -1475,6 +1478,67 @@ func TestAffinityFallbackRecordedByWinnerOnly(t *testing.T) {
 	}
 	assert.Equal(t, 0.0, delta("b"), "non-winner must not record the fallback")
 	assert.Equal(t, 1.0, delta("a"), "fallback winner records it")
+
+	// Counted when the address falls back, not on every evaluation (a
+	// sync, a GARP check): again only after the preference held meanwhile.
+	for _, k := range []string{"192.168.8.11", "fd00:8::11"} {
+		sub := "192.168.8.0/24"
+		if strings.Contains(k, ":") {
+			sub = "fd00:8::/64"
+		}
+		e := nodeView(t, "a", sub, []string{"a"})
+		before := testutil.ToFloat64(affinityFallbacks.WithLabelValues(k))
+		for range 3 {
+			e.WinnerWithPreference(k, []string{"z"})
+		}
+		assert.Equal(t, before+1, testutil.ToFloat64(affinityFallbacks.WithLabelValues(k)), "%s: one fallback", k)
+		e.WinnerWithPreference(k, []string{"a"})
+		e.WinnerWithPreference(k, []string{"z"})
+		assert.Equal(t, before+2, testutil.ToFloat64(affinityFallbacks.WithLabelValues(k)), "%s: falls back again", k)
+	}
+}
+
+// A quiet WinnerAmong (a Redacted group's address) keeps the cached winner
+// but records no handover series.
+func TestWinnerAmongQuiet(t *testing.T) {
+	e := amongElection(t)
+	e.leaseHealthy.Store(true)
+	for _, quiet := range []bool{true, false} {
+		key := "10.0.0.20"
+		if !quiet {
+			key = "10.0.0.21"
+		}
+		e.WinnerAmong(key, only("b"), nil, quiet)
+		assert.Equal(t, "a", e.WinnerAmong(key, only("a"), nil, quiet), "a takes it over")
+		_, cached := e.winnerCache.Load(key)
+		assert.True(t, cached)
+		n := 0
+		for _, l := range seriesOf(t, winnerChanges) {
+			if l["ip"] == key {
+				n++
+			}
+		}
+		assert.Equal(t, map[bool]int{true: 0, false: 1}[quiet], n, "quiet=%v", quiet)
+	}
+}
+
+// seriesOf returns the label sets of c's series.
+func seriesOf(t *testing.T, c prometheus.Collector) []map[string]string {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 1000)
+	c.Collect(ch)
+	close(ch)
+	var out []map[string]string
+	for m := range ch {
+		var d dto.Metric
+		require.NoError(t, m.Write(&d))
+		l := map[string]string{}
+		for _, p := range d.Label {
+			l[p.GetName()] = p.GetValue()
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 // TestForgetKey: forgetting a key removes its cache entry and its metric
@@ -1525,18 +1589,18 @@ func only(nodes ...string) func(string) bool {
 // outside eligible (D7a).
 func TestWinnerAmong(t *testing.T) {
 	e := amongElection(t)
-	assert.Equal(t, election("10.0.0.9", []string{"a", "b"})[0], e.WinnerAmong("10.0.0.9", nil, nil))
-	assert.Equal(t, "b", e.WinnerAmong("10.0.0.9", only("b", "c"), nil))
-	assert.Equal(t, "", e.WinnerAmong("10.0.0.9", only("c"), nil), "c lacks the subnet; no fallback")
-	assert.Equal(t, "a", e.WinnerAmong("10.0.0.9", nil, []string{"a"}))
-	assert.Equal(t, "b", e.WinnerAmong("10.0.0.9", only("b"), []string{"a"}), "an ineligible preference is ignored")
-	assert.Equal(t, election("10.0.0.9", []string{"a", "b"})[0], e.WinnerAmong("10.0.0.9", nil, []string{"c"}),
+	assert.Equal(t, election("10.0.0.9", []string{"a", "b"})[0], e.WinnerAmong("10.0.0.9", nil, nil, false))
+	assert.Equal(t, "b", e.WinnerAmong("10.0.0.9", only("b", "c"), nil, false))
+	assert.Equal(t, "", e.WinnerAmong("10.0.0.9", only("c"), nil, false), "c lacks the subnet; no fallback")
+	assert.Equal(t, "a", e.WinnerAmong("10.0.0.9", nil, []string{"a"}, false))
+	assert.Equal(t, "b", e.WinnerAmong("10.0.0.9", only("b"), []string{"a"}, false), "an ineligible preference is ignored")
+	assert.Equal(t, election("10.0.0.9", []string{"a", "b"})[0], e.WinnerAmong("10.0.0.9", nil, []string{"c"}, false),
 		"a preference outside the candidates falls back to every eligible candidate")
-	assert.Equal(t, "", e.WinnerAmong("not-an-ip", nil, nil))
-	assert.Equal(t, "", e.WinnerAmong("192.0.2.1", nil, nil), "no candidate has the subnet")
+	assert.Equal(t, "", e.WinnerAmong("not-an-ip", nil, nil, false))
+	assert.Equal(t, "", e.WinnerAmong("192.0.2.1", nil, nil, false), "no candidate has the subnet")
 
 	e.MarkUnhealthy()
-	assert.Equal(t, "", e.WinnerAmong("10.0.0.9", nil, nil), "a node with an unhealthy lease owns nothing")
+	assert.Equal(t, "", e.WinnerAmong("10.0.0.9", nil, nil, false), "a node with an unhealthy lease owns nothing")
 }
 
 // While this node's lease is unhealthy, steering keeps the last
@@ -1552,7 +1616,7 @@ func TestSteeringLastKnownGood(t *testing.T) {
 	e.state.Store(&electionState{liveNodes: []string{}, subnetToNodes: map[string][]string{}, nodeToSubnets: map[string][]string{}})
 	assert.Equal(t, "b", e.SteeringWinner("10.0.0.9", only("b"), nil), "last known good")
 	assert.Equal(t, []string{"a", "b", "c"}, e.SteeringLive())
-	assert.Equal(t, "", e.WinnerAmong("10.0.0.9", only("b"), nil))
+	assert.Equal(t, "", e.WinnerAmong("10.0.0.9", only("b"), nil, false))
 
 	// Healthy again: steering follows the current membership.
 	e.leaseHealthy.Store(true)

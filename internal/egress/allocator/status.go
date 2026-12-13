@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -72,6 +73,11 @@ var (
 func init() {
 	prometheus.MustRegister(slicesGauge, sliceUtilization, laggingNodes)
 }
+
+// redactedPolicies are the policies (PolicyRef.String) of Redacted groups,
+// for the status collector, which leaves their addresses out. Written by
+// the reconcile goroutine, read at scrape time.
+var redactedPolicies sync.Map
 
 // redacted reports whether the group hides nodes, slices and holders.
 func redacted(sg *purelbv2.ServiceGroup) bool {
@@ -151,6 +157,11 @@ func (r *Reconciler) syncStatus(run *run, addrs []address, eps map[string]*purel
 		Conditions:            slices.Clone(p.status.Conditions),
 	}
 	hide := redacted(run.group)
+	if hide {
+		redactedPolicies.Store(p.ref.String(), true)
+	} else {
+		redactedPolicies.Delete(p.ref.String())
+	}
 	lagging := 0
 	for _, a := range addrs {
 		ep, ok := eps[egress.EndpointsName(p.ref, a.ip)]
@@ -281,13 +292,17 @@ func (r *Reconciler) capacity(ep *purelbv2.EgressEndpoints, hide bool) *purelbv2
 		}
 	}
 	c.Free = c.SlicesTotal - c.Active - c.Draining
-	if !hide {
-		slicesGauge.WithLabelValues(ep.Spec.Address, "active").Set(float64(c.Active))
-		slicesGauge.WithLabelValues(ep.Spec.Address, "draining").Set(float64(c.Draining))
-		slicesGauge.WithLabelValues(ep.Spec.Address, "free").Set(float64(c.Free))
-		if c.SlicesTotal > 0 {
-			sliceUtilization.WithLabelValues(ep.Spec.Address).Set(float64(c.Active+c.Draining) / float64(c.SlicesTotal))
-		}
+	if hide { // a group switched to Redacted takes its series away
+		forgetAddress(ep.Spec.Address)
+		return c
+	}
+	slicesGauge.WithLabelValues(ep.Spec.Address, "active").Set(float64(c.Active))
+	slicesGauge.WithLabelValues(ep.Spec.Address, "draining").Set(float64(c.Draining))
+	slicesGauge.WithLabelValues(ep.Spec.Address, "free").Set(float64(c.Free))
+	if c.SlicesTotal > 0 {
+		sliceUtilization.WithLabelValues(ep.Spec.Address).Set(float64(c.Active+c.Draining) / float64(c.SlicesTotal))
+	} else {
+		sliceUtilization.DeleteLabelValues(ep.Spec.Address)
 	}
 	return c
 }

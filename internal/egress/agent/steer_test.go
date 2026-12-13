@@ -45,7 +45,8 @@ type steerElector struct {
 	filters  map[string]func(string) bool
 }
 
-func (e *steerElector) WinnerAmong(string, func(string) bool, []string) string { return "" }
+func (e *steerElector) WinnerAmong(string, func(string) bool, []string, bool) string { return "" }
+func (e *steerElector) ForgetKey(string)                                             {}
 func (e *steerElector) SteeringWinner(_ string, eligible func(string) bool, preferred []string) string {
 	if e.eligible == nil {
 		e.eligible, e.filters = map[string]bool{}, map[string]func(string) bool{}

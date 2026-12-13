@@ -62,9 +62,11 @@ type attacher struct {
 	// pin is whether to pin the attachments (D12): egress is enabled.
 	pin      bool
 	attached map[int]*attachment
-	special  map[netip.Addr]bool // broadcast/anycast entries we inserted
-	defaults map[int]bool
-	watch    *watcher
+	// unattached are the interfaces unattached_interfaces reports.
+	unattached map[string]bool
+	special    map[netip.Addr]bool // broadcast/anycast entries we inserted
+	defaults   map[int]bool
+	watch      *watcher
 	// Event de-duplication: warn on transitions, not on every reconcile.
 	warnedUnavailable bool
 	warnedLinks       map[string]bool
@@ -435,6 +437,7 @@ func (a *attacher) lose(idx int, at *attachment) {
 		"msg", "something else detached the address guard; attaching it again")
 	a.warn("AddressGuardDetached", "on node %s, something detached the address guard from %s (%s); it is being attached again",
 		a.g.myNode, at.name, at.hook)
+	detachedTotal.Inc()
 	a.release(at)
 	attachedVec.DeleteLabelValues(at.name, at.hook)
 	a.forgetChain(idx, at.name)
@@ -603,7 +606,7 @@ func (a *attacher) reconcileLinks(logExcluded bool) (bool, string) {
 			a.detach(idx)
 		}
 		a.sweepPins()
-		unattachedVec.Reset()
+		a.setUnattached(nil)
 		return false, "not configured"
 	}
 	links, err := dump(linkList)
@@ -696,16 +699,30 @@ func (a *attacher) reconcileLinks(logExcluded bool) (bool, string) {
 	a.sweepPins()
 	// The state, for alerting: attach_errors_total says only that an attempt
 	// failed, not whether the interface is unguarded now.
-	unattachedVec.Reset()
-	for _, name := range unguarded {
-		unattachedVec.WithLabelValues(name).Set(1)
-	}
+	a.setUnattached(unguarded)
 	a.linksOK, a.linksWhy = true, ""
 	if len(unguarded) > 0 {
 		slices.Sort(unguarded)
 		a.linksOK, a.linksWhy = false, fmt.Sprintf("could not attach to %s", strings.Join(unguarded, ", "))
 	}
 	return a.linksOK, a.linksWhy
+}
+
+// setUnattached reports names as the unguarded interfaces. It deletes only
+// the series of interfaces no longer unguarded: a Reset first left a moment
+// in which a scrape saw none.
+func (a *attacher) setUnattached(names []string) {
+	now := make(map[string]bool, len(names))
+	for _, n := range names {
+		now[n] = true
+		unattachedVec.WithLabelValues(n).Set(1)
+	}
+	for n := range a.unattached {
+		if !now[n] {
+			unattachedVec.DeleteLabelValues(n)
+		}
+	}
+	a.unattached = now
 }
 
 // arphrdNone is how netlink names ARPHRD_NONE, the link type of tun devices
