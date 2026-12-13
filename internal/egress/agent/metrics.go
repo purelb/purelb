@@ -36,11 +36,11 @@ var (
 		[]string{"reason", "action", "family"}, nil)
 	packetsDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "packets_total"),
-		"Packets of an egress address on this node, by direction (out, return) and role (pod_node, announcer), for the roles the node has: pod_node while its pods use the address, announcer while it announces it. Addresses of Redacted groups are left out.",
+		"Packets of an egress address on this node, by direction (out, return) and role (pod_node, announcer), for the roles the node has: pod_node, every packet of its pods using the address; announcer, while it announces the address, only tunnel transit for pods on other nodes. Addresses of Redacted groups are left out.",
 		[]string{"ip", "direction", "role"}, nil)
 	bytesDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "bytes_total"),
-		"Bytes of an egress address on this node, by direction (out, return) and role (pod_node, announcer), for the roles the node has: pod_node while its pods use the address, announcer while it announces it. Addresses of Redacted groups are left out.",
+		"Bytes of an egress address on this node, by direction (out, return) and role (pod_node, announcer), for the roles the node has: pod_node, every packet of its pods using the address; announcer, while it announces the address, only tunnel transit for pods on other nodes. Addresses of Redacted groups are left out.",
 		[]string{"ip", "direction", "role"}, nil)
 	hardeningDropsDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(purelbv2.MetricsNamespace, "egress", "hardening_drops_total"),

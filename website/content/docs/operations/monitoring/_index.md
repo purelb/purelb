@@ -600,12 +600,12 @@ Announcers | How many nodes hold or advertise the address. 0 means none (the pol
 Active | Port slices given to nodes. A slice is a range of the address's source ports, 4096 by default; each node with selected pods gets its own, so a reply's port says which node it belongs to
 Free | Slices left for more nodes. At the default size 15 slices fit in ports 1024-65535, fewer when a slice would hold a reserved or Service port
 Used | (active + draining) / usable slices. At 100% a new node with selected pods gets no slice, and the policy is `DatapathReady=False` with `SlotsExhausted`
-Out | Bits per second the policy's pods send on the address, counted at the announcer
-Return | Bits per second of replies coming back to the address, counted at the announcer
+Out | Bits per second the policy's pods send on the address, counted on the pods' nodes
+Return | Bits per second of replies coming back to the address, counted on the pods' nodes
 
 Draining slices (being given up, waiting for their flows to end) are counted in Used and drawn in **Slices by state**. Slice counts are not reported for `Redacted` groups.
 
-The **Egress throughput** and **Egress packets** graphs count each flow twice, once by role: `pod_node` on the pod's node and `announcer` on the node holding the address. Traffic with `pod_node` but no `announcer` means the pods are sending but nothing leaves on the address.
+The **Egress throughput** and **Egress packets** graphs count each flow once, on the pod's node (`role="pod_node"`). **Tunnel transit** shows what the node holding an address carries through the tunnel for pods on other nodes (`role="announcer"`), per node: nothing when the pod's own node holds or advertises the address and sends directly, as every node of a Multi placement does. Whether traffic can leave on an address is in the table's **Announcers** column and the policy's conditions.
 
 ### Installing with Helm
 
@@ -725,8 +725,9 @@ Each panel's ⓘ tooltip shows the same text.
 
 **Traffic**
 
-- **Egress throughput**: Bits/s per egress address: out = pods to their destinations, return = replies. Each flow is counted twice, by role: `pod_node` on the pod's node and `announcer` on the node holding the address. `pod_node` with no `announcer` means pods are sending but nothing leaves on the address.
-- **Egress packets**: Packets/s per egress address, by direction and role, as in **Egress throughput**.
+- **Egress throughput**: Bits/s per egress address: out = pods to their destinations, return = replies. Counted on the pods' nodes, so each flow once (`role="pod_node"`).
+- **Egress packets**: Packets/s per egress address and direction, counted as in **Egress throughput**.
+- **Tunnel transit**: Bits/s of egress traffic the node holding an address carries through the tunnel for pods on other nodes (`role="announcer"`), by node: out = sent on to the destination, return = replies sent back to the pod's node. 0 when the pod's own node holds or advertises the address and sends directly. A change of node here is the address moving.
 
 **Slices**
 

@@ -63,7 +63,7 @@ purelb_egress_datapath_packets_total{action="pass",family="ipv6",reason="transit
 	// Only the roles the node has: an address its pods use but it doesn't
 	// announce has no announcer series.
 	require.NoError(t, testutil.CollectAndCompare(dpCollector{}, strings.NewReader(`
-# HELP purelb_egress_packets_total Packets of an egress address on this node, by direction (out, return) and role (pod_node, announcer), for the roles the node has: pod_node while its pods use the address, announcer while it announces it. Addresses of Redacted groups are left out.
+# HELP purelb_egress_packets_total Packets of an egress address on this node, by direction (out, return) and role (pod_node, announcer), for the roles the node has: pod_node, every packet of its pods using the address; announcer, while it announces the address, only tunnel transit for pods on other nodes. Addresses of Redacted groups are left out.
 # TYPE purelb_egress_packets_total counter
 purelb_egress_packets_total{direction="out",ip="192.0.2.5",role="pod_node"} 3
 purelb_egress_packets_total{direction="return",ip="192.0.2.5",role="pod_node"} 0
