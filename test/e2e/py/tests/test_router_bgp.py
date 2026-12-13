@@ -296,8 +296,11 @@ def test_the_router_learns_a_host_route_via_every_node(
     out = guard.plugin_run(kube_context, "bgp", "reset", "--node", node)
     assert re.search(rf"^{re.escape(node)}\s+\S+\s+up since \S+\s+up since \S+\s+established again after ", out, re.M), out
     assert "not established" not in out, out
-    assert gobgpd_metrics(node).counter(
-        "bgp_peer_state", session_state="SESSION_STATE_ESTABLISHED") >= 1, f"{node}: gobgpd reports no established session"
+    # gobgpd replays its BGP metrics for up to 15 s (--metrics-min-interval),
+    # so they can still show the session down after the plugin saw it up.
+    wait_until(lambda: gobgpd_metrics(node).counter(
+        "bgp_peer_state", session_state="SESSION_STATE_ESTABLISHED") >= 1 or None,
+        timeout=30, description=f"{node}: gobgpd's metrics to report the session established")
     hops = wait_until(
         lambda: (lambda got: got if len(got) >= len(topo.node_ips) else None)(router.nexthops(prefix)),
         timeout=CONVERGE, interval=3.0,

@@ -300,7 +300,8 @@ def test_ipv6_dad_failure_withdraws_and_retries(
         # Removed while tentative by another program (netplan apply, a
         # network manager): no DAD failure. Only the kernel's own DAD
         # deletion carries IFA_F_DADFAILED; the winner adds the address
-        # back at once, with no backoff, event or count. A loop on the
+        # back at once, counted as re-added, with no backoff, DADFailed
+        # event or DAD failure count. A loop on the
         # winner deletes it the moment it shows up tentative.
         placed = nodes.address_detail(topo.node_ips[winner], vip)
         assert placed is not None, f"{vip} not on {winner}"
@@ -333,7 +334,10 @@ def test_ipv6_dad_failure_withdraws_and_retries(
             cluster.purelb_namespace,
             cluster.pod_on_node(cluster.purelb_namespace, "component=lbnodeagent", winner).metadata.name,
             log_window, container="lbnodeagent")
-        assert any("removed while tentative by something other than DAD" in line and vip in line
+        # The address watch logs it: it acts on the deletion itself, and its
+        # sync adds the address back before the DAD watcher's next poll
+        # would see it gone.
+        assert any("something else deleted an address this node announces" in line and vip in line
                    for line in text.splitlines()), f"{winner} didn't log the removal of {vip}"
     finally:
         if conflict:
