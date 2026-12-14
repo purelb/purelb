@@ -2675,7 +2675,7 @@
     {
       "type": "timeseries",
       "title": "CNI unrecorded pods",
-      "description": "Pods whose sandbox started without purelb-cni (before it was chained, or in the CNI boot window): their first packets weren't held or classified. Should stay 0.",
+      "description": "Pods purelb-cni has no record of: started before it was chained or in the CNI boot window, or running when egress was disabled on the node, which removes the records. Their traffic before they were reported may not have been held or classified. Enabling egress reports every pod already running, so this isn't 0 then.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

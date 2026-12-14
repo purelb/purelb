@@ -28,13 +28,13 @@ import (
 	purelbv2 "purelb.io/pkg/apis/purelb/v2"
 )
 
-// reasonUnrecorded is the Warning event on a pod whose sandbox started
-// without the plugin.
+// reasonUnrecorded is the Warning event on a pod whose sandbox the plugin
+// has no record of.
 const reasonUnrecorded = "EgressSandboxUnrecorded"
 
 var cniUnrecorded = prometheus.NewGauge(prometheus.GaugeOpts{
 	Namespace: purelbv2.MetricsNamespace, Subsystem: "egress", Name: "cni_unrecorded_pods",
-	Help: "Pods on this node whose sandbox started without the CNI plugin (before it was chained, or in the CNI boot window): their first packets weren't held or classified.",
+	Help: "Pods on this node whose sandbox the CNI plugin has no record of: started before it was chained or in the CNI boot window, or running when egress was disabled, which removes the records. Their traffic before they were reported may not have been held or classified.",
 })
 
 func init() {
@@ -42,8 +42,9 @@ func init() {
 }
 
 // syncRecords reports this node's pod sandboxes the plugin has no record
-// of (design 8.1): pods that predate the plugin, and any started in the
-// CNI boot window. A pod counts once its address is on a device the
+// of (design 8.1): pods that predate the plugin, any started in the CNI
+// boot window, and any running when egress was disabled, which removes
+// the records (removePluginFiles); none of them can be told apart. A pod counts once its address is on a device the
 // datapath found: while a rebooted node recreates its sandboxes, the pods'
 // status keeps their old addresses. Each is reported once a session (an
 // Info log and a Warning event on the pod) and counted while it runs; the
@@ -80,11 +81,14 @@ func (a *Agent) syncRecords(s *session, pn *podNode) {
 		name := pod.Namespace + "/" + pod.Name
 		logging.Info(a.logger, "op", "egressCNI", "node", a.node, "pod", name, "uid", pod.UID, "ips", podIPs(pod),
 			"selected", pn.pods[name].selected, "msg",
-			"the pod's sandbox started without the CNI plugin: its first packets weren't held or classified; egress applies to it from now on")
+			"the CNI plugin has no record of the pod's sandbox: it started before the plugin was chained or in the CNI boot window, "+
+				"or egress was disabled since it started, which removes the records; its traffic before now may not have been held or classified; "+
+				"egress applies to it from now on")
 		if a.events != nil {
 			a.events.Eventf(pod, corev1.EventTypeWarning, reasonUnrecorded,
-				"The pod's sandbox started without PureLB's CNI plugin (before the plugin was in the CNI chain, or in the CNI boot window): "+
-					"its first packets weren't held or classified. PureLB egress applies to it from now on.")
+				"PureLB's CNI plugin has no record of the pod's sandbox: the pod started before the plugin was in the CNI chain or in the CNI boot window, "+
+					"or egress was disabled on this node since it started, which removes the records. "+
+					"Traffic it sent before now may not have been held or classified. PureLB egress applies to it from now on.")
 		}
 	}
 	for uid := range s.reported {

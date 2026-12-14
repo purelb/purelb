@@ -128,7 +128,9 @@ func (a *Agent) mtuRound(targets map[netip.Addr]probeTarget, failing map[netip.A
 
 // probeMTU sends each target, all of one family, a small and a large ICMP
 // echo with DF, and waits up to wait for the replies. From the calling
-// thread's network namespace.
+// thread's network namespace. The large echoes carry the next id: with the
+// small one's, a peer's conntrack sees both echoes as one flow, and when
+// they arrive in one receive batch it drops the second, unanswered.
 func probeMTU(targets []netip.Addr, wait time.Duration) (map[netip.Addr]mtuResult, error) {
 	v6 := targets[0].Is6()
 	conn, err := icmpConn(v6)
@@ -141,7 +143,7 @@ func probeMTU(targets []netip.Addr, wait time.Duration) (map[netip.Addr]mtuResul
 	var errs []error
 	for i, to := range targets {
 		dst := &net.IPAddr{IP: to.AsSlice()}
-		if _, err := conn.WriteTo(echo(v6, id, uint16(2*i), mtuSmall), dst); err != nil {
+		if _, err := conn.WriteTo(echo(v6, id, uint16(i), mtuSmall), dst); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", to, err))
 			continue
 		}
@@ -153,7 +155,7 @@ func probeMTU(targets []netip.Addr, wait time.Duration) (map[netip.Addr]mtuResul
 			// it at once, as a veth to a smaller MTU does) is unanswered
 			// too.
 			r.size = mtu
-			if _, err := conn.WriteTo(echo(v6, id, uint16(2*i+1), mtu), dst); err != nil {
+			if _, err := conn.WriteTo(echo(v6, id+1, uint16(i), mtu), dst); err != nil {
 				errs = append(errs, fmt.Errorf("%s, %d bytes: %w", to, mtu, err))
 			}
 		}
@@ -171,20 +173,20 @@ func probeMTU(targets []netip.Addr, wait time.Duration) (map[netip.Addr]mtuResul
 			}
 			return nil, err
 		}
-		seq, ok := echoReply(v6, id, buf[:n])
-		if !ok || int(seq/2) >= len(targets) {
+		i, large, ok := echoReply(v6, id, buf[:n])
+		if !ok || i >= len(targets) {
 			continue
 		}
-		to := targets[seq/2]
+		to := targets[i]
 		ip, _ := netip.AddrFromSlice(from.(*net.IPAddr).IP)
 		r, sent := out[to]
 		if !sent || ip.Unmap() != to {
 			continue
 		}
-		if seq%2 == 0 {
-			r.small = true
-		} else {
+		if large {
 			r.large = true
+		} else {
+			r.small = true
 		}
 		out[to] = r
 	}
@@ -254,22 +256,31 @@ func echo(v6 bool, id, seq uint16, size int) []byte {
 	return b
 }
 
-// echoReply is the sequence number of an echo reply to id, read from a
-// raw socket: an IPv4 one's packets start with their IP header.
-func echoReply(v6 bool, id uint16, b []byte) (uint16, bool) {
+// echoReply reads an echo reply to probeMTU's echoes with id, from a raw
+// socket (an IPv4 one's packets start with their IP header): its sequence
+// number, the index of the target it answers, and whether it answers the
+// large echo, which carries id+1.
+func echoReply(v6 bool, id uint16, b []byte) (int, bool, bool) {
 	reply := byte(0)
 	if v6 {
 		reply = 129
 	} else {
 		if len(b) < 20 {
-			return 0, false
+			return 0, false, false
 		}
 		b = b[int(b[0]&0x0f)*4:]
 	}
-	if len(b) < 8 || b[0] != reply || binary.BigEndian.Uint16(b[4:]) != id {
-		return 0, false
+	if len(b) < 8 || b[0] != reply {
+		return 0, false, false
 	}
-	return binary.BigEndian.Uint16(b[6:]), true
+	seq := int(binary.BigEndian.Uint16(b[6:]))
+	switch binary.BigEndian.Uint16(b[4:]) {
+	case id:
+		return seq, false, true
+	case id + 1:
+		return seq, true, true
+	}
+	return 0, false, false
 }
 
 func ipHeader(v6 bool) int {

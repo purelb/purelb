@@ -358,15 +358,16 @@ def lbnodeagent(cluster: Cluster, node_ips: Dict[str, str], agent_metrics) -> It
     and its program is loaded only at agent startup: this waits for it,
     rolling the agents once if they started without it.
 
-    Afterwards the address guard is put back as it was before the run --
-    whatever the tests or --address-guard did to it -- and the agents are
-    rolled if that leaves any of them needing a restart, so a run leaves
-    no node with restart_required set (and no RestartRequired alert).
+    Afterwards the whole spec is put back as it was before the run --
+    whatever the tests or --address-guard did to it, garpConfig and the
+    rest of `local` included -- and the agents are rolled if the guard
+    leaves any of them needing a restart, so a run leaves no node with
+    restart_required set (and no RestartRequired alert).
     """
     local = {"localInterface": "default", "dummyInterface": "kube-lb0"}
     before = cluster.get_cr("lbnodeagent", "default", cluster.purelb_namespace) or {}
-    prior_guard = ((before.get("spec") or {}).get("local") or {}).get("addressGuard")
-    prior_egress = (before.get("spec") or {}).get("egress")
+    prior_spec = before.get("spec")
+    prior_guard = ((prior_spec or {}).get("local") or {}).get("addressGuard")
     cluster.apply_cr(
         {
             "apiVersion": "purelb.io/v2",
@@ -384,16 +385,12 @@ def lbnodeagent(cluster: Cluster, node_ips: Dict[str, str], agent_metrics) -> It
                    description="egress to be up (egressCapable) on every node under --egress")
     yield "default"
 
-    body_local = {**local, "addressGuard": prior_guard} if prior_guard is not None else local
-    spec: Dict[str, Any] = {"local": body_local}
-    if prior_egress is not None:
-        spec["egress"] = prior_egress
     with egress.suspended():  # egress as it was before the run
         cluster.apply_cr({
             "apiVersion": "purelb.io/v2",
             "kind": "LBNodeAgent",
             "metadata": {"name": "default", "namespace": cluster.purelb_namespace},
-            "spec": spec,
+            "spec": prior_spec or {"local": local},
         })
     hook = (prior_guard or {}).get("hook", "tcx") if prior_guard is not None else None
     settle_guard(cluster, node_ips, agent_metrics, hook)

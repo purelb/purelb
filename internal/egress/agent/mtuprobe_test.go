@@ -28,28 +28,54 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// An echo makes an IP packet of the size asked, and its reply is matched
-// by id: both families. An IPv4 one sums to zero with its checksum.
+// An echo makes an IP packet of the size asked: both families. An IPv4 one
+// sums to zero with its checksum.
 func TestEcho(t *testing.T) {
 	e4, e6 := echo(false, 0x1234, 7, 1500), echo(true, 0x1234, 7, 1500)
 	assert.Len(t, e4, 1480)
 	assert.Len(t, e6, 1460)
 	assert.Equal(t, uint16(0), checksum(e4), "IPv4 checksum")
+}
 
-	reply4 := append(make([]byte, 20), e4[:8]...)
-	reply4[0], reply4[20] = 0x45, 0
-	seq, ok := echoReply(false, 0x1234, reply4)
-	assert.True(t, ok)
-	assert.EqualValues(t, 7, seq)
-	_, ok = echoReply(false, 0x4321, reply4)
-	assert.False(t, ok, "another id")
-	reply6 := append([]byte{}, e6[:8]...)
-	reply6[0] = 129
-	seq, ok = echoReply(true, 0x1234, reply6)
-	assert.True(t, ok)
-	assert.EqualValues(t, 7, seq)
-	_, ok = echoReply(true, 0x1234, e6[:8])
-	assert.False(t, ok, "a request isn't a reply")
+// A reply to the probe's id answers the small echo, one to the next id the
+// large one, wrapping past 0xffff; any other id, or a request, is none of
+// the probe's: both families.
+func TestEchoReply(t *testing.T) {
+	reply := func(v6 bool, id, seq uint16) []byte {
+		e := echo(v6, id, seq, 100)[:8]
+		if v6 {
+			e[0] = 129
+			return e
+		}
+		e[0] = 0
+		return append([]byte{0x45, 19: 0}, e...)
+	}
+	for _, v6 := range []bool{false, true} {
+		for _, c := range []struct {
+			id, seq     uint16
+			large, isIt bool
+		}{
+			{id: 0x1234, seq: 7, isIt: true},
+			{id: 0x1235, seq: 7, large: true, isIt: true},
+			{id: 0x1233, seq: 7},
+			{id: 0x4321, seq: 7},
+		} {
+			i, large, ok := echoReply(v6, 0x1234, reply(v6, c.id, c.seq))
+			assert.Equal(t, c.isIt, ok, "v6 %v, id %#x", v6, c.id)
+			if c.isIt {
+				assert.Equal(t, 7, i, "v6 %v, id %#x", v6, c.id)
+				assert.Equal(t, c.large, large, "v6 %v, id %#x", v6, c.id)
+			}
+		}
+		_, large, ok := echoReply(v6, 0xffff, reply(v6, 0, 3))
+		assert.True(t, ok && large, "v6 %v: the large echo's id wraps", v6)
+		req := echo(v6, 0x1234, 7, 100)
+		if !v6 {
+			req = append([]byte{0x45, 19: 0}, req...)
+		}
+		_, _, ok = echoReply(v6, 0x1234, req)
+		assert.False(t, ok, "v6 %v: a request isn't a reply", v6)
+	}
 }
 
 // The probe across a veth to a peer namespace, both families: a peer whose

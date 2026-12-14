@@ -114,7 +114,7 @@ func TestSyncRecords(t *testing.T) {
 	got := reported()
 	require.Len(t, got, 2)
 	for _, e := range got {
-		assert.True(t, strings.HasPrefix(e, "Warning "+reasonUnrecorded+" The pod's sandbox started without PureLB's CNI plugin"), e)
+		assert.True(t, strings.HasPrefix(e, "Warning "+reasonUnrecorded+" PureLB's CNI plugin has no record of the pod's sandbox"), e)
 	}
 	assert.Equal(t, map[types.UID]bool{"u-old": true, "u-redone": true}, s.reported)
 	assert.Equal(t, 2.0, testutil.ToFloat64(cniUnrecorded))

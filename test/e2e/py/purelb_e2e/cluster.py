@@ -27,6 +27,7 @@ written by accident.
 from __future__ import annotations
 
 import datetime as _dt
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -39,6 +40,8 @@ PURELB_GROUP = "purelb.io"
 PURELB_VERSION = "v2"
 # apply_cr reads and replaces this many times before a 409 is the caller's.
 APPLY_ATTEMPTS = 5
+# apply_cr's first wait after a 409, in seconds; it doubles each attempt.
+APPLY_BACKOFF = 0.25
 
 
 def utcnow() -> _dt.datetime:
@@ -471,6 +474,12 @@ class Cluster:
             except ApiException as exc:
                 if exc.status != 409 or attempt == APPLY_ATTEMPTS - 1:
                     raise
+            # A pool rebuild replays every Service, and the allocator writes
+            # the ServiceGroup's status after each: a burst of writes tens of
+            # ms apart, as long as the group has Services. Back-to-back
+            # attempts all land inside it; doubling waits (3.75 s in all)
+            # outlast it.
+            time.sleep(APPLY_BACKOFF * 2 ** attempt)
         raise AssertionError("unreachable")
 
     def delete_cr(self, kind: str, name: str, namespace: Optional[str] = None) -> None:

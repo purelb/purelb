@@ -2402,6 +2402,66 @@ func TestEgressHookReplay(t *testing.T) {
 	assert.Equal(t, 2, pool.InUse(), "egress still holds the Service's address")
 }
 
+// rebuiltPools is an allocator just after a pool rebuild: an IPv4 and an
+// IPv6 pool, each a ServiceGroup, nothing replayed into them yet, seven
+// existing Services and one egress allocation in each, and the writer its
+// status writes go to.
+func rebuiltPools(t *testing.T) (*Allocator, *allocatorState, []v1.Service, *fakeStatusWriter) {
+	alloc := New(allocatorTestLogger)
+	writer := &fakeStatusWriter{}
+	alloc.SetServiceGroupStatusWriter(writer)
+	var svcs []v1.Service
+	for i := 1; i <= 7; i++ {
+		v4 := existingSvc("ns1", fmt.Sprintf("v4-%d", i), fmt.Sprintf("192.168.1.%d", i))
+		v4.Spec.ClusterIP, v4.Spec.IPFamilies = fmt.Sprintf("10.96.0.%d", i), []v1.IPFamily{v1.IPv4Protocol}
+		v6 := existingSvc("ns1", fmt.Sprintf("v6-%d", i), fmt.Sprintf("fc00::%d", i))
+		v6.Spec.ClusterIP, v6.Spec.IPFamilies = fmt.Sprintf("fd96::%d", i), []v1.IPFamily{v1.IPv6Protocol}
+		svcs = append(svcs, v4, v6)
+	}
+	alloc.SetListServices(func() []v1.Service { return svcs })
+	alloc.egress = &fakeEgressHook{replay: func(record func(string, string, []net.IP, bool) error) {
+		assert.NoError(t, record("v4", "egress:Egress:ns1:e1", []net.IP{net.ParseIP("192.168.1.20")}, false))
+		assert.NoError(t, record("v6", "egress:Egress:ns1:e1", []net.IP{net.ParseIP("fc00::20")}, false))
+	}}
+	st := &allocatorState{
+		pools:    map[string]Pool{"v4": mustLocalPool(t, "v4", "192.168.1.0/27"), "v6": mustLocalPool(t, "v6", "fc00::/120")},
+		sgByName: map[string]*purelbv2.ServiceGroup{"v4": sgFor("v4"), "v6": sgFor("v6")},
+	}
+	alloc.state.Store(st)
+	return alloc, st, svcs, writer
+}
+
+// A pool rebuild's replay writes each ServiceGroup's status once, with
+// every replayed Service and egress address counted, not once per
+// Service: both families.
+func TestPopulateWritesStatusOncePerPool(t *testing.T) {
+	alloc, st, _, writer := rebuiltPools(t)
+	alloc.populateFromExisting(st)
+	require.True(t, st.populated.Load())
+	assert.Len(t, writer.updates, 2, "one status write per ServiceGroup")
+	got := statusByName(writer)
+	assert.EqualValues(t, 8, got["v4"].AllocatedIPv4)
+	assert.EqualValues(t, 8, got["v6"].AllocatedIPv6)
+}
+
+// After a pool rebuild, the work queue's pass over existing Services
+// replays them all at the first, so each ServiceGroup's status is written
+// once, not counted up one Service at a time: both families.
+func TestSetBalancerAfterRebuildWritesStatusOnce(t *testing.T) {
+	alloc, st, svcs, writer := rebuiltPools(t)
+	c := &controller{logger: allocatorTestLogger, ips: alloc, client: &testK8S{t: t}, synced: true}
+	c.isDefault.Store(true)
+	for i := range svcs {
+		svc := svcs[i].DeepCopy()
+		assert.Equal(t, k8s.SyncStateSuccess, c.SetBalancer(svc, nil), svc.Name)
+	}
+	assert.Len(t, writer.updates, 2, "one status write per ServiceGroup")
+	assert.True(t, st.populated.Load())
+	got := statusByName(writer)
+	assert.EqualValues(t, 8, got["v4"].AllocatedIPv4)
+	assert.EqualValues(t, 8, got["v6"].AllocatedIPv6)
+}
+
 // Until egress has synced the allocator neither populates its pools nor
 // allocates.
 func TestEgressHookNotSynced(t *testing.T) {
