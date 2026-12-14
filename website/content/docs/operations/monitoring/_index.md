@@ -756,7 +756,7 @@ Each panel's ⓘ tooltip shows the same text.
 - **CNI ADD latency**: p50 and p99 time purelb-cni's ADD waits for the new pod's egress state, by result (`ready`, `held`, `pass`, `error`): egress's cost to pod start.
 - **CNI requests**: Requests the agent answered for purelb-cni, by operation (`ADD`, `DEL`, `CHECK`, `other`) and result (`ready`, `held`, `pass`, `error`).
 - **CNI waits and chain reattaches**: **ADDs that waited for a full apply**: selected pods' ADDs that arrived while one ran. **Chain reattached**: the stage's programs attached again because another program went ahead of them (a CNI restart).
-- **CNI unrecorded pods**: Pods whose sandbox started without purelb-cni (before it was chained, or in the CNI boot window): their first packets weren't held or classified. Should stay 0.
+- **CNI unrecorded pods**: Pods purelb-cni has no record of: started before it was chained or in the CNI boot window, or running when egress was disabled on the node, which removes the records. Their traffic before they were reported may not have been held or classified. Enabling egress reports every pod already running, so this isn't 0 then.
 - **CNI snapshot age**: Age of the snapshot of pod egress state the agent last wrote for purelb-cni. A sawtooth; a line that keeps climbing means the agent stopped refreshing it.
 
 ## Terminal Monitoring

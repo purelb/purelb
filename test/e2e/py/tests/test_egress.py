@@ -4593,7 +4593,7 @@ def test_agent_start_reports_and_probes(cluster: Cluster, node_ips: Dict[str, st
     wait_until(lambda: unrecorded_events(cluster, NS, pod.metadata.name), timeout=120,
                description=f"{pod.metadata.name} reported as started without the plugin")
     assert agent_metrics(n).value("purelb_egress_cni_unrecorded_pods") >= 1
-    assert "the pod's sandbox started without the CNI plugin" in agent_log(cluster, n)
+    assert "the CNI plugin has no record of the pod's sandbox" in agent_log(cluster, n)
 
     since = utcnow()
     try:
@@ -4701,7 +4701,8 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     acks or conditions; the routed paths leave the router; the pod's open
     flow is reset and the holder's pool interface has src_valid_mark off
     again. Egress on again (kubectl purelb egress enable) rebuilds all of
-    it, a node with no selected pod reporting its stage Unprobed; three more rounds of kubectl purelb egress disable / enable each
+    it, a node with no selected pod reporting its stage Unprobed, and the
+    pod's next agent reporting it unrecorded, its record removed by off; three more rounds of kubectl purelb egress disable / enable each
     return only once every node has torn down / is programmed again."""
     cni_restarted = cni_restarts(cluster, node_ips)
     pod = client_pod(cluster)
@@ -4737,11 +4738,18 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
         time.sleep(3)  # in the NAT table, which nothing reads from outside (TestNetnsEBPFUpkeep)
     else:
         wait_until(marked_flow, timeout=15, interval=1, description=f"the pod's flow on {n}, marked with a slot")
+    # The nodes running a pod any policy selects, this test's or another's,
+    # read while egress is on: its EgressMembers are rebuilt a moment after
+    # it comes back.
+    member_nodes = {nd["node"] for m in cluster.custom.list_namespaced_custom_object(
+        GROUP, VERSION, cluster.purelb_namespace, "egressmembers")["items"]
+        for nd in (m.get("spec") or {}).get("nodes") or [] if nd.get("pods")}
     since = utcnow()
     # Off as the Helm pre-delete hook turns it off: it waits for every node.
     image = next(c.image for c in agent_pod(cluster, n).spec.containers if c.name == "lbnodeagent")
     hook = run_uninstall_hook(cluster, image)
     assert "every node has torn egress down" in hook, hook
+    cni_owned = set()
     assert not any(egress.capable_nodes(cluster).values()), "egress off on every node once the hook is done"
     for node, ip in node_ips.items():
         st = (node_states(cluster).get(node) or {}).get("status") or {}
@@ -4750,6 +4758,7 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
         # Known only once teardown tried: the CNI put the entry back.
         if (node_json(ip, "/run/purelb/cni-status.json") or {}).get("reason") == "CNIOwned":
             # The CNI's own configuration chains it: entry and binary stay.
+            cni_owned.add(node)
             assert PLUGIN in cni_chain(ip)[1] and has_plugin_binary(ip), node
             assert "the CNI's own configuration chains the plugin" in log, node
             continue
@@ -4788,8 +4797,6 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     # Off cleared every node's stage and its pins: a node with no selected
     # pod has nothing to probe, so it reports Unprobed, in its status and in
     # kubectl purelb egress nodes.
-    # (The pods, not EgressMembers: members are rebuilt a moment after on.)
-    member_nodes = {p.spec.node_name for p in cluster.core.list_namespaced_pod(NS, label_selector="app=egress-e2e").items}
     unprobed = sorted(set(node_ips) - member_nodes)
     assert unprobed, f"every node has a selected pod: {member_nodes}"
     rows = {r["node"]: r for r in guard.plugin_json(kube_context, "egress", "nodes")}
@@ -4842,6 +4849,31 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     checks = json.loads(live.stdout)["checks"]
     assert any("bpffs is mounted" in c["message"] for c in checks), checks
     assert not [c for c in checks if c["status"] == "FAIL" and c["message"].startswith("Egress")], checks
+
+    if pn not in cni_owned:
+        # Off removed the plugin's sandbox records. The agent that saw the
+        # pod's ADD still knows its sandbox; the next one doesn't, so it
+        # reports the pod (design 8.1), by an event, a log line and the
+        # gauge, naming the removal as a cause and not claiming the pod
+        # started without the plugin, which it didn't.
+        restarted = utcnow()
+        old = agent_pod(cluster, pn)
+        cluster.core.delete_namespaced_pod(old.metadata.name, cluster.purelb_namespace)
+        wait_until(lambda: (lambda p: p is not None and p.metadata.name != old.metadata.name and
+                            p.status.phase == "Running")(agent_pod(cluster, pn)), timeout=120,
+                   description=f"{pn}'s new agent")
+
+        def reported() -> List[client.CoreV1Event]:
+            return [e for e in unrecorded_events(cluster, NS, pod.metadata.name)
+                    if (e.last_timestamp or e.event_time) and
+                    (e.last_timestamp or e.event_time) >= restarted.replace(microsecond=0)]
+        wait_until(reported, timeout=120, description=f"{pod.metadata.name} reported by {pn}'s new agent")
+        msg = reported()[0].message
+        assert "or egress was disabled on this node since it started, which removes the records" in msg, msg
+        assert "started without" not in msg, msg
+        assert agent_metrics(pn).value("purelb_egress_cni_unrecorded_pods") >= 1
+        assert "the CNI plugin has no record of the pod's sandbox" in agent_log(cluster, pn, restarted)
+        wait_until(lambda: all_capable(cluster, node_ips), timeout=180, description=f"egress back on {pn}")
 
     # On again during the teardown: the files the plugin reads are the new
     # session's, and the old teardown ending leaves them, so the installer
