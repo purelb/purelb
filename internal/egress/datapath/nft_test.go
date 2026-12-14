@@ -16,6 +16,7 @@ package datapath
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sort"
@@ -155,9 +156,15 @@ func tcpDial(h *host, dst string, port int) error {
 	return h.in(func() error {
 		d := net.Dialer{Timeout: 300 * time.Millisecond}
 		c, err := d.Dial("tcp", net.JoinHostPort(dst, strconv.Itoa(port)))
-		if err == nil {
-			_ = c.Close()
+		if err != nil {
+			return err
 		}
+		defer c.Close()
+		// Returns after the server has closed too: a server FIN from an
+		// egress address sent after a test installs the table belongs to a
+		// flow the table never tracked, and out_src drops it.
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = io.Copy(io.Discard, c)
 		return err
 	})
 }
