@@ -262,6 +262,11 @@ func (c *controller) setBalancer(svc *v1.Service, _ []*discoveryv1.EndpointSlice
 			// If it's one of ours, notify the allocator about existing IPs
 			// (for database warmup at startup or after config changes)
 			if svc.Annotations[purelbv2.BrandAnnotation] == purelbv2.Brand {
+				// Populate first, as the multi-pool branch does: after a pool
+				// rebuild, notified one Service at a time, the new pools
+				// counted up by one per Service, each count a ServiceGroup
+				// status write.
+				c.ips.populateFromExisting(st)
 				if err := c.ips.NotifyExisting(pools, svc); err != nil {
 					logging.Info(l, "op", "notifyExisting", "error", err, "ingress", svc.Status.LoadBalancer.Ingress)
 				}

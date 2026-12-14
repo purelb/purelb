@@ -306,6 +306,12 @@ func (a *Allocator) populateFromExisting(st *allocatorState) {
 	}
 	pools := st.pools
 	count := 0
+	// Each pool's statistics and ServiceGroup status are brought up to
+	// date once, after the replay. Written per Service, a rebuild was a
+	// burst of status writes, one per Service, that a client updating the
+	// ServiceGroup met as conflicts.
+	touched := map[string]Pool{}
+	touch := func(p Pool) { touched[p.String()] = p }
 	replay := func(svc *v1.Service) {
 		if svc.Annotations[purelbv2.BrandAnnotation] != purelbv2.Brand {
 			return
@@ -313,7 +319,7 @@ func (a *Allocator) populateFromExisting(st *allocatorState) {
 		if len(svc.Status.LoadBalancer.Ingress) == 0 {
 			return
 		}
-		if err := a.NotifyExisting(pools, svc); err != nil {
+		if err := a.notifyExisting(pools, svc, touch); err != nil {
 			logging.Info(a.logger, "op", "populateFromExisting", "error", err,
 				"svc", svc.Namespace+"/"+svc.Name)
 			return
@@ -338,8 +344,11 @@ func (a *Allocator) populateFromExisting(st *allocatorState) {
 		}
 	}
 	a.egress.Replay(func(pool, key string, ips []net.IP, reference bool) error {
-		return a.replayEgress(pools, pool, key, ips, reference)
+		return a.replayEgress(pools, pool, key, ips, reference, touch)
 	})
+	for _, p := range touched {
+		a.updateStats(p)
+	}
 	st.populated.Store(true)
 	logging.Info(a.logger, "op", "populateFromExisting", "count", count)
 }
@@ -377,9 +386,9 @@ func (a *Allocator) forget(key string) {
 }
 
 // replayEgress records one egress allocation or reference hold into its
-// pool. Like Notify for Services, it records nothing in an external pool:
-// the sidecar keeps its own state.
-func (a *Allocator) replayEgress(pools map[string]Pool, pool, key string, ips []net.IP, reference bool) error {
+// pool, reporting the pool to touched. Like Notify for Services, it
+// records nothing in an external pool: the sidecar keeps its own state.
+func (a *Allocator) replayEgress(pools map[string]Pool, pool, key string, ips []net.IP, reference bool, touched func(Pool)) error {
 	p, ok := pools[pool]
 	if !ok {
 		return fmt.Errorf("egress replay: pool %q not found", pool)
@@ -393,7 +402,7 @@ func (a *Allocator) replayEgress(pools map[string]Pool, pool, key string, ips []
 		logging.Info(a.logger, "op", "populateFromExisting", "error", err, "pool", pool, "key", key)
 		return err
 	}
-	a.updateStats(p)
+	touched(p)
 	return nil
 }
 
@@ -661,6 +670,12 @@ func classifyStatusErr(err error) string {
 // NotifyExisting notifies the allocator of existing IP assignments,
 // for example, at startup time.
 func (a *Allocator) NotifyExisting(pools map[string]Pool, svc *v1.Service) error {
+	return a.notifyExisting(pools, svc, a.updateStats)
+}
+
+// notifyExisting records svc's addresses in their pools, reporting each
+// pool it recorded one in to touched.
+func (a *Allocator) notifyExisting(pools map[string]Pool, svc *v1.Service, touched func(Pool)) error {
 	for _, ingress := range svc.Status.LoadBalancer.Ingress {
 		// validate the allocated address
 		lbIP := net.ParseIP(ingress.IP)
@@ -683,7 +698,7 @@ func (a *Allocator) NotifyExisting(pools map[string]Pool, svc *v1.Service) error
 		if err != nil {
 			return err
 		}
-		a.updateStats(pool)
+		touched(pool)
 	}
 	return nil
 }
