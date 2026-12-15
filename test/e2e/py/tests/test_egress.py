@@ -4819,7 +4819,9 @@ def test_disable_removes_everything_and_enable_rebuilds(cluster: Cluster, node_i
     pn = pod.spec.node_name
 
     def stage() -> str:
-        return (((node_states(cluster).get(pn) or {}).get("status") or {}).get("capability") or {}).get("podNodeStage", "")
+        """The stage pn's probe found; "" while it reports Unprobed."""
+        s = (((node_states(cluster).get(pn) or {}).get("status") or {}).get("capability") or {}).get("podNodeStage", "")
+        return "" if s == "Unprobed" else s
     if int(ssh(node_ips[pn], "ip -o link show type netkit | wc -l", check=False).strip() or 0):
         # netkit: the agent's frames would skip the peer's programs, so it
         # doesn't probe as a running pod; the node waits for a selected pod

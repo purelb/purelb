@@ -386,7 +386,9 @@ IDLE_BASELINE = os.environ.get("PURELB_IDLE_BASELINE", "")
 def test_egress_leaves_no_trace_while_no_node_enables_it(cluster: Cluster, topo: topology.Topology) -> None:
     """D-idle: with no LBNodeAgent enabling egress -- whatever the install
     method, egress installed or not -- no node carries anything of it: no
-    CNI chain entry or plugin binary, no pinned BPF objects (the guard's
+    CNI chain entry or plugin binary (unless the CNI's own configuration
+    chains the plugin, which the installer reports as CNIOwned: then both
+    stay, by design), no pinned BPF objects (the guard's
     included: pinning is egress's), no tunnel device, no egress nft table,
     no egress routing rules or tables, and no agent watches an egress kind
     (each is watched at most twice: by the allocator and by
@@ -411,6 +413,9 @@ def test_egress_leaves_no_trace_while_no_node_enables_it(cluster: Cluster, topo:
                         "for f in -4 -6; do ip $f route show table all; done | grep -E \"table (77|78|79)[0-9][0-9]( |$)\"; "
                         "true'").split("\n")
         found = [ln for ln in found if ln.strip()]
+        status = ssh(ip, "sudo cat /run/purelb/cni-status.json 2>/dev/null || true", check=False).strip()
+        if status and json.loads(status).get("reason") == "CNIOwned":
+            found = [ln for ln in found if not ln.startswith(("/etc/cni/net.d/", "/opt/cni/bin/purelb-egress"))]
         assert not found, f"{n} carries egress state with egress off: {found}"
     api = metrics.scrape_apiserver(cluster.context)
     watches = {k: api.counter("apiserver_longrunning_requests", verb="WATCH", group="purelb.io", resource=k)
