@@ -567,6 +567,9 @@ jobs:
             kubectl-purelb-windows-amd64.exe
             kubectl-purelb-windows-arm64.exe
             SHA256SUMS
+          # A tag with a suffix (v0.17.0-rc3) is a prerelease: never
+          # releases/latest, so the website keeps the last release's docs.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
 
