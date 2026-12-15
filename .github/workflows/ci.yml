@@ -407,6 +407,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # The egress commands import pkg/apis/purelb/v2, whose deepcopy code
+      # is generated, not committed.
+      - name: Generate Kubernetes client code
+        run: make generate
+
       - name: Build plugin
         env:
           GOOS: ${{ matrix.goos }}
