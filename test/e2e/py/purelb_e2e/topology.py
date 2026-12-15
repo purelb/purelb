@@ -265,7 +265,8 @@ def discover(node_ips: Dict[str, str]) -> Topology:
 # Interfaces that are never a node's real NIC. kube-lb0 in particular is
 # PureLB's own dummy, and treating it as a second interface would have the
 # multi-interface tests "discover" the thing they are meant to avoid.
-_VIRTUAL_PREFIXES = ("lo", "kube-lb0", "flannel", "cni", "veth", "docker", "br-", "tunl", "dummy")
+# cilium_host carries a /32 from the pod CIDR, which is no node subnet.
+_VIRTUAL_PREFIXES = ("lo", "kube-lb0", "flannel", "cni", "cilium", "veth", "docker", "br-", "tunl", "dummy")
 
 
 def _discover_secondaries(
