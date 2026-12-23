@@ -17,9 +17,50 @@ All metrics are documented in the [Metrics Reference]({{< relref "/docs/referenc
 
 ## Setting Up Prometheus
 
-### ServiceMonitor (Prometheus Operator)
+The allocator and every lbnodeagent always serve their metrics on port 7472 at `/metrics`. With BGP, the k8gobgp sidecar in each lbnodeagent pod also serves 7473 (`k8gobgp_*`) and 7475 (gobgpd's `bgp_*`). Nothing has to be switched on in PureLB itself: setting up Prometheus means creating Services for those ports and ServiceMonitors that tell the Prometheus Operator to scrape them. The steps below use the Prometheus Operator, for example as installed by kube-prometheus-stack.
 
-If using the Prometheus Operator, enable ServiceMonitors via Helm:
+### Before you start
+
+1. Check that the Prometheus Operator's CRDs are installed:
+
+   ```sh
+   kubectl get crd servicemonitors.monitoring.coreos.com
+   ```
+
+   The Helm chart creates its ServiceMonitors only when the cluster serves `monitoring.coreos.com/v1`. Without it, `helm upgrade` succeeds and creates none, with no warning.
+
+2. Find which ServiceMonitors your Prometheus picks up:
+
+   ```sh
+   kubectl get prometheus -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}: {.spec.serviceMonitorSelector}{"\n"}{end}'
+   ```
+
+   The text after the colon is the selector:
+
+   - `{"matchLabels":{"release":"kube-prometheus-stack"}}` (kube-prometheus-stack's default, with its own Helm release name): Prometheus ignores every ServiceMonitor without that label. Give PureLB's ServiceMonitors the same label, as shown below.
+   - `{}`: an empty selector, which takes every ServiceMonitor. No label is needed; leave `extraLabels` out.
+   - Nothing: no selector, which takes no ServiceMonitors at all. Set one in your Prometheus configuration first.
+
+   If `serviceMonitorNamespaceSelector` is set, it must also match `purelb-system`.
+
+3. Set `VERSION` to the PureLB release you run; the commands below use it. If you installed with Helm, take the chart version from the release (`helm get metadata` needs Helm 3.13 or later):
+
+   ```sh
+   VERSION=$(helm -n purelb-system get metadata purelb | awk '/^VERSION:/{print $2}')
+   ```
+
+   If you installed from the manifests, take the allocator's image tag:
+
+   ```sh
+   VERSION=$(kubectl -n purelb-system get deployment allocator \
+       -o jsonpath='{.spec.template.spec.containers[?(@.name=="allocator")].image}' | sed 's/@.*//; s/.*://')
+   ```
+
+   `echo $VERSION` should print a release such as `v0.17.0`.
+
+### With Helm
+
+Two settings per component: `Metrics.enabled` creates the metrics Service, and `serviceMonitor.enabled` creates the ServiceMonitor that scrapes it. A ServiceMonitor without its Service finds nothing. Put the selector label from step 2 in `extraLabels`, or leave `extraLabels` out if your selector is `{}`. Save this as `purelb-monitoring.yaml`, with your own label:
 
 ```yaml
 Prometheus:
@@ -28,21 +69,67 @@ Prometheus:
       enabled: true
     serviceMonitor:
       enabled: true
+      extraLabels:
+        release: kube-prometheus-stack
   lbnodeagent:
     Metrics:
       enabled: true
     serviceMonitor:
       enabled: true
+      extraLabels:
+        release: kube-prometheus-stack
+  # The k8gobgp sidecar; only with BGP (gobgp.enabled, the default).
   gobgp:
     serviceMonitor:
       enabled: true
+      extraLabels:
+        release: kube-prometheus-stack
 ```
 
-The `gobgp` ServiceMonitor scrapes the BGP sidecar (`k8gobgp_*` and `bgp_*` metrics), when BGP is enabled.
+Apply it to your release, keeping its other settings:
 
-Or apply the ServiceMonitor manifests directly from the repository's `monitoring/service-monitors.yaml`: the allocator, the lbnodeagents, and the k8gobgp sidecar (ports 7473 and 7475) for BGP.
+```sh
+helm upgrade --namespace=purelb-system purelb purelb/purelb --version ${VERSION} \
+    --reuse-values -f purelb-monitoring.yaml
+```
 
-The lbnodeagent and k8gobgp ServiceMonitors label every series with the `node` its pod runs on. The [Grafana dashboards](#grafana-dashboards) group by that label. Both ServiceMonitors set `honorLabels`, so a metric's own `node`, `service` or `namespace` label is kept rather than renamed `exported_node` and so on. The allocator's series describe Services, pools and Egresses, not the node the allocator runs on, so it gets no `node` label. If you write your own scrape configuration, copy both:
+For a new install, add `-f purelb-monitoring.yaml` to the `helm install` command in [Installation]({{< relref "/docs/getting-started/install" >}}).
+
+### With manifests
+
+`monitoring/service-monitors.yaml` holds the metrics Services and ServiceMonitors for the allocator, the lbnodeagents and k8gobgp, all in `purelb-system`:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/purelb/purelb/${VERSION}/monitoring/service-monitors.yaml
+```
+
+Its ServiceMonitors carry the label `prometheus: default`. If your selector from step 2 wants another, add it:
+
+```sh
+kubectl -n purelb-system label servicemonitor purelb-allocator purelb-lbnodeagent purelb-k8gobgp \
+    release=kube-prometheus-stack
+```
+
+Without BGP (the `install-nobgp` manifest), nothing listens on the k8gobgp ports, so remove its Service and ServiceMonitor:
+
+```sh
+kubectl -n purelb-system delete servicemonitor purelb-k8gobgp
+kubectl -n purelb-system delete service k8gobgp-metrics
+```
+
+### Check the targets
+
+After a scrape interval, query Prometheus (or open **Status > Targets**):
+
+```promql
+count by (container) (up{namespace="purelb-system"} == 1)
+```
+
+Expect `allocator` 1, `lbnodeagent` one per node, and with BGP `k8gobgp` two per node (ports 7473 and 7475). A component missing from the result means its ServiceMonitor wasn't picked up: compare its labels with the selector from step 2.
+
+### Labels
+
+The lbnodeagent and k8gobgp ServiceMonitors label every series with the `node` its pod runs on. The [Grafana dashboards](#grafana-dashboards) group by that label. The lbnodeagent and allocator ServiceMonitors set `honorLabels`, so a metric's own `node`, `service` or `namespace` label is kept rather than renamed `exported_node` and so on. The allocator's series describe Services, pools and Egresses, not the node the allocator runs on, so it gets no `node` label. If you write your own scrape configuration, copy these:
 
 ```yaml
 # lbnodeagent
@@ -60,31 +147,96 @@ relabelings:
 
 ## Alerts
 
-PureLB ships three alert sets as PrometheusRules. Turn them on in the chart alongside your own rules:
+PureLB ships three alert sets as PrometheusRules:
+
+Set | Alerts | Turn it on when
+----|--------|----------------
+Load balancing | 26 | Always: components down, pools, Leases, BGP and BFD, k8gobgp, GARP/NA errors, duplicate or unannounced addresses, stale CRDs.
+Address guard | 6 | You run the [address guard]({{< relref "/docs/configuration/address-guard" >}}).
+Egress | 25 | You use egress.
+
+A set for a feature you don't use never fires: its metrics don't exist. Leave it off to keep the rule list short.
+
+The alerts work on the metrics [set up above](#setting-up-prometheus): the allocator's, the agents' and k8gobgp's, each agent series labelled with its node. `PurelbDaemonSetUnavailable` also needs kube-state-metrics, which kube-prometheus-stack installs. The Grafana dashboards don't need the alerts, except their **Firing alerts** panel, which stays empty without them.
+
+### Before you start
+
+Rules have their own selector, separate from the ServiceMonitor one. Check it:
+
+```sh
+kubectl get prometheus -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}: {.spec.ruleSelector}{"\n"}{end}'
+```
+
+Read it as in [step 2 above](#before-you-start): `{"matchLabels":{"release":"kube-prometheus-stack"}}` means PureLB's rules need that label, `{}` takes every rule, and nothing takes none. If `ruleNamespaceSelector` is set, it must also match `purelb-system`.
+
+### With Helm
+
+Add `prometheusRules` to the `lbnodeagent` section of `purelb-monitoring.yaml`, next to what is already there, so the section reads:
 
 ```yaml
-Prometheus:
   lbnodeagent:
+    Metrics:
+      enabled: true
+    serviceMonitor:
+      enabled: true
+      extraLabels:
+        release: kube-prometheus-stack
     prometheusRules:
       enabled: true
       loadBalancingAlerts: true
       addressGuardAlerts: true
       egressAlerts: true
+      extraLabels:
+        release: kube-prometheus-stack
 ```
 
-Without Helm, apply `monitoring/prometheusrules-load-balancing.yaml`, `monitoring/prometheusrules-address-guard.yaml` and `monitoring/prometheusrules-egress.yaml` from the repository.
+Set a set you don't need to `false`. Put the rule selector's label in `prometheusRules.extraLabels`, or leave `extraLabels` out if the selector is `{}`. Then run the same `helm upgrade` as [above](#with-helm):
 
-They need the allocator's, the agents' and k8gobgp's metrics scraped, each agent series labelled with its node (the chart's ServiceMonitors add `node`), and kube-state-metrics for `PurelbDaemonSetUnavailable`. Each alert carries a `runbook_url` to its runbook below and a `query` annotation: the PromQL that shows the detail behind it, such as which policy or node a count is made of. Every alert has a promtool unit test in `monitoring/*.test.yaml`.
+```sh
+helm upgrade --namespace=purelb-system purelb purelb/purelb --version ${VERSION} \
+    --reuse-values -f purelb-monitoring.yaml
+```
 
-Each runbook has the same form: what the alert means, **Verify** (the query to run), **Inspect** (the `kubectl purelb` command that shows the cause), **Fix**.
+The chart creates one PrometheusRule, `purelb-lbnodeagent`, with a group for each set.
 
-Your own rules go under `rules`:
+### With manifests
+
+Apply the sets you want, one file each:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/purelb/purelb/${VERSION}/monitoring/prometheusrules-load-balancing.yaml
+kubectl apply -f https://raw.githubusercontent.com/purelb/purelb/${VERSION}/monitoring/prometheusrules-address-guard.yaml
+kubectl apply -f https://raw.githubusercontent.com/purelb/purelb/${VERSION}/monitoring/prometheusrules-egress.yaml
+```
+
+They create the PrometheusRules `purelb-load-balancing`, `purelb-address-guard` and `purelb-egress` in `purelb-system`, labelled `app: purelb`. If your rule selector wants a label, add it to the ones you applied:
+
+```sh
+kubectl -n purelb-system label prometheusrule purelb-load-balancing purelb-address-guard purelb-egress \
+    release=kube-prometheus-stack
+```
+
+### Check the rules
+
+After the operator has reloaded Prometheus (a minute or two), count the rules Prometheus loaded in each PureLB group:
+
+```promql
+sum by (group) (label_replace(prometheus_rule_group_rules{rule_group=~".*;purelb.*"}, "group", "$1", "rule_group", ".*;(.*)"))
+```
+
+Expect `purelb-load-balancing` 26, `purelb-address-guard` 6 and `purelb-egress` 25, for the sets you turned on, and `purelb` for your own rules. A group missing from the result means its PrometheusRule wasn't picked up: compare its labels with the rule selector. Prometheus's **Alerts** page lists the same groups.
+
+### Your own rules
+
+Your own rules go under `rules`, in a group named `purelb`. Under `allocator` they get a PrometheusRule of their own, `purelb-allocator`, so give it the same `extraLabels` if your rule selector needs them:
 
 ```yaml
 Prometheus:
   allocator:
     prometheusRules:
       enabled: true
+      extraLabels:
+        release: kube-prometheus-stack
       rules:
       - alert: PureLBPoolNearlyExhausted
         expr: purelb_address_pool_addresses_in_use / purelb_address_pool_size > 0.9
@@ -94,6 +246,12 @@ Prometheus:
         annotations:
           summary: "Pool {{ $labels.pool }} is over 90% utilized"
 ```
+
+### Runbooks
+
+Each alert carries a `runbook_url` to its runbook below and a `query` annotation: the PromQL that shows the detail behind it, such as which policy or node a count is made of. Every alert has a promtool unit test in `monitoring/*.test.yaml`.
+
+Each runbook has the same form: what the alert means, **Verify** (the query to run), **Inspect** (the `kubectl purelb` command that shows the cause), **Fix**.
 
 ### Load-balancing alerts
 
@@ -576,7 +734,7 @@ rate(purelb_lbnodeagent_address_additions_total[5m]) + rate(purelb_lbnodeagent_a
 
 ## Grafana Dashboards
 
-PureLB has two Grafana dashboards. Both pick the Prometheus data source from a dropdown, filter by node, and need the `node` label that the [ServiceMonitors](#servicemonitor-prometheus-operator) add.
+PureLB has two Grafana dashboards. Both pick the Prometheus data source from a dropdown, filter by node, and need the `node` label that the [ServiceMonitors](#labels) add.
 
 - **PureLB: Load Balancing** (`monitoring/dashboard.json`): PureLB's firing alerts, whether the allocator and every agent are up, pool use and rejected allocations, which node announces each Service address and the addresses no node or more than one announces, GARP and Neighbor Advertisements, elections and link changes, BGP sessions and routes, the address guard, and agent errors, work queues and running versions. Filter by pool as well.
 - **PureLB: Egress** (`monitoring/egress-dashboard.json`): PureLB's firing alerts, every egress address with its policy, pool, announcer, slices and traffic; the policies and nodes with a condition False; datapath faults, unreachable tunnel peers and MTU probe failures; slices, datapath drops and run times, NAT and conntrack, and the CNI plugin. Filter by egress address as well.
